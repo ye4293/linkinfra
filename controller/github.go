@@ -12,15 +12,24 @@ import (
 )
 
 type NextGithubUser struct {
-	Id    string `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"` // 修正这里的 josn 为 json
-	Image string `json:"image"`
+	// Id 是 next-auth 的 user.id：每次登录新生成的随机 UUID，不是 GitHub 的
+	// 账号 ID。只在 ProviderAccountId 为空时才看它，见 resolveOAuthProviderId。
+	Id string `json:"id"`
+	// ProviderAccountId 是 GitHub 的账号 ID（next-auth 的
+	// account.providerAccountId）。认人只用它。
+	ProviderAccountId string `json:"provider_account_id"`
+	Name              string `json:"name"`
+	Email             string `json:"email"` // 修正这里的 josn 为 json
+	// EmailVerified 表示 GitHub 确认 Email 已验证（前端用登录拿到的 access
+	// token 查 /user/emails 得到）。只用于认领旧账号，见
+	// loginByClaimingLegacyOAuthUser。
+	EmailVerified bool   `json:"email_verified"`
+	Image         string `json:"image"`
 }
 
 // GitHubLogin 是前端（next-auth）走的 GitHub 登录/注册入口。
 //
-// 身份主键是 GitHub 的 provider id，不是 email。原实现按 email 查找，
+// 身份主键是 GitHub 的账号 ID，不是 email。原实现按 email 查找，
 // 而 GetUserByEmail 对空 email 返回 error、调用方把 error 一律当
 // 「用户不存在」，于是 GitHub 用户不公开邮箱（email 为空）时每次登录都
 // 建一个新号 —— 每次都发一份注册赠额、邀请人每次都拿一份邀请奖励，
@@ -51,17 +60,15 @@ func GitHubLogin(c *gin.Context) {
 		return
 	}
 
-	// provider id 是身份主键，空值必须拒绝 —— 否则所有没带 id 的请求
-	// 会被认成同一个「空 id 用户」。
-	if user.Id == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"success": false,
-			"message": "Invalid request data: missing GitHub user id",
-		})
+	// 账号 ID 是身份主键，空值必须拒绝 —— 否则所有没带 id 的请求
+	// 会被认成同一个「空 id 用户」。next-auth 的随机 user.id 同样拒绝，
+	// 理由见 resolveOAuthProviderId。
+	providerId, ok := resolveOAuthProviderId(c, oauthProviderGitHub, user.ProviderAccountId, user.Id)
+	if !ok {
 		return
 	}
 
-	existingUser, err := model.GetUserByGitHubId(user.Id)
+	existingUser, err := model.GetUserByGitHubId(providerId)
 	if err == nil {
 		loginExistingOAuthUser(existingUser, user.Email, c)
 		return
@@ -72,6 +79,13 @@ func GitHubLogin(c *gin.Context) {
 			"success": false,
 			"message": "Failed to query user: " + err.Error(),
 		})
+		return
+	}
+
+	// 按账号 ID 查不到，可能是 2026-11-29 之前建的旧账号（ID 列里存的是
+	// 随机值）。必须放在注册开关之前：这些人是老用户，关闭注册不该把
+	// 他们挡在外面。
+	if loginByClaimingLegacyOAuthUser(c, oauthProviderGitHub, providerId, user.Email, user.EmailVerified) {
 		return
 	}
 
@@ -91,7 +105,7 @@ func GitHubLogin(c *gin.Context) {
 		Username:    generateOAuthUsername(user.Name, "gh"),
 		DisplayName: truncateRunes(user.Name, oauthDisplayNameMaxLength),
 		Email:       resolveOAuthEmail(user.Email),
-		GitHubId:    user.Id,
+		GitHubId:    providerId,
 		Role:        common.RoleCommonUser,
 		Status:      common.UserStatusEnabled,
 		// InviterId 字段与 Insert 参数都必须给：model.Insert 只用参数
@@ -104,6 +118,6 @@ func GitHubLogin(c *gin.Context) {
 	// 建号 + 处理并发竞态（唯一索引会让后写入的那个失败，此时改为登进
 	// 另一个请求刚建好的账号，而不是把 duplicate key 报给用户）
 	insertOAuthUserHandlingRace(&newUser, inviterId, user.Email, func() (*model.User, error) {
-		return model.GetUserByGitHubId(user.Id)
+		return model.GetUserByGitHubId(providerId)
 	}, c)
 }

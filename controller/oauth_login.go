@@ -2,6 +2,7 @@ package controller
 
 import (
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/model"
+	"gorm.io/gorm"
 )
 
 // oauthLoginSecretHeader 前端带共享密钥的请求头名。
@@ -240,4 +242,181 @@ func loginExistingOAuthUser(user *model.User, oauthEmail string, c *gin.Context)
 	}
 
 	setupLogin(user, c)
+}
+
+// oauthProvider 描述一个 OAuth provider 的账号 ID 存在 users 表的哪一列、
+// 怎么按它查用户。name 只用于报错信息和日志。
+type oauthProvider struct {
+	name   string
+	column model.ProviderIdColumn
+	lookup func(providerId string) (*model.User, error)
+}
+
+var (
+	oauthProviderGitHub = oauthProvider{
+		name:   "GitHub",
+		column: model.ProviderIdColumnGitHub,
+		lookup: model.GetUserByGitHubId,
+	}
+	oauthProviderGoogle = oauthProvider{
+		name:   "Google",
+		column: model.ProviderIdColumnGoogle,
+		lookup: model.GetUserByGoogleId,
+	}
+)
+
+// resolveOAuthProviderId 从登录请求里取出 provider 的账号 ID。
+// 取不到可用的 ID 时写好响应并返回 false。
+//
+// providerAccountId 是请求体的 provider_account_id（next-auth 的
+// account.providerAccountId），认人只用它。
+//
+// legacyId 是请求体的 id。前端在这个字段里放的是 next-auth 的 user.id，
+// 一个每次登录都不同的随机 UUID。2026-11-29 之前后端一直把它当账号 ID，
+// 同一个人每登录一次就多一个新账号。前端现在仍然发这个字段，只是为了让
+// 还没有升级的后端行为不变。
+//
+// provider_account_id 为空时退回 id，兼容把真实账号 ID 放在 id 里的调用方。
+// 但不论来自哪个字段，UUID 形状的值一律拒绝：谷歌的 sub 和 GitHub 的账号
+// ID 是纯数字，UUID 形状的只可能是 next-auth 的 user.id。宁可让登录明确
+// 失败，也不再用它建号。
+func resolveOAuthProviderId(c *gin.Context, provider oauthProvider, providerAccountId string, legacyId string) (string, bool) {
+	providerId := strings.TrimSpace(providerAccountId)
+	if providerId == "" {
+		providerId = strings.TrimSpace(legacyId)
+	}
+	if providerId == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"message": "Invalid request data: missing " + provider.name + " user id",
+		})
+		return "", false
+	}
+	if model.IsNextAuthGeneratedId(providerId) {
+		logger.SysError("rejected " + provider.name + " OAuth login: the request carries a NextAuth-generated user id " +
+			"instead of the " + provider.name + " account id. " +
+			"The frontend must send account.providerAccountId as provider_account_id.")
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"message": "Invalid request data: provider_account_id is missing, and the id sent is a NextAuth-generated user id, not the " +
+				provider.name + " account id",
+		})
+		return "", false
+	}
+	return providerId, true
+}
+
+// loginByClaimingLegacyOAuthUser 在按账号 ID 查不到用户时调用，处理
+// 2026-11-29 之前建的旧账号（背景见 model/user_oauth_legacy.go）。
+//
+// 返回 true 表示已经写了响应，调用方直接返回；返回 false 表示没有可认领
+// 的账号，调用方继续走注册。
+//
+// 旧账号的 ID 列里是随机值，按真实的账号 ID 永远查不到。能把登录的人和
+// 旧账号对上的只有邮箱，所以这里在限定条件下按邮箱认领一次：把这一列
+// 换成真实的账号 ID，之后就是普通的按 ID 登录。
+//
+// 2026-07-30 定过 OAuth 只认 provider id、不按邮箱关联账号，因为那样邮箱
+// 相同就能登进别人的账号。这里没有放开那一条：
+//   - 只认领 ID 列里是随机值的账号。没有绑过这个 provider 的账号、已经
+//     绑着真实账号 ID 的账号都不在范围内。
+//   - provider 必须确认这个邮箱已验证。
+//   - 同一个邮箱下只能有一个这样的账号。
+//
+// 有候选但邮箱没有验证时拒绝登录，不放行去注册：注册会把真实的账号 ID
+// 绑到一个新号上，之后按 ID 查到的就是这个新号，原账号再也认不回来。
+// GitHub 的邮箱验证状态要前端另外请求一次接口，偶尔失败时用户重试即可。
+//
+// 认领之后走 loginExistingOAuthUser：封禁和已删除的账号在那里被拒绝，
+// 与普通登录一致，也不会因为登录不了而另建一个新号。
+func loginByClaimingLegacyOAuthUser(c *gin.Context, provider oauthProvider, providerId string, oauthEmail string, emailVerified bool) bool {
+	candidates, err := model.FindLegacyOAuthUsersByEmail(provider.column, oauthEmail)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": "Failed to query user: " + err.Error(),
+		})
+		return true
+	}
+	if len(candidates) == 0 {
+		// 没有候选，也可能是同一个人的另一个请求刚刚认领完：调用方按账号 ID
+		// 查的时候认领还没发生，这里找候选的时候那一列已经不是旧值了。
+		// 再按账号 ID 查一次，查到就登录。少了这一步，这个请求会走去注册，
+		// 在没有唯一索引的数据库上（MySQL）会多建出一个绑着同一个账号 ID
+		// 的新号。
+		user, lookupErr := provider.lookup(providerId)
+		if lookupErr == nil {
+			loginExistingOAuthUser(user, oauthEmail, c)
+			return true
+		}
+		if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+			// 真实的 DB 故障不能被当成「用户不存在」而去建号。
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"success": false,
+				"message": "Failed to query user: " + lookupErr.Error(),
+			})
+			return true
+		}
+		return false
+	}
+
+	if !emailVerified {
+		logger.SysLog(fmt.Sprintf(
+			"%s OAuth login matches legacy user %d by email, but the provider has not confirmed the email as verified; refusing to link or register",
+			provider.name, candidates[0].Id))
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "This email address belongs to an existing account, but " + provider.name +
+				" has not confirmed that it is verified. Verify the email address with " + provider.name + " and sign in again.",
+		})
+		return true
+	}
+
+	if len(candidates) > 1 {
+		ids := make([]int, 0, len(candidates))
+		for _, candidate := range candidates {
+			ids = append(ids, candidate.Id)
+		}
+		logger.SysError(fmt.Sprintf(
+			"%s OAuth login matches %d legacy users by email (ids %v); refusing to pick one. Clean up these accounts so that only one keeps the email.",
+			provider.name, len(candidates), ids))
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "Multiple accounts are linked to this email address, please contact support",
+		})
+		return true
+	}
+
+	candidate := candidates[0]
+	replaced, err := model.ReplaceLegacyProviderId(candidate.Id, provider.column, provider.column.ValueOf(candidate), providerId)
+	if err != nil && !model.IsDuplicateProviderIdError(err) {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": "Failed to update user: " + err.Error(),
+		})
+		return true
+	}
+
+	// 不论这次有没有换成，都按真实的账号 ID 重查，登进现在持有它的账号。
+	// 没换成有两种情况：同一个人的另一个请求先认领了（更新影响 0 行），
+	// 或者这个账号 ID 刚被另一个请求写到了别的行上（唯一索引冲突）。
+	user, lookupErr := provider.lookup(providerId)
+	if lookupErr != nil {
+		logger.SysError(fmt.Sprintf("%s OAuth login could not link legacy user %d: %v",
+			provider.name, candidate.Id, lookupErr))
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "Sign-in could not be completed, please try again",
+		})
+		return true
+	}
+
+	if replaced {
+		logger.SysLog(fmt.Sprintf("linked the %s account id to legacy user %d by verified email", provider.name, user.Id))
+		model.RecordLog(user.Id, model.LogTypeSystem,
+			provider.name+" sign-in was re-linked to this account using the verified email address")
+	}
+
+	loginExistingOAuthUser(user, oauthEmail, c)
+	return true
 }

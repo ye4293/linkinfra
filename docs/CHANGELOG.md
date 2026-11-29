@@ -6,6 +6,20 @@
 
 ---
 
+## 2026-11-29
+
+### fix(oauth): OAuth 登录按 provider 的账号 ID 认人，旧账号按已验证的邮箱认回
+- **分支**: `fix/oauth-provider-account-id`（自 `v0.1.48`）；前端 `ye4293/linkinfra-web` 的同名分支
+- **类型**: fix / test / docs
+- **涉及文件**: `controller/oauth_login.go`、`controller/google.go`、`controller/github.go`、`model/user_oauth_legacy.go`（新增）；测试 `controller/oauth_provider_account_id_test.go`、`model/user_oauth_legacy_test.go`（均新增）；`docs/plans/2026-11-29-oauth-provider-account-id.md`、`docs/CHANGELOG.md`、`CLAUDE.md`
+- **问题**: 线上用户换设备后用同一个谷歌账号登录，每次都注册出一个新账号（没有邮箱），原账号进不去。前端把 next-auth 的 `user` 对象原样发给后端，其中 `user.id` 是 next-auth 每次登录随机生成的 UUID；后端自 `v0.1.0` 起按它认人。谷歌的账号 ID 在 `account.providerAccountId` 里，从来没有传过。GitHub 登录相同。库里所有 OAuth 账号的 `google_id` / `github_id` 存的都是随机值，真实的 ID 库里没有。
+- **说明**: 请求体新增 `provider_account_id`（provider 的账号 ID）和 `email_verified`，后端认人只用前者；`id` 字段保持原值，旧后端收到新请求时行为不变。UUID 形状的 ID 一律拒绝（400），不再用它建号。按账号 ID 查不到时，如果同一 provider、同一邮箱下恰好有一个存着随机值的旧账号，并且 provider 确认邮箱已验证，就把这一列换成真实的账号 ID 并登录（记一条系统日志）；邮箱未验证或候选多于一个时拒绝登录，不另建新号。认领在检查注册开关之前，封禁和已删除的账号仍然登录不了。没有表结构变更。
+- **前端改动**（`ye4293/linkinfra-web`，没有推送）: 新增 `lib/oauth-login-payload.ts` 组装请求体并判断邮箱是否已验证（谷歌取 ID token 的 `email_verified`，GitHub 用登录拿到的 access token 查 `/user/emails`），`auth.config.ts` 的两个分支改用它；新增 `pnpm test:oauth-login`。
+- **验证**: `go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过，`controller` 和 `model` 另外带 `-race` 跑过。新测试先在未修改的代码上复现问题（同一账号登录三次建出 3 个用户、发 3 份赠额）。后端变异检查 45 处、前端 17 处，对应测试全部失败。本地联调：仓库外的临时 SQLite 库上先后运行 `v0.1.47` 和修复版两个二进制，新旧两种前端请求体的四种组合、认领、软删除多余账号、回滚，结果见计划文档。前端 `tsc --noEmit`、`next build`、`test:oauth-login`（12 项）通过。
+- **没有验证的部分**: 真实的谷歌和 GitHub 登录全流程（需要线上的 OAuth 凭据）；真实的 PostgreSQL / MySQL；多实例和滚动升级；线上有多少受影响的账号。
+- **发布注意**: 线上后端是 `v0.1.47`（2026-11-29 用 `/api/status` 核对），本次基于 `v0.1.48`，上线会连同 `v0.1.48` 一起。先发布前端（对旧后端没有行为变化），再升级后端；顺序反了时 OAuth 登录会被拒绝直到前端发布，不会产生错误数据。上线后让受影响的用户登录一次确认回到原账号，再从后台删除多余的账号。
+- **关联计划**: `docs/plans/2026-11-29-oauth-provider-account-id.md`
+
 ## 2026-11-26
 
 ### release: v0.1.48 令牌的来源路由与 provider 互通规则

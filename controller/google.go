@@ -12,14 +12,22 @@ import (
 )
 
 type NextGoogleUser struct {
-	Id    string `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"` // 修正这里的 josn 为 json
-	Image string `json:"image"`
+	// Id 是 next-auth 的 user.id：每次登录新生成的随机 UUID，不是 Google 的
+	// 账号 ID。只在 ProviderAccountId 为空时才看它，见 resolveOAuthProviderId。
+	Id string `json:"id"`
+	// ProviderAccountId 是 Google 的账号 ID（OIDC 的 sub，即 next-auth 的
+	// account.providerAccountId）。认人只用它。
+	ProviderAccountId string `json:"provider_account_id"`
+	Name              string `json:"name"`
+	Email             string `json:"email"` // 修正这里的 josn 为 json
+	// EmailVerified 表示 Google 确认 Email 已验证（ID token 的 email_verified）。
+	// 只用于认领旧账号，见 loginByClaimingLegacyOAuthUser。
+	EmailVerified bool   `json:"email_verified"`
+	Image         string `json:"image"`
 }
 
 // GoogleLogin 是前端（next-auth）走的 Google 登录/注册入口。
-// 身份主键是 Google 的 provider id，不是 email —— 理由见 GitHubLogin 的注释。
+// 身份主键是 Google 的账号 ID，不是 email —— 理由见 GitHubLogin 的注释。
 func GoogleLogin(c *gin.Context) {
 	var user NextGoogleUser
 	if err := c.ShouldBindJSON(&user); err != nil {
@@ -43,15 +51,12 @@ func GoogleLogin(c *gin.Context) {
 		return
 	}
 
-	if user.Id == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"success": false,
-			"message": "Invalid request data: missing Google user id",
-		})
+	providerId, ok := resolveOAuthProviderId(c, oauthProviderGoogle, user.ProviderAccountId, user.Id)
+	if !ok {
 		return
 	}
 
-	existingUser, err := model.GetUserByGoogleId(user.Id)
+	existingUser, err := model.GetUserByGoogleId(providerId)
 	if err == nil {
 		loginExistingOAuthUser(existingUser, user.Email, c)
 		return
@@ -61,6 +66,11 @@ func GoogleLogin(c *gin.Context) {
 			"success": false,
 			"message": "Failed to query user: " + err.Error(),
 		})
+		return
+	}
+
+	// 理由见 GitHubLogin
+	if loginByClaimingLegacyOAuthUser(c, oauthProviderGoogle, providerId, user.Email, user.EmailVerified) {
 		return
 	}
 
@@ -78,7 +88,7 @@ func GoogleLogin(c *gin.Context) {
 		Username:    generateOAuthUsername(user.Name, "gg"),
 		DisplayName: truncateRunes(user.Name, oauthDisplayNameMaxLength),
 		Email:       resolveOAuthEmail(user.Email),
-		GoogleId:    user.Id,
+		GoogleId:    providerId,
 		Role:        common.RoleCommonUser,
 		Status:      common.UserStatusEnabled,
 		// 字段与 Insert 参数都要给，理由同 GitHubLogin 里的说明
@@ -88,6 +98,6 @@ func GoogleLogin(c *gin.Context) {
 	// 建号 + 处理并发竞态（唯一索引会让后写入的那个失败，此时改为登进
 	// 另一个请求刚建好的账号，而不是把 duplicate key 报给用户）
 	insertOAuthUserHandlingRace(&newUser, inviterId, user.Email, func() (*model.User, error) {
-		return model.GetUserByGoogleId(user.Id)
+		return model.GetUserByGoogleId(providerId)
 	}, c)
 }
