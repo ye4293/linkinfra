@@ -8,6 +8,14 @@
 
 ## 2026-11-29
 
+### release: v0.1.49 OAuth 登录按 provider 的账号 ID 认人
+- **分支**: `main`（自 `fix/oauth-provider-account-id` 快进）
+- **类型**: release
+- **涉及文件**: `VERSION`、`docs/CHANGELOG.md`、`docs/releases/v0.1.49-oauth-provider-account-id.md`、`docs/plans/2026-11-29-oauth-provider-account-id.md`
+- **说明**: 发布 OAuth 登录的修复（同一个谷歌或 GitHub 账号重新登录时不再每次注册新账号，修复前建的账号在本人下次登录时按已验证的邮箱认回）。包含 `4b2c064` 和 `8d843d0`。没有表结构变更和数据迁移。前端 `ye4293/linkinfra-web` 的 `538e3a1` 已在同一天推送到 `main`。线上后端是 `v0.1.47`，升级到本版本会连同 `v0.1.48` 一起上线。
+- **验证**: 见发布文档。
+- **关联计划**: `docs/plans/2026-11-29-oauth-provider-account-id.md`
+
 ### fix(oauth): OAuth 登录按 provider 的账号 ID 认人，旧账号按已验证的邮箱认回
 - **分支**: `fix/oauth-provider-account-id`（自 `v0.1.48`）；前端 `ye4293/linkinfra-web` 的同名分支
 - **类型**: fix / test / docs
