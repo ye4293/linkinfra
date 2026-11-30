@@ -321,7 +321,7 @@ func GetCurrentUserLogsAndCount(userId int, logType int, startTimestamp int64, e
 	offset := (page - 1) * pageSize
 
 	// 然后获取满足条件的日志数据
-	err = tx.Select("id, request_id, user_id, created_at, type, username, token_name, model_name, quota, prompt_tokens, completion_tokens, cached_tokens, channel_id, duration, is_stream, first_word_latency, content, x_request_id, x_response_id, other, metrics_source_key").Order("id desc").Limit(pageSize).Offset(offset).Find(&logs).Error
+	err = tx.Select(userLogColumns).Order("id desc").Limit(pageSize).Offset(offset).Find(&logs).Error
 	if err != nil {
 		return nil, total, err
 	}
@@ -329,6 +329,9 @@ func GetCurrentUserLogsAndCount(userId int, logType int, startTimestamp int64, e
 	// 返回日志数据、总数以及错误信息
 	return logs, total, nil
 }
+
+// userLogColumns 是用户查日志时取的列。主用户查子用户的日志（GetSubUserLogsAndCount）取同样的列。
+const userLogColumns = "id, request_id, user_id, created_at, type, username, token_name, model_name, quota, prompt_tokens, completion_tokens, cached_tokens, channel_id, duration, is_stream, first_word_latency, content, x_request_id, x_response_id, other, metrics_source_key"
 
 func SearchAllLogs(keyword string) (logs []*Log, err error) {
 	// Log.Type 是 int：直接把用户输入的字符串比给整型列，PG 会报

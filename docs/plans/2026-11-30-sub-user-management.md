@@ -158,7 +158,7 @@
 
 ### 2.7 日志与消耗
 
-- `GET /api/sub-user/logs` 的筛选项与 `/api/log/self` 相同，另加 `user_id`。`user_id` 必须是自己的子用户（包括已删除的），不传表示全部子用户（包括已删除的，按 id 从新到旧最多 1000 个）。返回的字段和脱敏与 `/api/log/self` 完全一致（`stripAdminInfoFromLogs`、`FillLogSources`），主用户看不到渠道链路和计费标签。
+- `GET /api/sub-user/logs` 的筛选项与 `/api/log/self` 相同，另加 `user_id`。`user_id` 必须是自己的子用户（包括已删除的），不传表示全部子用户（包括已删除的，最多 900 个：没有删除的在前，其次是最近删除的）。900 这个数来自 SQLite 一条语句最多 999 个参数的限制（PostgreSQL 和 MySQL 是 65535）；席位上限是 500，没有删除的子用户总能全部带上，超出的只会是最早删除的那些，它们的日志仍然可以单独指定 `user_id` 查。返回的字段和脱敏与 `/api/log/self` 完全一致（`stripAdminInfoFromLogs`、`FillLogSources`），主用户看不到渠道链路和计费标签。
 - 日志库可以是单独的库（`LOG_DB`），不能和 `users` 连表。先在主库取子用户的 id 列表，再用 `user_id IN (...)` 查日志。
 - `GET /api/sub-user/logs/stat` 返回同样筛选条件下的消耗合计，按 `user_id` 统计。现有的 `SumUsedQuota` 按用户名统计，子用户删除后用户名会变，所以不复用。
 - 子用户列表里直接带每个人的累计消耗和请求数（`users.used_quota`、`request_count`），不查日志。

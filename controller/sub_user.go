@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
@@ -262,4 +263,84 @@ func GetSubUserTransfers(c *gin.Context) {
 		"pageSize":    pageSize,
 		"total":       total,
 	})
+}
+
+// subUserLogMaxRangeSeconds 是一次查全部子用户的日志时，时间范围最长多少秒（31 天）。
+const subUserLogMaxRangeSeconds = 31 * 24 * 3600
+
+// subUserLogQuery 解析子用户日志接口的查询参数，返回要查的子用户 id 和筛选条件。
+// 筛选项与用户查自己的日志（/api/log/self）相同，另外可以用 user_id 指定一个子用户。
+func subUserLogQuery(c *gin.Context) ([]int, model.SubUserLogFilter, error) {
+	var filter model.SubUserLogFilter
+	subUserId := 0
+	if raw := c.Query("user_id"); raw != "" {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id <= 0 {
+			return nil, filter, model.ErrSubUserNotFound
+		}
+		subUserId = id
+	}
+	filter.LogType, _ = strconv.Atoi(c.Query("type"))
+	filter.StartTimestamp, _ = strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	filter.EndTimestamp, _ = strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	filter.ModelName = c.Query("model_name")
+	filter.TokenName = c.Query("token_name")
+	filter.XRequestId = c.Query("x_request_id")
+	filter.XResponseId = c.Query("x_response_id")
+	if subUserId == 0 {
+		// 查全部子用户是拿一组 user_id 加排序去查一张很大的表，必须有时间范围兜底：
+		// 没有给开始时间时只查结束时间（没给就是现在）之前的 24 小时，范围最长 31 天。
+		// 查单个子用户时没有这个限制，与用户查自己的日志一样。
+		if filter.EndTimestamp <= 0 {
+			filter.EndTimestamp = time.Now().Unix()
+		}
+		if filter.StartTimestamp <= 0 {
+			filter.StartTimestamp = filter.EndTimestamp - 24*3600
+		}
+		if filter.EndTimestamp-filter.StartTimestamp > subUserLogMaxRangeSeconds {
+			return nil, filter, model.ErrSubUserLogRangeTooLong
+		}
+	}
+	userIds, err := model.SubUserIdsForLogs(c.GetInt("id"), subUserId)
+	return userIds, filter, err
+}
+
+// GetSubUserLogs 查看子用户的调用日志，新的在前。不传 user_id 时是全部子用户。
+// 包括已删除的子用户；看不到自己的日志（那是 /api/log/self）。
+func GetSubUserLogs(c *gin.Context) {
+	page, pageSize := subUserPaging(c)
+	userIds, filter, err := subUserLogQuery(c)
+	if err != nil {
+		subUserFail(c, err)
+		return
+	}
+	logs, total, err := model.GetSubUserLogsAndCount(userIds, filter, page, pageSize)
+	if err != nil {
+		subUserFail(c, err)
+		return
+	}
+	// 与用户查自己的日志时一样处理：去掉渠道链路和计费标签，补上来源名。
+	stripAdminInfoFromLogs(logs)
+	model.FillLogSources(logs)
+	subUserSuccess(c, gin.H{
+		"list":        logs,
+		"currentPage": page,
+		"pageSize":    pageSize,
+		"total":       total,
+	})
+}
+
+// GetSubUserLogsStat 返回同样筛选条件下子用户消费的额度合计。
+func GetSubUserLogsStat(c *gin.Context) {
+	userIds, filter, err := subUserLogQuery(c)
+	if err != nil {
+		subUserFail(c, err)
+		return
+	}
+	quota, err := model.SumSubUserUsedQuota(userIds, filter)
+	if err != nil {
+		subUserFail(c, err)
+		return
+	}
+	subUserSuccess(c, gin.H{"quota": quota})
 }
