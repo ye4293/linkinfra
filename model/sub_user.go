@@ -673,6 +673,22 @@ func GetSubUserSummary(parentId int) (*SubUserSummary, error) {
 	return summary, nil
 }
 
+// CountSubUsers 返回主用户名下没有删除的子用户数，也就是已用的席位数。
+//
+// 前端靠它决定显不显示成员管理的入口：席位被管理员调成 0 之后，已有的成员仍然要能管理
+// （禁用、收回余额），所以入口不能只看席位数。
+// 表结构还没有准备好时（发布期间）不可能有子用户，返回 0，不去查还不存在的列。
+func CountSubUsers(parentId int) (int, error) {
+	if !subUserSchemaReady() {
+		return 0, nil
+	}
+	var count int64
+	if err := ownedSubUsers(DB, parentId).Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return int(count), nil
+}
+
 // UpdateSubUser 修改子用户的显示名、重置密码。两个参数为 nil 表示不改那一项。
 //
 // 重置密码时同时换掉 access token：这个子用户已经登录的控制台会话随之失效，

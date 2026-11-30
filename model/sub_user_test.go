@@ -463,6 +463,10 @@ func TestSubUserSchemaReadyNeedsWholeSchema(t *testing.T) {
 			summary, err := GetSubUserSummary(1)
 			require.NoError(t, err)
 			require.Equal(t, SubUserSummary{}, *summary)
+			// 已用席位数不去查还不存在的列。
+			used, err := CountSubUsers(1)
+			require.NoError(t, err)
+			require.Zero(t, used)
 
 			require.NoError(t, db.AutoMigrate(&User{}, &GroupConfig{}, &SubUserTransfer{}))
 			require.True(t, subUserSchemaReady())
@@ -919,6 +923,24 @@ func TestSubUserScopeNeverMatchesMainAccounts(t *testing.T) {
 	stored := reloadTestUser(t, db, first.Id)
 	require.Equal(t, "first", stored.DisplayName)
 	require.Equal(t, common.UserStatusEnabled, stored.Status)
+}
+
+// 已用席位数：名下没有删除的子用户，禁用的也算；已删除的、别人名下的不算。
+func TestCountSubUsers(t *testing.T) {
+	db := newSubUserTestDB(t)
+	addTestUser(t, db, 1, "owner")
+	addTestUser(t, db, 2, "other")
+	addTestUser(t, db, 3, "plain")
+	addTestUser(t, db, 11, "enabled", childOf(1))
+	addTestUser(t, db, 12, "disabled", childOf(1), func(u *User) { u.Status = common.UserStatusDisabled })
+	addTestUser(t, db, 13, "deleted", childOf(1), func(u *User) { u.Status = common.UserStatusDeleted })
+	addTestUser(t, db, 21, "theirs", childOf(2))
+
+	for parentId, want := range map[int]int{1: 2, 2: 1, 3: 0, 11: 0, 0: 0, -1: 0, 999: 0} {
+		got, err := CountSubUsers(parentId)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "parent %d", parentId)
+	}
 }
 
 // 开着 Redis 时：禁用和启用子用户立即对令牌鉴权生效。

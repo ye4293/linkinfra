@@ -8,6 +8,14 @@
 
 ## 2026-12-01
 
+### feat(sub-user): 个人资料里返回已用的席位数
+- **分支**: `sub-user`
+- **类型**: feat / test / docs
+- **涉及文件**: `controller/user.go`、`model/sub_user.go`；测试 `model/sub_user_test.go`、`router/sub_user_existing_api_test.go`；`docs/plans/2026-11-30-sub-user-management.md`
+- **说明**: `GET /api/user/self` 多了 `sub_user_seats_used`（名下没有删除的子用户数，禁用的也算；子用户自己看到的是 0）。写前端菜单时发现只靠席位数决定显不显示“团队”入口不够：管理员把一个账号或一个等级的席位调成 0 之后，已有的成员仍然要能禁用、收回余额，入口不能跟着消失。前端改为席位数大于 0 或者已有成员时显示。表结构没有就绪时（发布期间）不去查还不存在的列，返回 0。
+- **验证**: 新增 1 个测试、扩充 2 个。变异检查 5 处，对应的测试全部失败。`go build ./...`、`go vet ./...` 通过。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`
+
 ### test(sub-user): 用真实的二进制做本地联调和滚动发布演练，修掉演练发现的一处不一致
 - **分支**: `sub-user`
 - **类型**: test / fix / docs

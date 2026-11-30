@@ -213,7 +213,7 @@ Checkout 这一条退款后不扣回是现有情况，与子用户无关，本�
 | 位置 | 改动 |
 |---|---|
 | `POST /api/user/login`（`setupLogin`） | 响应里加 `parent_id`（所属主用户，主用户自己是 0）和 `sub_user_seats` |
-| `GET /api/user/self` | 多出 `parent_id`、`sub_user_seats`（管理员单独设置的值，-1 表示按等级）、`sub_user_seat_limit`（当前生效的席位数）；子用户返回主用户的分组，不再自动生成邀请码 |
+| `GET /api/user/self` | 多出 `parent_id`、`sub_user_seats`（管理员单独设置的值，-1 表示按等级）、`sub_user_seat_limit`（当前生效的席位数）、`sub_user_seats_used`（名下没有删除的子用户数）；子用户返回主用户的分组，不再自动生成邀请码 |
 | `PUT /api/user/`（管理员） | 可以改 `sub_user_seats`，不能改 `parent_id`，见下 |
 | `POST /api/user/manage`、`DELETE /api/user/:id`、`POST /api/user/batchdelete`、`DELETE /api/user/self` | 2.5 里的删除和提升限制 |
 | 注册、OAuth 建号（`User.Insert`） | 不写两列新列；邀请人是子用户时按没有邀请人处理 |
@@ -233,7 +233,7 @@ Checkout 这一条退款后不扣回是现有情况，与子用户无关，本�
 以下基于对前端仓库的只读调研，关键几处（鉴权方式、日志表格、菜单过滤）已经对照代码核对过，行号没有逐一复核。
 
 1. 会话：登录响应里的 `parent_id` 映射进会话，字段名 `parentId`，涉及 `auth.config.ts` 的 `authorize` 映射、jwt 和 session 回调，以及 `types/next-auth.d.ts`。会话 30 天有效，只在登录时写入；`parent_id` 创建后不变，可以放。席位数会变，不放进会话。
-2. 菜单：`constants/data.ts` 加一项 `Team`（`/dashboard/team`）。菜单现在只按 `roles` 过滤（`components/layout/sidebar.tsx`、`mobile-sidebar.tsx`、`components/dashboard-nav.tsx`），给 `NavItem`（`types/index.ts`）加一个 `mainAccountOnly`，子用户看不到 `Team` 和 `Billing`。`Team` 只在席位数大于 0 时显示，席位数取自 `/api/user/self`。
+2. 菜单：`constants/data.ts` 加一项 `Team`（`/dashboard/team`）。菜单现在只按 `roles` 过滤（`components/layout/sidebar.tsx`、`mobile-sidebar.tsx`、`components/dashboard-nav.tsx`），给 `NavItem`（`types/index.ts`）加一个 `mainAccountOnly`，子用户看不到 `Team` 和 `Billing`。`Team` 在席位数大于 0、或者名下已经有成员时显示，两个数都取自 `/api/user/self`（`sub_user_seat_limit`、`sub_user_seats_used`）。只看席位数不够：管理员把席位调成 0 之后，已有的成员仍然要能禁用、收回余额（2.2），入口不能跟着消失。
 3. 页面 `app/dashboard/team/page.tsx`，内容放在 `sections/team/`，按现有模块的写法组织（`views/listing-page.tsx` 加 `tables/` 下的四个文件），表格用通用的 `components/ui/table/data-table.tsx`。
    - 顶部：席位（已用 / 总数）、子用户余额合计、新建按钮（席位满时禁用）。
    - 列表：用户名和显示名、状态、余额、累计消耗、请求数、操作（划拨、回收、启用或禁用、重置密码、删除）。

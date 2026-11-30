@@ -418,11 +418,18 @@ func GetSelf(c *gin.Context) {
 		if group, groupErr := model.GetUserGroup(user.Id); groupErr == nil && group != "" {
 			user.Group = group
 		}
-	} else if seats, seatsErr := model.EffectiveSubUserSeats(user); seatsErr == nil {
-		self.SubUserSeatLimit = seats
 	} else {
-		// 席位只影响界面上是否显示成员管理的入口，查不到时按没有席位返回，不让整个接口失败。
-		logger.Error(c.Request.Context(), "failed to load sub-user seats: "+seatsErr.Error())
+		// 席位只影响界面上是否显示成员管理的入口，查不到时按没有席位、没有成员返回，不让整个接口失败。
+		if seats, seatsErr := model.EffectiveSubUserSeats(user); seatsErr == nil {
+			self.SubUserSeatLimit = seats
+		} else {
+			logger.Error(c.Request.Context(), "failed to load sub-user seats: "+seatsErr.Error())
+		}
+		if used, usedErr := model.CountSubUsers(user.Id); usedErr == nil {
+			self.SubUserSeatsUsed = used
+		} else {
+			logger.Error(c.Request.Context(), "failed to count sub-users: "+usedErr.Error())
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -432,12 +439,15 @@ func GetSelf(c *gin.Context) {
 	return
 }
 
-// selfProfile 是 GET /api/user/self 返回的内容：用户自己的资料，加上按等级算出来的席位数。
+// selfProfile 是 GET /api/user/self 返回的内容：用户自己的资料，加上席位数和已用的席位数。
 type selfProfile struct {
 	*model.User
 	// SubUserSeatLimit 是当前生效的子用户席位数（管理员单独设置的优先，否则按等级）。
 	// User 里的 sub_user_seats 是管理员单独设置的原始值，-1 表示没有设置。
 	SubUserSeatLimit int `json:"sub_user_seat_limit"`
+	// SubUserSeatsUsed 是名下没有删除的子用户数。席位数可以比它小（管理员调低之后），
+	// 前端只要两者有一个大于 0 就显示成员管理的入口。子用户自己看到的是 0。
+	SubUserSeatsUsed int `json:"sub_user_seats_used"`
 }
 
 func UpdateUser(c *gin.Context) {

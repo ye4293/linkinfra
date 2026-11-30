@@ -24,6 +24,7 @@ type selfView struct {
 	ParentId         int    `json:"parent_id"`
 	SubUserSeats     int    `json:"sub_user_seats"`
 	SubUserSeatLimit int    `json:"sub_user_seat_limit"`
+	SubUserSeatsUsed int    `json:"sub_user_seats_used"`
 }
 
 // 登录响应里带着所属主用户的 id，前端据此区分子用户。
@@ -72,6 +73,8 @@ func TestSelfProfileForMainAndSubUsers(t *testing.T) {
 
 	view = self(member)
 	require.Equal(t, selfView{Id: member.Id, Username: "member", Group: "Scale", ParentId: owner.Id, SubUserSeats: model.SubUserSeatsFollowTier, SubUserSeatLimit: 0}, view)
+	// 主用户这边多了一个已用的席位；子用户自己看到的是 0（上面的比较里）。
+	require.Equal(t, 1, self(owner).SubUserSeatsUsed)
 	// 主用户的分组变了，子用户看到的跟着变。
 	env.setUserColumns(owner.Id, map[string]interface{}{"group": "Start"})
 	require.Equal(t, "Start", self(member).Group)
@@ -86,6 +89,12 @@ func TestSelfProfileForMainAndSubUsers(t *testing.T) {
 	view = self(owner)
 	require.Zero(t, view.SubUserSeats)
 	require.Zero(t, view.SubUserSeatLimit)
+	// 席位调成 0 之后已有的成员还在：前端靠这个数继续显示成员管理的入口。
+	require.Equal(t, 1, view.SubUserSeatsUsed)
+	// 禁用的成员仍然占着席位，删除之后才空出来。
+	env.setUserColumns(member.Id, map[string]interface{}{"status": common.UserStatusDisabled})
+	require.Equal(t, 1, self(owner).SubUserSeatsUsed)
+	env.setUserColumns(member.Id, map[string]interface{}{"status": common.UserStatusEnabled})
 	// 子用户的席位列即使被直接改成了正数，生效的席位仍然是 0。
 	env.setUserColumns(member.Id, map[string]interface{}{"sub_user_seats": 9})
 	require.Zero(t, self(member).SubUserSeatLimit)
