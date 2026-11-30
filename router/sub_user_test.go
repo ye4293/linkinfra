@@ -682,6 +682,8 @@ func TestSubUserAPIBeforeColumnsExist(t *testing.T) {
 func TestSubUserAPIHidesInternalErrors(t *testing.T) {
 	env := newConsoleEnv(t)
 	owner := env.addUser("owner", common.RoleCommonUser)
+	// 这个实例先确认过表结构就绪，之后等级配置表读不了了。
+	require.True(t, env.as(owner).get("/api/sub-user/").Success)
 	require.NoError(t, env.db.Migrator().DropTable(&model.GroupConfig{}))
 
 	const generic = "The operation failed, please try again later."

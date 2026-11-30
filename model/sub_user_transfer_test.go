@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -688,16 +689,43 @@ func TestSubUserTransfersNeedLedgerTable(t *testing.T) {
 	owner := addTestUser(t, db, 1, "owner", withQuota(1000))
 	member := addTestUser(t, db, 2, "member", childOf(owner.Id), withQuota(100))
 	debtor := addTestUser(t, db, 3, "debtor", childOf(owner.Id), withQuota(-10))
+	// 这个实例已经确认过表结构就绪，之后流水表不见了（例如被误删）：写流水失败，整个操作回滚。
+	require.True(t, subUserSchemaReady())
 	require.NoError(t, db.Migrator().DropTable(&SubUserTransfer{}))
 	before := allUserRows(t, db)
 
+	var known *SubUserError
 	_, err := AllocateSubUserQuota(owner.Id, member.Id, 100)
 	require.Error(t, err)
+	require.False(t, errors.As(err, &known), "这是内部错误，不是可以直接给用户看的那一类")
 	_, err = ReclaimSubUserQuota(owner.Id, member.Id, 50, false)
 	require.Error(t, err)
 	require.Error(t, SettleSubUserDebts(owner.Id))
 	require.Equal(t, before, allUserRows(t, db))
 	require.EqualValues(t, -10, quotaOf(t, db, debtor.Id))
+}
+
+// 流水表还没有建出来（发布期间）：表结构不算就绪，余额操作返回“还不可用”，清算什么也不做。
+func TestSubUserTransfersBeforeLedgerTableExists(t *testing.T) {
+	db := setupTestDB(t, &User{}, &GroupConfig{}, &Log{}, &Option{})
+	owner := addTestUser(t, db, 1, "owner", withQuota(1000))
+	member := addTestUser(t, db, 2, "member", childOf(owner.Id), withQuota(-10))
+	before := allUserRows(t, db)
+
+	require.False(t, subUserSchemaReady())
+	_, err := AllocateSubUserQuota(owner.Id, member.Id, 100)
+	require.ErrorIs(t, err, ErrSubUserNotReady)
+	_, err = ReclaimSubUserQuota(owner.Id, member.Id, 50, true)
+	require.ErrorIs(t, err, ErrSubUserNotReady)
+	_, _, err = ListSubUserTransfers(owner.Id, 0, 0, 0, 0, 1, 10)
+	require.ErrorIs(t, err, ErrSubUserNotReady)
+	_, err = CreateSubUser(owner.Id, "late", testMemberPassword, "", 0)
+	require.ErrorIs(t, err, ErrSubUserNotReady)
+	require.NoError(t, SettleSubUserDebts(owner.Id))
+	settled, err := SettleAllSubUserDebts()
+	require.NoError(t, err)
+	require.Zero(t, settled)
+	require.Equal(t, before, allUserRows(t, db))
 }
 
 func TestListSubUserTransfers(t *testing.T) {

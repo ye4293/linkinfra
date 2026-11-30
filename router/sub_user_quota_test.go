@@ -294,17 +294,41 @@ func TestSubUserListSettlesBalances(t *testing.T) {
 	require.EqualValues(t, 2, env.listTransfers(owner, "").Total)
 }
 
-// 流水表还不存在（发布期间）：列表照常显示，余额接口报错而不是假装成功。
-func TestSubUserQuotaAPIBeforeLedgerTableExists(t *testing.T) {
+// 流水表还没有建出来（发布期间）：子用户的表结构不算就绪。列表照常显示（空的），其余接口返回“还不可用”。
+func TestSubUserAPIBeforeLedgerTableExists(t *testing.T) {
 	env := newConsoleEnv(t)
+	require.NoError(t, env.db.Migrator().DropTable(&model.SubUserTransfer{}))
 	owner := env.addOwner("owner", 5, withBalance(1000))
-	member := env.newMember(owner, "member")
-	env.setUserColumns(member.Id, map[string]interface{}{"quota": -20})
 	before := env.userRows()
-	const generic = "The operation failed, please try again later."
+	const notReady = "Team management is not available yet, please try again in a few minutes."
 
 	listed := env.as(owner).get("/api/sub-user/")
 	require.True(t, listed.Success, listed.Raw)
+	var page memberPage
+	listed.decode(t, &page)
+	require.Empty(t, page.List)
+	for name, result := range map[string]apiResult{
+		"创建":    env.as(owner).call("POST", "/api/sub-user/", `{"username":"early","password":"console-pass-1"}`),
+		"创建时划拨": env.as(owner).call("POST", "/api/sub-user/", `{"username":"funded","password":"console-pass-1","quota":100}`),
+		"划拨":    env.as(owner).call("POST", "/api/sub-user/quota", `{"id":5,"action":"allocate","quota":100}`),
+		"流水":    env.as(owner).get("/api/sub-user/transfers"),
+		"日志":    env.as(owner).get("/api/sub-user/logs"),
+	} {
+		require.False(t, result.Success, name)
+		require.Equal(t, notReady, result.Message, name)
+	}
+	require.Equal(t, before, env.userRows())
+}
+
+// 表结构就绪之后流水表不见了（例如被误删）：余额接口报错而不是假装成功，余额不动，不把数据库的报错带给用户。
+func TestSubUserQuotaAPIWhenLedgerTableIsGone(t *testing.T) {
+	env := newConsoleEnv(t)
+	owner := env.addOwner("owner", 5, withBalance(1000))
+	member := env.newMember(owner, "member")
+	require.NoError(t, env.db.Migrator().DropTable(&model.SubUserTransfer{}))
+	before := env.userRows()
+	const generic = "The operation failed, please try again later."
+
 	for name, result := range map[string]apiResult{
 		"划拨":    env.as(owner).call("POST", "/api/sub-user/quota", map[string]interface{}{"id": member.Id, "action": "allocate", "quota": 100}),
 		"流水":    env.as(owner).get("/api/sub-user/transfers"),
@@ -315,4 +339,10 @@ func TestSubUserQuotaAPIBeforeLedgerTableExists(t *testing.T) {
 		require.NotContains(t, result.Raw, "sub_user_transfers", name)
 	}
 	require.Equal(t, before, env.userRows())
+	// 列表本身照常显示：清算失败只记日志。
+	env.setUserColumns(member.Id, map[string]interface{}{"quota": -20})
+	listed := env.as(owner).get("/api/sub-user/")
+	require.True(t, listed.Success, listed.Raw)
+	require.EqualValues(t, -20, env.reload(member.Id).Quota)
+	require.EqualValues(t, 1000, env.reload(owner.Id).Quota)
 }

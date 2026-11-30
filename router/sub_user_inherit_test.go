@@ -307,4 +307,31 @@ func TestConsoleAPIsBeforeSubUserColumnsExist(t *testing.T) {
 	failed := admin.call("PUT", "/api/group-config/", `{"id":1,"group_key":"Start","display_name":"Start C","discount":0.9,"sub_user_seats":4}`)
 	require.False(t, failed.Success, failed.Raw)
 	require.Equal(t, "Start B", listGroupConfigs(t, admin)["Start"].DisplayName)
+
+	// 给账号设置席位同样报错而不是假装成功，同一次保存里的其他字段也不生效。
+	failed = admin.call("PUT", "/api/user/", `{"id":2,"display_name":"seated","sub_user_seats":5}`)
+	require.False(t, failed.Success, failed.Raw)
+	require.NoError(t, env.db.Table("users").Select("display_name, quota").Where("id = ?", 2).Scan(&stored).Error)
+	require.Equal(t, "renamed", stored.DisplayName)
+
+	// 删除用户（状态层面的删除和批量删除）照常工作。
+	for _, row := range []map[string]interface{}{
+		{"id": 10, "username": "doomed-a", "password": "x", "role": common.RoleCommonUser, "status": common.UserStatusEnabled, "access_token": "access-doomed-a", "aff_code": "aff10", "group": "Start"},
+		{"id": 11, "username": "doomed-b", "password": "x", "role": common.RoleCommonUser, "status": common.UserStatusEnabled, "access_token": "access-doomed-b", "aff_code": "aff11", "group": "Start"},
+		{"id": 12, "username": "doomed-c", "password": "x", "role": common.RoleCommonUser, "status": common.UserStatusEnabled, "access_token": "access-doomed-c", "aff_code": "aff12", "group": "Start"},
+	} {
+		require.NoError(t, env.db.Table("users").Create(row).Error)
+	}
+	removed := admin.call("POST", "/api/user/manage", map[string]string{"username": "doomed-a", "action": "delete"})
+	require.True(t, removed.Success, removed.Raw)
+	removed = env.withToken("Bearer access-doomed-b").call("DELETE", "/api/user/self", nil)
+	require.True(t, removed.Success, removed.Raw)
+	var statuses []int
+	require.NoError(t, env.db.Table("users").Where("id IN ?", []int{10, 11}).Order("id").Pluck("status", &statuses).Error)
+	require.Equal(t, []int{common.UserStatusDeleted, common.UserStatusDeleted}, statuses)
+	removed = admin.call("POST", "/api/user/batchdelete", map[string][]int{"ids": {12}})
+	require.True(t, removed.Success, removed.Raw)
+	var left int64
+	require.NoError(t, env.db.Table("users").Where("id = ?", 12).Count(&left).Error)
+	require.Zero(t, left)
 }

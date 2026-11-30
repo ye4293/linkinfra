@@ -47,6 +47,17 @@ func validateGroupConfigRanges(config *model.GroupConfig) string {
 	return ""
 }
 
+// groupConfigView 是返回给后台的等级配置。
+//
+// 席位这一列还不存在时（发布期间新版本的实例先于主节点启动），响应里不带 sub_user_seats，
+// 而不是带一个 0：后台的表单如果是在加列之前打开的、加列之后才保存，带回来的 0 会被当成一次修改，
+// 把主节点刚写入的默认席位清成 0。不带这个字段，保存时就是“没有提交”，不动这一列。
+// （外层的同名字段优先于嵌入结构体里的；它是 nil 时整个字段不输出。）
+type groupConfigView struct {
+	model.GroupConfig
+	SubUserSeats *int `json:"sub_user_seats,omitempty"`
+}
+
 // GetAllGroupConfigs 获取所有分组等级配置
 func GetAllGroupConfigs(c *gin.Context) {
 	configs, err := model.GetAllGroupConfigs()
@@ -57,10 +68,18 @@ func GetAllGroupConfigs(c *gin.Context) {
 		})
 		return
 	}
+	seatsAvailable := model.SubUserSchemaReady()
+	views := make([]groupConfigView, len(configs))
+	for i := range configs {
+		views[i].GroupConfig = configs[i]
+		if seatsAvailable {
+			views[i].SubUserSeats = &configs[i].SubUserSeats
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    configs,
+		"data":    views,
 	})
 }
 

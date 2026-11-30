@@ -54,7 +54,11 @@ func useConsoleDB(t *testing.T, extraModels ...interface{}) *gorm.DB {
 	require.NoError(t, err)
 	// ":memory:" 下每个连接是一个独立的库，限制为单连接。
 	sqlDB.SetMaxOpenConns(1)
-	models := append([]interface{}{&model.User{}, &model.Token{}, &model.Log{}, &model.Option{}, &model.GroupConfig{}}, extraModels...)
+	models := append([]interface{}{
+		&model.User{}, &model.Token{}, &model.Log{}, &model.Option{},
+		// 子用户的表结构：users 的两列、等级配置的席位列和余额流水表都在，才算就绪。
+		&model.GroupConfig{}, &model.SubUserTransfer{},
+	}, extraModels...)
 	require.NoError(t, db.AutoMigrate(models...))
 
 	oldDB, oldLogDB := model.DB, model.LOG_DB

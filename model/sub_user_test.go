@@ -17,10 +17,10 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// newSubUserTestDB 建一个带用户、等级配置、日志和选项表的测试库。
+// newSubUserTestDB 建一个子用户的表结构齐全的测试库：用户、等级配置、余额流水，另有日志和选项表。
 func newSubUserTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	return setupTestDB(t, &User{}, &GroupConfig{}, &Log{}, &Option{})
+	return setupTestDB(t, &User{}, &GroupConfig{}, &SubUserTransfer{}, &Log{}, &Option{})
 }
 
 // addTestUser 直接在库里建一个启用状态的用户。没有填邀请码时这一列留 NULL（子用户就是这样）。
@@ -272,9 +272,10 @@ func TestSubUserEnabledCacheFollowsParent(t *testing.T) {
 	require.NoError(t, (&User{Id: parent.Id, Status: common.UserStatusEnabled}).Update(false))
 	require.True(t, enabled(child.Id))
 
-	// 删除主用户。
-	require.NoError(t, DeleteUserById(parent.Id))
-	require.False(t, enabled(child.Id))
+	// 还有成员的主用户不能删除：被拒绝，成员照常可用。
+	require.ErrorIs(t, DeleteUserById(parent.Id), ErrUserHasSubUsers)
+	require.Equal(t, common.UserStatusEnabled, reloadTestUser(t, db, parent.Id).Status)
+	require.True(t, enabled(child.Id))
 
 	// 子用户自己的状态变化只清自己的缓存。
 	require.True(t, enabled(stranger.Id))
@@ -309,9 +310,9 @@ func TestSubUserCannotBeInviter(t *testing.T) {
 func TestUserQueriesBeforeSubUserColumnsExist(t *testing.T) {
 	db := newSubUserTestDB(t)
 	fake := redistest.Use(t)
-	oldInterval := subUserSchemaProbeInterval
-	subUserSchemaProbeInterval = time.Hour
-	t.Cleanup(func() { subUserSchemaProbeInterval = oldInterval })
+	oldInterval := SubUserSchemaProbeInterval
+	SubUserSchemaProbeInterval = time.Hour
+	t.Cleanup(func() { SubUserSchemaProbeInterval = oldInterval })
 	require.NoError(t, db.Create(&[]GroupConfig{
 		{GroupKey: "Start", DisplayName: "Start", Discount: 1, SortOrder: 0, UpgradeThreshold: 0},
 		{GroupKey: "Scale", DisplayName: "Scale", Discount: 1, SortOrder: 1, UpgradeThreshold: 1000},
@@ -332,27 +333,34 @@ func TestUserQueriesBeforeSubUserColumnsExist(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "newcomer", loaded.Username)
 	require.Empty(t, loaded.Password)
+	// 席位读出来是“按等级”（-1），不是 0：0 的意思是管理员把这个账号的席位设成了 0。
+	require.Equal(t, SubUserSeatsFollowTier, loaded.SubUserSeats)
 	full, err := GetUserById(registered.Id, true)
 	require.NoError(t, err)
 	require.NotEmpty(t, full.Password)
 	require.Zero(t, full.ParentId)
+	require.Equal(t, SubUserSeatsFollowTier, full.SubUserSeats)
 
 	page, total, err := GetCurrentPageUsersAndCount(1, 10)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
 	require.Len(t, page, 1)
 	require.Empty(t, page[0].Password)
+	require.Equal(t, SubUserSeatsFollowTier, page[0].SubUserSeats)
 	all, err := GetAllUsers(0, 10)
 	require.NoError(t, err)
 	require.Len(t, all, 1)
+	require.Equal(t, SubUserSeatsFollowTier, all[0].SubUserSeats)
 	found, total, err := SearchUsersAndCount("newcomer", 1, 10, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
 	require.Len(t, found, 1)
 	require.Empty(t, found[0].Password)
+	require.Equal(t, SubUserSeatsFollowTier, found[0].SubUserSeats)
 	matched, err := SearchUsers("newcomer")
 	require.NoError(t, err)
 	require.Len(t, matched, 1)
+	require.Equal(t, SubUserSeatsFollowTier, matched[0].SubUserSeats)
 
 	// 计价和鉴权用到的读取。
 	group, err := CacheGetUserGroup(registered.Id)
@@ -387,9 +395,9 @@ func TestUserQueriesBeforeSubUserColumnsExist(t *testing.T) {
 	// 主节点完成加列。
 	require.NoError(t, db.AutoMigrate(&User{}, &GroupConfig{}))
 	require.False(t, subUserSchemaReady(), "刚确认过列不存在，间隔之内不重复查询")
-	subUserSchemaProbeInterval = 0
+	SubUserSchemaProbeInterval = 0
 	require.True(t, subUserSchemaReady())
-	subUserSchemaProbeInterval = time.Hour
+	SubUserSchemaProbeInterval = time.Hour
 	require.True(t, subUserSchemaReady(), "确认存在之后不再查询")
 
 	migrated := reloadTestUser(t, db, registered.Id)
@@ -417,21 +425,37 @@ func TestInsertAlwaysCreatesMainAccount(t *testing.T) {
 	require.Equal(t, SubUserSeatsFollowTier, user.SubUserSeats)
 }
 
-// 主节点加列是两条语句，中间有一瞬间只有其中一列：两列都在才算准备好。
-func TestSubUserSchemaReadyNeedsBothColumns(t *testing.T) {
-	for _, missing := range []string{"parent_id", "sub_user_seats"} {
-		t.Run("缺 "+missing, func(t *testing.T) {
+// 主节点的迁移是一条一条执行的，中间有只完成了一部分的时刻：
+// users 的两列、等级配置的席位列、余额流水表四处都在，才算表结构就绪。
+func TestSubUserSchemaReadyNeedsWholeSchema(t *testing.T) {
+	missing := map[string]func(db *gorm.DB) error{
+		"users.parent_id":              func(db *gorm.DB) error { return db.Migrator().DropColumn(&User{}, "parent_id") },
+		"users.sub_user_seats":         func(db *gorm.DB) error { return db.Migrator().DropColumn(&User{}, "sub_user_seats") },
+		"group_configs.sub_user_seats": func(db *gorm.DB) error { return db.Migrator().DropColumn(&GroupConfig{}, "sub_user_seats") },
+		"sub_user_transfers 表":         func(db *gorm.DB) error { return db.Migrator().DropTable(&SubUserTransfer{}) },
+		"group_configs 表":              func(db *gorm.DB) error { return db.Migrator().DropTable(&GroupConfig{}) },
+	}
+	for name, drop := range missing {
+		t.Run("缺 "+name, func(t *testing.T) {
 			db := newSubUserTestDB(t)
-			oldInterval := subUserSchemaProbeInterval
-			subUserSchemaProbeInterval = 0
-			t.Cleanup(func() { subUserSchemaProbeInterval = oldInterval })
-			require.NoError(t, db.Migrator().DropColumn(&User{}, missing))
+			oldInterval := SubUserSchemaProbeInterval
+			SubUserSchemaProbeInterval = 0
+			t.Cleanup(func() { SubUserSchemaProbeInterval = oldInterval })
+			addTestUser(t, db, 1, "owner", func(u *User) { u.SubUserSeats = 5 })
+			require.NoError(t, drop(db))
 
 			require.False(t, subUserSchemaReady())
+			require.False(t, SubUserSchemaReady())
 			require.Equal(t, []string{"password", "parent_id", "sub_user_seats"}, userReadOmits())
 			require.Nil(t, subUserIds(1))
+			_, err := CreateSubUser(1, "early", testMemberPassword, "", 0)
+			require.ErrorIs(t, err, ErrSubUserNotReady)
+			// 这时读出来的席位是“按等级”，不管库里有没有这一列、里面是什么。
+			loaded, err := GetUserById(1, false)
+			require.NoError(t, err)
+			require.Equal(t, SubUserSeatsFollowTier, loaded.SubUserSeats)
 
-			require.NoError(t, db.AutoMigrate(&User{}))
+			require.NoError(t, db.AutoMigrate(&User{}, &GroupConfig{}, &SubUserTransfer{}))
 			require.True(t, subUserSchemaReady())
 			require.Equal(t, []string{"password"}, userReadOmits())
 		})

@@ -56,10 +56,22 @@ var (
 	ErrSubUserOwnerUnavailable = &SubUserError{"This account cannot manage members."}
 	// ErrSubUserCreateTooFrequent 表示这个主用户最近创建的子用户太多（见 subUserCreateLimit）。
 	ErrSubUserCreateTooFrequent = &SubUserError{"Too many members were created recently, please try again later."}
+	// ErrUserHasSubUsers 表示要删除的账号名下还有没有删除的子用户。
+	ErrUserHasSubUsers = &SubUserError{"This account still has team members. Remove the members first."}
+	// ErrTeamAccountsBatchDelete 表示批量删除的账号里有子用户，或者有名下有过子用户的主用户。
+	// 批量删除是把行从库里删掉：子用户的余额没有地方可退，主用户的行没了之后名下的子用户也没有人管。
+	ErrTeamAccountsBatchDelete = &SubUserError{"Team member accounts, and accounts that have team members, cannot be deleted in batch. Delete them one by one."}
+	// ErrSubUserCannotBeAdmin 表示试图把子用户提升为管理员。
+	ErrSubUserCannotBeAdmin = &SubUserError{"Team member accounts cannot be administrators."}
+	// ErrSubUserInheritsBilling 表示试图单独修改子用户的等级分组或渠道折扣：这两项跟随主用户。
+	ErrSubUserInheritsBilling = &SubUserError{"The tier and channel discounts of a team member follow the owner account and cannot be changed here."}
+	// ErrSubUserHasNoSeats 表示试图给子用户设置席位：子用户不能再有子用户。
+	ErrSubUserHasNoSeats = &SubUserError{"Team member accounts cannot have seats."}
 )
 
-// subUserSchemaProbeInterval 是确认“列还不存在”之后，隔多久再查一次。
-var subUserSchemaProbeInterval = 5 * time.Second
+// SubUserSchemaProbeInterval 是确认“表结构还没有就绪”之后，隔多久再查一次。
+// 是变量而不是常量：测试里要调它来模拟“这个实例还不知道主节点已经完成迁移”的那几秒。
+var SubUserSchemaProbeInterval = 5 * time.Second
 
 var (
 	// subUserSchemaReadyFor 记下已经确认过有这两列的数据库连接。按连接记而不是记一个布尔值：
@@ -70,13 +82,14 @@ var (
 	subUserSchemaProbedAt time.Time
 )
 
-// subUserSchemaReady 报告 users 表是否已经有 parent_id 和 sub_user_seats 两列。
+// subUserSchemaReady 报告子用户用到的表结构是否已经全部就绪：users 的 parent_id 和 sub_user_seats 两列、
+// group_configs 的 sub_user_seats 一列，以及 sub_user_transfers 表。
 //
-// 这两列由主节点的 AutoMigrate 创建。发布期间可能有新版本的实例先于主节点启动，
-// 这时列还不存在：点名这两列的查询会报错，库里也不可能有子用户。
-// 所以按 parent_id 查子用户的地方先问这里，没准备好时直接跳过。
+// 它们由主节点的 AutoMigrate 创建。发布期间可能有新版本的实例先于主节点启动，
+// 这时它们还不存在：点名这些列的查询会报错，库里也不可能有子用户。
+// 所以按 parent_id 查子用户的地方先问这里，没准备好时直接跳过；子用户的接口这时返回“还不可用”。
 //
-// 确认存在之后不再查询；不存在时最多每 subUserSchemaProbeInterval 查一次。
+// 确认存在之后不再查询；不存在时最多每 SubUserSchemaProbeInterval 查一次。
 // 不要在事务里调用：查询用的是全局连接，连接池只有一个连接时（SQLite）会和事务互相等待。
 func subUserSchemaReady() bool {
 	db := DB
@@ -92,16 +105,40 @@ func subUserSchemaReady() bool {
 		return true
 	}
 	now := time.Now()
-	if subUserSchemaProbedDB == db && now.Sub(subUserSchemaProbedAt) < subUserSchemaProbeInterval {
+	if subUserSchemaProbedDB == db && now.Sub(subUserSchemaProbedAt) < SubUserSchemaProbeInterval {
 		return false
 	}
 	subUserSchemaProbedDB, subUserSchemaProbedAt = db, now
 	migrator := db.Migrator()
-	if migrator.HasColumn(&User{}, "parent_id") && migrator.HasColumn(&User{}, "sub_user_seats") {
+	if migrator.HasColumn(&User{}, "parent_id") && migrator.HasColumn(&User{}, "sub_user_seats") &&
+		migrator.HasColumn(&GroupConfig{}, groupConfigSeatsColumn) && migrator.HasTable(&SubUserTransfer{}) {
 		subUserSchemaReadyFor.Store(db)
 		return true
 	}
 	return false
+}
+
+// SubUserSchemaReady 报告子用户用到的表结构是否已经全部就绪（见 subUserSchemaReady）。
+func SubUserSchemaReady() bool {
+	return subUserSchemaReady()
+}
+
+// fillSubUserDefaultsBeforeSchema 在表结构还没有就绪时，把读出来的用户的席位设置标成“按等级”（-1）。
+//
+// 这时库里还没有 sub_user_seats 这一列，读出来的是 Go 的零值 0，而 0 的含义是“管理员把这个账号的席位
+// 设成了 0”。后台的用户表单会把读到的整个对象带回来保存：如果表单是在加列之前打开的、加列之后才保存，
+// 带回来的 0 就会被当成一次修改，把这个账号的席位写成 0。加列之后这一列的默认值是 -1，这里先按它返回。
+//
+// 只用在不在事务里的读取上（见 subUserSchemaReady 关于事务的说明）。
+func fillSubUserDefaultsBeforeSchema(users ...*User) {
+	if subUserSchemaReady() {
+		return
+	}
+	for _, user := range users {
+		if user != nil {
+			user.SubUserSeats = SubUserSeatsFollowTier
+		}
+	}
 }
 
 // IsAccountUsable 判断账号现在能不能用：自己是启用状态；子用户还要求主用户也是启用状态。
@@ -159,6 +196,49 @@ func subUserIds(parentId int) []int {
 		return nil
 	}
 	return ids
+}
+
+// OnUserGroupChanged 在一个用户的等级分组被改掉之后调用（管理员在后台修改时）：
+// 清掉它和名下子用户的分组缓存，新的分组立即用于计价；并把子用户行上的分组也改过来。
+func OnUserGroupChanged(userId int, group string) {
+	InvalidateUserGroupCache(userId)
+	syncSubUserGroupColumn(userId, group)
+}
+
+// SetUserSubUserSeats 设置管理员给一个主用户单独指定的席位数，SubUserSeatsFollowTier（-1）表示改回按等级取。
+// 只写这一列。0 也能写进去：GORM 按结构体更新时会跳过零值，所以不能和用户的其他字段一起写。
+func SetUserSubUserSeats(userId int, seats int) error {
+	if seats < SubUserSeatsFollowTier || seats > SubUserSeatsMax {
+		return newSubUserError("sub_user_seats must be between %d and %d.", SubUserSeatsFollowTier, SubUserSeatsMax)
+	}
+	if !subUserSchemaReady() {
+		return ErrSubUserNotReady
+	}
+	var user User
+	if err := DB.Where("id = ?", userId).First(&user).Error; err != nil {
+		return err
+	}
+	if user.ParentId != 0 {
+		return ErrSubUserHasNoSeats
+	}
+	return DB.Model(&User{}).Where("id = ? AND parent_id = 0", userId).Update("sub_user_seats", seats).Error
+}
+
+// ensureNoSubUsersLeft 在事务里确认一个账号名下没有“没有删除的子用户”，否则返回 ErrUserHasSubUsers。
+// 先锁住这个账号的行：创建子用户时也要先拿这把锁，所以“检查通过之后、删除之前又建了一个子用户”不会发生。
+func ensureNoSubUsersLeft(tx *gorm.DB, userId int) error {
+	var owner User
+	if err := forUpdate(tx).Where("id = ?", userId).Limit(1).Find(&owner).Error; err != nil {
+		return err
+	}
+	var count int64
+	if err := ownedSubUsers(tx, userId).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrUserHasSubUsers
+	}
+	return nil
 }
 
 // syncSubUserGroupColumn 把主用户的新分组写到子用户自己的行上。

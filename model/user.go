@@ -95,6 +95,7 @@ func GetCurrentPageUsersAndCount(page int, pageSize int) (users []*User, total i
 	if err != nil {
 		return nil, total, err
 	}
+	fillSubUserDefaultsBeforeSchema(users...)
 
 	// 返回用户列表、总数以及可能的错误信息
 	return users, total, nil
@@ -102,6 +103,7 @@ func GetCurrentPageUsersAndCount(page int, pageSize int) (users []*User, total i
 
 func GetAllUsers(startIdx int, num int) (users []*User, err error) {
 	err = DB.Order("id desc").Limit(num).Offset(startIdx).Omit(userReadOmits()...).Where("status != ?", common.UserStatusDeleted).Find(&users).Error
+	fillSubUserDefaultsBeforeSchema(users...)
 	return users, err
 }
 
@@ -131,6 +133,7 @@ func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (u
 
 	// 分页查询
 	err = query.Order("id DESC").Offset(offset).Limit(pageSize).Find(&users).Error
+	fillSubUserDefaultsBeforeSchema(users...)
 	return users, total, err
 }
 
@@ -140,6 +143,7 @@ func SearchUsers(keyword string) (users []*User, err error) {
 		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
 			helper.String2Int(keyword), keyword+"%", keyword+"%", keyword+"%").
 		Find(&users).Error
+	fillSubUserDefaultsBeforeSchema(users...)
 	return users, err
 }
 
@@ -154,6 +158,7 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	} else {
 		err = DB.Omit(userReadOmits()...).First(&user, "id = ?", id).Error
 	}
+	fillSubUserDefaultsBeforeSchema(&user)
 	return &user, err
 }
 
@@ -212,6 +217,19 @@ func DeleteUserById(id int) (err error) {
 }
 
 func DeleteUsersByIds(ids []int) error {
+	// 这里是把行从库里删掉。子用户的余额没有地方可退；主用户的行没了之后，名下的子用户
+	// （包括已经删除、余额还没有清算完的）也没有人管了。这两种账号都不能批量删除，要逐个删除。
+	if subUserSchemaReady() && len(ids) > 0 {
+		var inTeams int64
+		err := DB.Model(&User{}).
+			Where("(id IN ? AND parent_id <> 0) OR parent_id IN ?", ids, ids).Count(&inTeams).Error
+		if err != nil {
+			return err
+		}
+		if inTeams > 0 {
+			return ErrTeamAccountsBatchDelete
+		}
+	}
 
 	// 假设有一个全局的DB对象用于数据库操作
 	// 这里使用了GORM的Delete方法，其中`id IN (?)`是SQL语句的一部分，用于匹配IDs列表中的任何ID
@@ -301,18 +319,38 @@ func (user *User) Update(updatePassword bool) error {
 //
 // 只写这两列。调用方手里的 user 可能是之前读出来的整行，把整行写回去会用读到的旧值
 // 覆盖这期间变化的余额和用量。
+//
+// 名下还有没有删除的子用户时不能删（返回 ErrUserHasSubUsers）：主用户不可用时子用户也不可用，
+// 它们的余额也回不来了，要先把子用户处理掉。被删除的如果是子用户，它剩下的余额归主用户。
 func (user *User) Delete() error {
 	if user.Id == 0 {
 		return errors.New("id is required")
 	}
-	user.Username = fmt.Sprintf("deleted_%s", helper.GetUUID())
-	user.Status = common.UserStatusDeleted
-	err := DB.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]interface{}{
-		"username": user.Username,
-		"status":   user.Status,
-	}).Error
+	// 表结构是否准备好要在事务外面问（见 subUserSchemaReady）。没有准备好时不可能有子用户。
+	guardSubUsers := subUserSchemaReady()
+	username := fmt.Sprintf("deleted_%s", helper.GetUUID())
+	var balancesMoved []int
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if guardSubUsers {
+			var err error
+			if balancesMoved, err = prepareUserDeletion(tx, user.Id); err != nil {
+				return err
+			}
+		}
+		return tx.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]interface{}{
+			"username": username,
+			"status":   common.UserStatusDeleted,
+		}).Error
+	})
+	// 写库报错时也清缓存：报错不一定代表没有写进去。
 	InvalidateUserEnabledCache(user.Id)
-	return err
+	if err != nil {
+		return err
+	}
+	user.Username = username
+	user.Status = common.UserStatusDeleted
+	refreshQuotaCaches(balancesMoved...)
+	return nil
 }
 
 // UpdateUserStatusAndRole 只写状态和角色两列，传 0 的那一项不写。

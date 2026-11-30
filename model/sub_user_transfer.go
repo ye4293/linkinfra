@@ -283,51 +283,100 @@ func settleSubUserDebts(tx *gorm.DB, parentId int) ([]int, error) {
 	}
 	var settled []int
 	for _, id := range ids {
-		var child User
-		err := forUpdate(tx).Where("id = ? AND parent_id = ?", id, parentId).First(&child).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			continue
-		}
+		moved, err := settleOneSubUser(tx, parentId, id, false)
 		if err != nil {
 			return nil, err
 		}
-		balance := child.Quota
-		transferType := SubUserTransferSettleDebt
-		switch {
-		case balance < 0:
-		case balance > 0 && child.Status == common.UserStatusDeleted:
-			transferType = SubUserTransferReclaimDeleted
-		default:
-			// 锁到手的时候已经不需要清算了。
-			continue
+		if moved {
+			settled = append(settled, id)
 		}
-		// 子用户的余额归零。条件里带着读到的余额：SQLite 没有行锁，余额在读出之后变了就不动它，留给下一次。
-		result := tx.Model(&User{}).Where("id = ? AND parent_id = ? AND quota = ?", id, parentId, balance).
-			Update("quota", gorm.Expr("quota - ?", balance))
-		if result.Error != nil {
-			return nil, result.Error
-		}
-		if result.RowsAffected != 1 {
-			continue
-		}
-		// 差额记到主用户头上：balance 为负时主用户出钱，为正时主用户收回。不带条件，主用户可以被扣成负数。
-		result = tx.Model(&User{}).Where("id = ?", parentId).Update("quota", gorm.Expr("quota + ?", balance))
-		if result.Error != nil {
-			return nil, result.Error
-		}
-		if result.RowsAffected != 1 {
-			return nil, fmt.Errorf("owner %d missing while settling sub-user %d", parentId, id)
-		}
-		amount := balance
-		if amount < 0 {
-			amount = -amount
-		}
-		if err := recordSubUserTransfer(tx, parentId, &child, transferType, amount, 0, ""); err != nil {
-			return nil, err
-		}
-		settled = append(settled, id)
 	}
 	return settled, nil
+}
+
+// settleOneSubUser 清算一个子用户，返回是否动了余额。调用前必须已经锁住主用户行。
+//
+// 余额为负时记为主用户的欠款。余额为正时，只有这个子用户已经删除、或者 closing 为 true
+// （正在被删除，状态还没有改）才收回主用户；没有删除的子用户，正的余额不归清算管。
+func settleOneSubUser(tx *gorm.DB, parentId int, id int, closing bool) (bool, error) {
+	var child User
+	err := forUpdate(tx).Where("id = ? AND parent_id = ?", id, parentId).First(&child).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	balance := child.Quota
+	transferType := SubUserTransferSettleDebt
+	switch {
+	case balance < 0:
+	case balance > 0 && (closing || child.Status == common.UserStatusDeleted):
+		transferType = SubUserTransferReclaimDeleted
+	default:
+		// 锁到手的时候已经不需要清算了。
+		return false, nil
+	}
+	// 子用户的余额归零。条件里带着读到的余额：SQLite 没有行锁，余额在读出之后变了就不动它，留给下一次。
+	result := tx.Model(&User{}).Where("id = ? AND parent_id = ? AND quota = ?", id, parentId, balance).
+		Update("quota", gorm.Expr("quota - ?", balance))
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return false, nil
+	}
+	// 差额记到主用户头上：balance 为负时主用户出钱，为正时主用户收回。不带条件，主用户可以被扣成负数。
+	result = tx.Model(&User{}).Where("id = ?", parentId).Update("quota", gorm.Expr("quota + ?", balance))
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return false, fmt.Errorf("owner %d missing while settling sub-user %d", parentId, id)
+	}
+	amount := balance
+	if amount < 0 {
+		amount = -amount
+	}
+	if err := recordSubUserTransfer(tx, parentId, &child, transferType, amount, 0, ""); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// prepareUserDeletion 在删除一个账号的事务里、改掉它的用户名和状态之前调用。返回余额被动过的账号 id。
+//
+//   - 主用户：名下还有没有删除的子用户时拒绝（ErrUserHasSubUsers）。
+//   - 子用户：把它剩下的余额归到主用户（正的收回，负的记为主用户的欠款）。放在改名之前做，
+//     流水里记下的才是它原来的用户名；和删除在同一个事务里，不会出现删掉了而余额没有回去的情况。
+//     删除之后才到账的结算和退款由定时清算处理。
+func prepareUserDeletion(tx *gorm.DB, userId int) ([]int, error) {
+	var target User
+	if err := tx.Where("id = ?", userId).Limit(1).Find(&target).Error; err != nil {
+		return nil, err
+	}
+	if target.Id == 0 {
+		// 没有这个账号：后面的 UPDATE 改不到任何行。
+		return nil, nil
+	}
+	if target.ParentId == 0 {
+		return nil, ensureNoSubUsersLeft(tx, userId)
+	}
+	// 先锁主用户行，再锁子用户行，与划拨、回收的加锁顺序相同。
+	var owner User
+	if err := forUpdate(tx).Where("id = ?", target.ParentId).Limit(1).Find(&owner).Error; err != nil {
+		return nil, err
+	}
+	if owner.Id == 0 {
+		// 主用户的行不存在（只可能来自直接改库）：余额没有地方可退，留在原处；删除照常进行。
+		// 不提前返回的话，下面的清算会因为找不到主用户而报错，这个账号就删不掉了。
+		return nil, nil
+	}
+	moved, err := settleOneSubUser(tx, target.ParentId, userId, true)
+	if err != nil || !moved {
+		return nil, err
+	}
+	return []int{target.ParentId, userId}, nil
 }
 
 // SettleSubUserDebts 清算一个主用户名下的子用户（见 settleSubUserDebts）。没有需要清算的时候只做一次查询。

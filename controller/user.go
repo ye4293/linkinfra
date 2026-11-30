@@ -103,6 +103,11 @@ func setupLogin(user *model.User, c *gin.Context) {
 		Role:        user.Role,
 		Status:      user.Status,
 		AccessToken: user.AccessToken,
+		// 所属主用户的 id（主用户自己是 0）。前端据此区分子用户：子用户没有充值和邀请的入口。
+		// 它在创建时确定、之后不变，可以放进登录后的会话里。
+		ParentId: user.ParentId,
+		// 照实带上，免得响应里出现一个含义是“没有席位”的 0。
+		SubUserSeats: user.SubUserSeats,
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"message": "",
@@ -402,12 +407,32 @@ func GetSelf(c *gin.Context) {
 	}
 	// 计费标签是管理端的内部分组名，不随用户本人的资料返回；渠道类型折扣保持原样。
 	user.ChannelRatios = model.StripBillingTagRatios(user.ChannelRatios)
+	self := selfProfile{User: user}
+	if user.ParentId != 0 {
+		// 子用户按主用户的等级计价，这里返回的也是主用户的分组，不是它自己行上的那个。
+		if group, groupErr := model.GetUserGroup(user.Id); groupErr == nil && group != "" {
+			user.Group = group
+		}
+	} else if seats, seatsErr := model.EffectiveSubUserSeats(user); seatsErr == nil {
+		self.SubUserSeatLimit = seats
+	} else {
+		// 席位只影响界面上是否显示成员管理的入口，查不到时按没有席位返回，不让整个接口失败。
+		logger.Error(c.Request.Context(), "failed to load sub-user seats: "+seatsErr.Error())
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    user,
+		"data":    self,
 	})
 	return
+}
+
+// selfProfile 是 GET /api/user/self 返回的内容：用户自己的资料，加上按等级算出来的席位数。
+type selfProfile struct {
+	*model.User
+	// SubUserSeatLimit 是当前生效的子用户席位数（管理员单独设置的优先，否则按等级）。
+	// User 里的 sub_user_seats 是管理员单独设置的原始值，-1 表示没有设置。
+	SubUserSeatLimit int `json:"sub_user_seat_limit"`
 }
 
 func UpdateUser(c *gin.Context) {
@@ -425,16 +450,30 @@ func UpdateUser(c *gin.Context) {
 	}
 	// 请求里没有 channel_ratios 字段（或它的值是 null）时不动已有折扣，例如只改额度的局部更新；
 	// 显式提交空串才表示清空。字段名和解析请求体时一样不区分大小写。
-	ratiosSubmitted := false
+	// sub_user_seats（子用户席位）同样处理：没有提交或者是 null 时不动。
+	ratiosSubmitted, seatsSubmitted := false, false
 	var submitted map[string]json.RawMessage
 	if json.NewDecoder(bytes.NewReader(body)).Decode(&submitted) == nil {
 		for key, value := range submitted {
-			if strings.EqualFold(key, "channel_ratios") && string(bytes.TrimSpace(value)) != "null" {
+			if string(bytes.TrimSpace(value)) == "null" {
+				continue
+			}
+			switch {
+			case strings.EqualFold(key, "channel_ratios"):
 				ratiosSubmitted = true
-				break
+			case strings.EqualFold(key, "sub_user_seats"):
+				seatsSubmitted = true
 			}
 		}
 	}
+	// 下面的 Update 按结构体里的非零字段更新。这两个字段永远不随它写：
+	//   - parent_id（所属主用户）只在创建子用户时确定，任何接口都不能改；
+	//   - sub_user_seats 有改动时在下面单独校验、单独写（0 是合法值，按非零字段更新写不进去）。
+	// 后台的表单会把读到的整个用户对象带回来，所以这里一律清零，不看提交的是什么。
+	// 提交的席位先记下来：不是整数的值在上面解析请求体时已经被拒绝了。
+	submittedSeats := updatedUser.SubUserSeats
+	updatedUser.ParentId = 0
+	updatedUser.SubUserSeats = 0
 	if !ratiosSubmitted {
 		// 判为未提交时结构体里仍可能有值：同一个 key 重复出现且后一次是 null 时，null 不会清掉先解析出的值。
 		// 清空后下面的 Update 不写这一列（按非零字段更新），该列保持原值，也不会绕过校验。
@@ -488,6 +527,39 @@ func UpdateUser(c *gin.Context) {
 			return
 		}
 	}
+	// 席位：提交了并且与已保存的不同才算修改。表单原样带回读到的值时不写这一列，
+	// 发布期间这一列还不存在时（读到的是 0）也就不会因此保存失败。
+	seatsChanged := seatsSubmitted && submittedSeats != originUser.SubUserSeats
+	groupChanged := updatedUser.Group != "" && updatedUser.Group != originUser.Group
+	if originUser.ParentId != 0 {
+		// 子用户：等级分组和渠道折扣跟随主用户，不能单独改；不能有席位；不能当管理员。
+		var denied error
+		switch {
+		case updatedUser.Role > common.RoleCommonUser:
+			denied = model.ErrSubUserCannotBeAdmin
+		case groupChanged || ratiosChanged:
+			denied = model.ErrSubUserInheritsBilling
+		case seatsChanged:
+			denied = model.ErrSubUserHasNoSeats
+		}
+		if denied != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": denied.Error(),
+			})
+			return
+		}
+	}
+	if seatsChanged {
+		// 先写席位：它校验不过或者写不进去时，这次保存的其他字段也不生效。
+		if err := model.SetUserSubUserSeats(originUser.Id, submittedSeats); err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": err.Error(),
+			})
+			return
+		}
+	}
 	updatePassword := updatedUser.Password != ""
 	if err := updatedUser.Update(updatePassword); err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -503,6 +575,10 @@ func UpdateUser(c *gin.Context) {
 			logger.Error(c.Request.Context(), "failed to update channel_ratios: "+err.Error())
 		}
 		model.InvalidateUserChannelRatiosCache(updatedUser.Id)
+	}
+	if groupChanged {
+		// 新的分组立即用于计价（原来要等分组缓存过期）；名下的子用户跟着主用户走。
+		model.OnUserGroupChanged(updatedUser.Id, updatedUser.Group)
 	}
 	if originUser.Quota != updatedUser.Quota {
 		model.RecordLog(originUser.Id, model.LogTypeManage, fmt.Sprintf("Admin changed user quota from %s to %s", common.LogQuota(originUser.Quota), common.LogQuota(updatedUser.Quota)))
@@ -818,6 +894,13 @@ func ManageUser(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"message": "User is already an admin.",
+			})
+			return
+		}
+		if user.ParentId != 0 {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": model.ErrSubUserCannotBeAdmin.Error(),
 			})
 			return
 		}
