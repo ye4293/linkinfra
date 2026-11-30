@@ -38,24 +38,33 @@ func findMaxIdByTimestampGeneric(db *gorm.DB, tableName string, timestamp int64)
 		return maxId, true // 所有记录都 < timestamp
 	}
 
-	// 二分查找
-	var resultId int64
-	for i := 0; minId < maxId && i < 100; i++ {
-		midId := (minId + maxId + 1) / 2
+	// 到这里已经确认：minId 这一行早于 timestamp，maxId 这一行不早于 timestamp。
+	// 答案是 minId，或者两者之间更靠后的某一行；lo..hi 是还没有确认的 id 范围。
+	//
+	// 原先的写法从 0 开始记结果，并且在范围缩到只剩一个 id 时不再检查它：
+	// 答案恰好是那一行时返回的是上一次确认的更小的 id，最极端时返回 0，
+	// 被调用方理解成“没有更早的行”。表现为按时间筛选时，开始时间一侧多带出一行更早的记录，
+	// 结束时间一侧漏掉范围内最新的一行。
+	resultId := minId
+	lo, hi := minId+1, maxId-1
+	for i := 0; lo <= hi && i < 100; i++ {
+		midId := lo + (hi-lo)/2
 		var row struct {
 			Id        int64
 			CreatedAt int64
 		}
-		err := db.Table(tableName).Select("id, created_at").Where("id >= ?", midId).Order("id asc").Limit(1).Scan(&row).Error
+		// 只在还没有确认的范围里找。id 不连续时 [midId, hi] 里可能一行也没有，
+		// 不加上界的话会一直取到范围之外的同一行，在空洞里打转。
+		err := db.Table(tableName).Select("id, created_at").Where("id >= ? AND id <= ?", midId, hi).Order("id asc").Limit(1).Scan(&row).Error
 		if err != nil || row.Id == 0 {
-			maxId = midId - 1
+			hi = midId - 1
 			continue
 		}
 		if row.CreatedAt < timestamp {
 			resultId = row.Id
-			minId = row.Id + 1
+			lo = row.Id + 1
 		} else {
-			maxId = row.Id - 1
+			hi = row.Id - 1
 		}
 	}
 	return resultId, true
