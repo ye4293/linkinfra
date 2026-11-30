@@ -309,6 +309,20 @@ func CacheIsUserEnabled(userId int) (bool, error) {
 	return userEnabled, err
 }
 
+// InvalidateUserEnabledCache 清除“用户是否可用”的缓存，让状态的修改对令牌鉴权立即生效。
+//
+// 清缓存和读缓存之间仍有一个很窄的窗口：另一个请求在状态写库之前读到了旧状态、
+// 在这里清除之后才把它写进缓存，旧值会留到缓存过期（一个同步周期）。
+// 令牌、分组的缓存也是先写库再清除，有同样的窗口。
+func InvalidateUserEnabledCache(userId int) {
+	if userId <= 0 || !common.RedisEnabled {
+		return
+	}
+	if err := common.RedisDel(fmt.Sprintf("user_enabled:%d", userId)); err != nil {
+		logger.SysError("Redis del user enabled error: " + err.Error())
+	}
+}
+
 // 首先在文件顶部声明全局变量时就进行初始化
 var (
 	channelSyncLock      sync.RWMutex

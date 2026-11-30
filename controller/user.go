@@ -332,26 +332,10 @@ func GetUser(c *gin.Context) {
 // }
 
 func GenerateAccessToken(c *gin.Context) {
-	id := c.GetInt("id")
-	user, err := model.GetUserById(id, true)
+	// 只写 access_token 一列。原先是读出整行、改掉 access token 再整行写回，
+	// 读和写之间变化的余额和用量会被读到的旧值覆盖。
+	accessToken, err := model.RegenerateUserAccessToken(c.GetInt("id"))
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	user.AccessToken = helper.GetUUID()
-
-	if model.DB.Where("access_token = ?", user.AccessToken).First(user).RowsAffected != 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "Please retry. A UUID collision occurred.",
-		})
-		return
-	}
-
-	if err := user.Update(false); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),
@@ -362,7 +346,7 @@ func GenerateAccessToken(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    user.AccessToken,
+		"data":    accessToken,
 	})
 	return
 }
@@ -378,9 +362,8 @@ func GetAffCode(c *gin.Context) {
 		return
 	}
 	if user.AffCode == "" {
-		// 不能用裸的 helper.GetRandomString(4)：aff_code 上有 uniqueIndex，
-		// 碰撞会让 Update 失败。见 model.GenerateUniqueAffCode 的注释。
-		affCode, err := model.GenerateUniqueAffCode()
+		// 生成并只写 aff_code 一列，不把读到的整行写回去（见 model.EnsureUserAffCode）。
+		affCode, err := model.EnsureUserAffCode(user.Id)
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
@@ -389,13 +372,6 @@ func GetAffCode(c *gin.Context) {
 			return
 		}
 		user.AffCode = affCode
-		if err := user.Update(false); err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": err.Error(),
-			})
-			return
-		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -419,10 +395,8 @@ func GetSelf(c *gin.Context) {
 	// 与 GetAffCode 一致——空则生成并落库，保证 /api/user/self 返回的 user
 	// 一定有邀请码（InviteCard 等前端依赖此字段拼 referral link，否则空显示 Loading）。
 	if user.AffCode == "" {
-		affCode, affErr := model.GenerateUniqueAffCode()
-		if affErr == nil {
+		if affCode, affErr := model.EnsureUserAffCode(user.Id); affErr == nil {
 			user.AffCode = affCode
-			_ = user.Update(false)
 		}
 	}
 	// 计费标签是管理端的内部分组名，不随用户本人的资料返回；渠道类型折扣保持原样。
@@ -799,6 +773,9 @@ func ManageUser(c *gin.Context) {
 		})
 		return
 	}
+	// 启用、禁用、升降级只写状态或角色一列（0 表示这一项不写）。user 是上面读出来的整行，
+	// 把它整行写回去会用读到的旧值覆盖这期间变化的余额和用量。
+	statusToWrite, roleToWrite := 0, 0
 	switch req.Action {
 	case "disable":
 		user.Status = common.UserStatusDisabled
@@ -809,8 +786,10 @@ func ManageUser(c *gin.Context) {
 			})
 			return
 		}
+		statusToWrite = user.Status
 	case "enable":
 		user.Status = common.UserStatusEnabled
+		statusToWrite = user.Status
 	case "delete":
 		if user.Role == common.RoleRootUser {
 			c.JSON(http.StatusOK, gin.H{
@@ -842,6 +821,7 @@ func ManageUser(c *gin.Context) {
 			return
 		}
 		user.Role = common.RoleAdminUser
+		roleToWrite = user.Role
 	case "demote":
 		if user.Role == common.RoleRootUser {
 			c.JSON(http.StatusOK, gin.H{
@@ -858,9 +838,11 @@ func ManageUser(c *gin.Context) {
 			return
 		}
 		user.Role = common.RoleCommonUser
+		roleToWrite = user.Role
 	}
 
-	if err := user.Update(false); err != nil {
+	// 删除已经在上面写过库；不认识的操作两项都是 0，什么也不写。
+	if err := model.UpdateUserStatusAndRole(user.Id, statusToWrite, roleToWrite); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),
@@ -889,32 +871,20 @@ func EmailBind(c *gin.Context) {
 		})
 		return
 	}
-	id := c.GetInt("id")
-	user := model.User{
-		Id: id,
-	}
-	err := user.FillUserById()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
 	if model.IsEmailAlreadyTaken(email) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "This email address is already in use or is currently unavailable."})
 		return
 	}
-	user.Email = email
-	err = user.Update(false)
-	if err != nil {
+	// 只写 email 一列，不把读到的整行写回去。
+	if err := model.UpdateUserEmail(c.GetInt("id"), email); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),
 		})
 		return
 	}
-	if user.Role == common.RoleRootUser {
+	// 角色是鉴权中间件刚从库里读出来的。
+	if c.GetInt("role") == common.RoleRootUser {
 		config.RootUserEmail = email
 	}
 	c.JSON(http.StatusOK, gin.H{

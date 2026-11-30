@@ -113,7 +113,7 @@
 
 **退款扣回。** Stripe 退款时（`stripeChargeRefund`，`model/charge_order.go:158`）从充值用户的余额里扣回，余额不足时扣到 0 为止。有了划拨之后，主用户把钱划给子用户再退款，就扣不回来了。改为主用户余额不够时继续从名下子用户的余额里扣，仍然不够才记为损失。邀请返现的冲正（`ReverseCommission`，`model/aff_commission.go:242`）同样处理。没有子用户的账号走的还是原来的代码。
 
-**整行回写。** 现有的几个接口把读到的整行用户再写回去（`User.Update` 是 `Updates(struct)`，余额也在里面）：重新生成 access token（`GET /api/user/token`）、取邀请码（`GET /api/user/aff`，以及 `GET /api/user/self` 里的兜底生成）、绑定邮箱（`GET /api/oauth/email/bind`）。读和写之间余额如果变了，写回会把它改回旧值。现在这只会偶尔盖掉一次扣费或入账；有了划拨之后，主用户一边划拨一边反复调用这些接口，划出去的钱就可能在自己账上恢复。本次把这几处改成只写各自的那一列。
+**整行回写。** 现有的几个接口把读到的整行用户再写回去（`User.Update` 是 `Updates(struct)`，余额也在里面）：重新生成 access token（`GET /api/user/token`）、取邀请码（`GET /api/user/aff`，以及 `GET /api/user/self` 里的兜底生成）、绑定邮箱（`GET /api/oauth/email/bind`）、管理员启用、禁用、升降级、删除用户（`POST /api/user/manage`）。读和写之间余额如果变了，写回会把它改回旧值（已用测试复现）。现在这只会偶尔盖掉一次扣费或入账；有了划拨之后，主用户一边划拨一边反复调用这些接口，划出去的钱就可能在自己账上恢复。本次把这几处改成只写各自的列。
 
 管理员的用户编辑页保存时，余额按表单打开时的值整个覆盖，这是现有行为，本期不改。管理员打开表单到保存之间发生的划拨会被盖掉；后续可以把管理员改余额做成按差额调整。
 
@@ -189,12 +189,12 @@
 | 位置 | 改动 |
 |---|---|
 | `POST /api/user/login`（`setupLogin`） | 响应里加 `parent_id` |
-| `GET /api/user/self` | 多出 `parent_id`、`sub_user_seats`（这个接口返回的是当前生效的席位数）；子用户返回主用户的分组，不再自动生成邀请码 |
+| `GET /api/user/self` | 多出 `parent_id`、`sub_user_seats`（管理员单独设置的值，-1 表示按等级）、`sub_user_seat_limit`（当前生效的席位数）；子用户返回主用户的分组，不再自动生成邀请码 |
 | `PUT /api/user/`（管理员） | 可以改 `sub_user_seats`，不能改 `parent_id`，见下 |
 | `POST /api/user/manage`、`DELETE /api/user/:id`、`POST /api/user/batchdelete`、`DELETE /api/user/self` | 2.5 里的删除和提升限制 |
 | 注册、OAuth 建号（`User.Insert`） | 不写两列新列；邀请人是子用户时按没有邀请人处理 |
 | 2.3 表里的充值和邀请路由 | 加 `MainAccountOnly()` |
-| `GET /api/user/token`、`GET /api/user/aff`、`GET /api/user/self`、`GET /api/oauth/email/bind`、OAuth 登录时补邮箱 | 只写各自的那一列，不再整行回写（2.4） |
+| `GET /api/user/token`、`GET /api/user/aff`、`GET /api/user/self`、`GET /api/oauth/email/bind`、`POST /api/user/manage`（管理员启用、禁用、升降级、删除） | 只写各自的列，不再整行回写（2.4） |
 | `/api/group-config/`（等级配置，管理员） | 多出 `sub_user_seats`，见下 |
 
 管理员的 `PUT /api/user/` 把请求体直接解析进 `model.User` 再 `Updates(struct)`，后台表单还会把读到的整个用户对象原样带回来。所以：
@@ -224,7 +224,7 @@
 ### 2.11 发布兼容
 
 - 功能在主节点升级完成的那一刻打开：等级的默认席位在迁移时写入，入门等级也有 2 个席位，接口随即可用（前端入口要等前端发布）。
-- 滚动发布期间的旧版本实例：新列都有默认值，旧实例的写入不受影响。旧实例不认识子用户，会把它当成独立账号：不继承主用户的禁用状态，充值和邀请的限制不生效，2.4 的整行回写也还在。这些问题要有人在发布的这几分钟里直接调接口创建子用户才会遇到。想完全避开的话，升级前先把各等级的席位写入步骤关掉（环境变量 `SUB_USER_SEATS_SEED_DISABLED=true`），全部实例升级完成后在等级配置页手动填 2、3、6、10。
+- 滚动发布期间的旧版本实例：新列都有默认值，旧实例的写入不受影响。旧实例不认识子用户，会把它当成独立账号：不继承主用户的禁用状态，充值和邀请的限制不生效，2.4 的整行回写也还在。这些问题要有人在发布的这几分钟里直接调接口创建子用户才会遇到，这时前端还没有入口。本期不为此加开关。
 - 新版本实例先于主节点启动、新列还不存在时：注册的 `Insert` 不写新列，等级配置的保存不带新列；2.5 和 2.6 里改动的读取函数读整行（`SELECT *`），不点名新列，列不存在时读到的 `parent_id` 是 0，也就是按主用户处理。需要按 `parent_id` 查子用户的地方（清子用户的缓存、删除前的检查、退款扣回）先确认列已经存在（`Migrator().HasColumn`，确认存在之后不再查），不存在时跳过：这时不可能有子用户。这段时间子用户接口返回错误。
 - 缓存的 key 不换。`user_group`、`user_enabled`、`user_channel_ratios:v2` 的含义只对子用户有变化，而旧实例在线期间没有子用户。
 - 回滚到旧版本：新列和新表留在库里，旧代码不读。子用户变成互相独立的普通账号，余额不丢；主用户被禁用不再影响子用户，子用户按自己行上的分组计价。重新升级后恢复。

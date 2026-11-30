@@ -1,62 +1,109 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/blacklist"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/model"
+	"gorm.io/gorm"
 )
 
-func authHelper(c *gin.Context, minRole int) {
+// consoleCredential 说明控制台请求是怎么带上登录信息的。
+type consoleCredential int
+
+const (
+	consoleCredentialNone consoleCredential = iota
+	consoleCredentialSession
+	consoleCredentialAccessToken
+)
+
+// resolveConsoleUser 找出控制台请求对应的用户，状态和角色都是库里当前的值。
+//
+// cookie 会话里也存着状态和角色，但那是登录时的值：账号之后可能在任何一个实例上被禁用、
+// 删除或降级，这个进程的内存里不会有任何记录。所以会话里只用 id，其余每次读库。
+//
+// 请求带了登录信息但对应不到用户（access token 不存在，或者会话里的用户已经不在库里）时，
+// user 为 nil 且 err 为 nil。
+func resolveConsoleUser(c *gin.Context) (user *model.User, credential consoleCredential, err error) {
 	session := sessions.Default(c)
-	username := session.Get("username")
-	role := session.Get("role")
-	id := session.Get("id")
-	status := session.Get("status")
-	if username == nil {
-		// Check access token
-		accessToken := c.Request.Header.Get("Authorization")
-		if accessToken == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "Not authorized for this operation, not logged in and no access token provided",
-			})
-			c.Abort()
-			return
+	if session.Get("username") != nil {
+		id, _ := session.Get("id").(int)
+		if id == 0 {
+			return nil, consoleCredentialSession, nil
 		}
-		user := model.ValidateAccessToken(accessToken)
-		if user != nil && user.Username != "" {
-			// Token is valid
-			username = user.Username
-			role = user.Role
-			id = user.Id
-			status = user.Status
-		} else {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"message": "Not authorized to perform this operation, access token is invalid",
-			})
-			c.Abort()
-			return
+		user, err = model.GetUserById(id, true)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, consoleCredentialSession, nil
 		}
+		if err != nil {
+			return nil, consoleCredentialSession, err
+		}
+		return user, consoleCredentialSession, nil
 	}
-	if status.(int) == common.UserStatusDisabled || blacklist.IsUserBanned(id.(int)) {
+	accessToken := c.Request.Header.Get("Authorization")
+	if accessToken == "" {
+		return nil, consoleCredentialNone, nil
+	}
+	user = model.ValidateAccessToken(accessToken)
+	if user == nil || user.Username == "" {
+		return nil, consoleCredentialAccessToken, nil
+	}
+	return user, consoleCredentialAccessToken, nil
+}
+
+// clearConsoleSession 清掉 cookie 会话。必须在写响应之前调用，之后再设 cookie 不会发给客户端。
+func clearConsoleSession(c *gin.Context) {
+	session := sessions.Default(c)
+	session.Clear()
+	_ = session.Save()
+}
+
+func authHelper(c *gin.Context, minRole int) {
+	user, credential, err := resolveConsoleUser(c)
+	if err != nil {
+		// 读库失败不等于没有登录：不清会话，让客户端重试。
+		logger.Error(c.Request.Context(), "failed to load the user of this session: "+err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": "Failed to verify the login status, please try again later",
+		})
+		c.Abort()
+		return
+	}
+	if user == nil {
+		message := "Not authorized for this operation, not logged in and no access token provided"
+		switch credential {
+		case consoleCredentialAccessToken:
+			message = "Not authorized to perform this operation, access token is invalid"
+		case consoleCredentialSession:
+			message = "Not authorized for this operation, the login session is no longer valid"
+			clearConsoleSession(c)
+		}
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"success": false,
+			"message": message,
+		})
+		c.Abort()
+		return
+	}
+	// 只放行启用状态：被禁用的、已删除的（它们的 access token 还留在行上）都不能通过。
+	if user.Status != common.UserStatusEnabled {
+		if credential == consoleCredentialSession {
+			clearConsoleSession(c)
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "User has been banned",
 		})
-		session := sessions.Default(c)
-		session.Clear()
-		_ = session.Save()
 		c.Abort()
 		return
 	}
-	if role.(int) < minRole {
+	if user.Role < minRole {
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"success": false,
 			"message": "You do not have permission to perform this operation. Insufficient permissions.",
@@ -64,9 +111,9 @@ func authHelper(c *gin.Context, minRole int) {
 		c.Abort()
 		return
 	}
-	c.Set("username", username)
-	c.Set("role", role)
-	c.Set("id", id)
+	c.Set("username", user.Username)
+	c.Set("role", user.Role)
+	c.Set("id", user.Id)
 	c.Next()
 }
 
@@ -90,36 +137,30 @@ func RootAuth() func(c *gin.Context) {
 
 // TryUserAuth 可选认证中间件：有认证信息就解析并设置 role/id，没有则跳过（不 abort）
 // 用于公开端点需要根据角色返回不同数据的场景
+//
+// 与 authHelper 用同一套规则认人：状态和角色取库里当前的值，不是启用状态的账号按没有登录处理。
 func TryUserAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		session := sessions.Default(c)
-		username := session.Get("username")
-		role := session.Get("role")
-		id := session.Get("id")
-
-		if username != nil {
-			logger.Info(c.Request.Context(), "TryUserAuth: resolved from session, username="+username.(string))
-		} else {
-			// 尝试从 access token 解析
-			accessToken := c.Request.Header.Get("Authorization")
-			if accessToken != "" {
-				user := model.ValidateAccessToken(accessToken)
-				if user != nil && user.Username != "" {
-					username = user.Username
-					role = user.Role
-					id = user.Id
-					logger.Info(c.Request.Context(), "TryUserAuth: resolved from token, username="+user.Username)
-				} else {
-					logger.Info(c.Request.Context(), "TryUserAuth: token provided but validation failed")
-				}
+		ctx := c.Request.Context()
+		user, credential, err := resolveConsoleUser(c)
+		switch {
+		case err != nil:
+			logger.Error(ctx, "TryUserAuth: failed to load the user: "+err.Error())
+		case user == nil:
+			if credential == consoleCredentialAccessToken {
+				logger.Info(ctx, "TryUserAuth: token provided but validation failed")
 			}
-		}
-
-		// 有认证信息就设置，没有就跳过
-		if username != nil {
-			c.Set("username", username)
-			c.Set("role", role)
-			c.Set("id", id)
+		case user.Status != common.UserStatusEnabled:
+			logger.Info(ctx, "TryUserAuth: account is not enabled, treating the request as anonymous")
+		default:
+			if credential == consoleCredentialSession {
+				logger.Info(ctx, "TryUserAuth: resolved from session, username="+user.Username)
+			} else {
+				logger.Info(ctx, "TryUserAuth: resolved from token, username="+user.Username)
+			}
+			c.Set("username", user.Username)
+			c.Set("role", user.Role)
+			c.Set("id", user.Id)
 		}
 		c.Next()
 	}

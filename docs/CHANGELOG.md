@@ -6,6 +6,22 @@
 
 ---
 
+## 2026-11-30
+
+### fix(auth): 禁用和删除用户立即生效，几个接口不再把读到的整行用户写回去
+- **分支**: `sub-user`（自 `v0.1.49`）
+- **类型**: fix / test
+- **涉及文件**: `middleware/auth.go`、`model/user.go`、`model/cache.go`、`controller/user.go`、`common/blacklist/main.go`（删除）；测试 `router/console_env_test.go`、`router/console_auth_test.go`、`router/user_row_write_test.go`、`model/user_enabled_cache_test.go`（均新增）、`router/newsletter_test.go`
+- **问题**: 做子用户功能之前读代码发现的三处现有问题，都先用测试在没有修改的代码上复现过。
+  1. 禁用或删除用户后，他的 API key 还能继续用最长一个 `SYNC_FREQUENCY`（部署文件里是 120 秒）：令牌鉴权读的是 Redis 里缓存的“用户是否可用”，改状态时没有任何地方清它。重新启用同样要等。
+  2. 控制台接口的鉴权只拦“禁用”状态和本实例内存里的黑名单。已删除账号的 access token 仍然能读到资料；在一个实例上禁用、在另一个实例上重新启用的用户，回到前一个实例时仍然被拒，直到那个实例重启；cookie 会话里存的是登录时的状态和角色，被降级的管理员用旧会话仍然能调管理员接口。
+  3. 重新生成 access token、取邀请码、读自己的资料（兜底生成邀请码）、绑定邮箱、管理员的启用、禁用、升降级、删除，这些接口读出整行用户、改一个字段、再把整行写回去。读和写之间如果有扣费或充值，余额、已用额度和请求数会被写回成读到的旧值。
+- **说明**: 控制台鉴权每次按库里当前的状态和角色判断，只放行启用状态，会话里只用用户 id；内存黑名单不再需要，整个包删除。写用户状态的地方（`User.Update`、`User.Delete`、批量删除、新增的 `UpdateUserStatusAndRole`）清掉 `user_enabled` 缓存。上面第 3 点的接口改成只写各自的列（新增 `RegenerateUserAccessToken`、`UpdateUserEmail`、`EnsureUserAffCode`、`UpdateUserStatusAndRole`，`User.Delete` 只写用户名和状态）；两个请求同时给同一个用户生成邀请码时，后到的不再覆盖先写入的。可选认证中间件 `TryUserAuth` 用同一套规则，不是启用状态的账号按没有登录处理。
+- **行为变化**: 用 cookie 会话访问控制台接口时每个请求多一次按主键读用户（现在的前端用 access token，本来就读一次，不受影响）。被禁用的会话，cookie 会随响应清掉（原来是在响应写出之后才清，清不掉）。管理员的用户编辑页保存时仍然按表单里的值整个覆盖余额，这次没有改。
+- **验证**: `go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过；`model`、`controller`、`middleware`、`router` 另外带 `-race` 跑过。新测试共 14 个（路由层 13 个、模型层 1 个），把旧版源文件套回去逐个单独运行，其中 10 个失败，其余 4 个守的是没有变化的行为（没有登录返回 401、角色门槛、管理员接口原有的限制、重新生成的 access token 立即替换旧的）。变异检查 26 处（在仓库外生成去掉某处行为的副本，用 `go test -overlay` 套上去），对应的测试全部失败。
+- **没有验证的部分**: 真实的 Redis（测试用的是内存里的替身）和多实例；清缓存与另一个请求回填缓存之间的窗口没有消除（写在 `InvalidateUserEnabledCache` 的注释里）。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`
+
 ## 2026-11-29
 
 ### release: v0.1.49 OAuth 登录按 provider 的账号 ID 认人

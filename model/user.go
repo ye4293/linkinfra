@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/blacklist"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
@@ -195,6 +194,11 @@ func DeleteUsersByIds(ids []int) error {
 		return result.Error
 	}
 
+	// 行已经删除，这些用户的令牌要立即失效。
+	for _, id := range ids {
+		InvalidateUserEnabledCache(id)
+	}
+
 	// 如果你需要检查是否所有的用户都被成功删除（比如有些ID可能不存在），你可以检查result.RowsAffected
 	if result.RowsAffected != int64(len(ids)) {
 		return errors.New("not all specified users were deleted")
@@ -254,24 +258,121 @@ func (user *User) Update(updatePassword bool) error {
 			return err
 		}
 	}
-	if user.Status == common.UserStatusDisabled {
-		blacklist.BanUser(user.Id)
-	} else if user.Status == common.UserStatusEnabled {
-		blacklist.UnbanUser(user.Id)
-	}
 	err = DB.Model(user).Updates(user).Error
+	if user.Status != 0 {
+		// 这次更新写了状态。令牌鉴权读的是缓存里的“是否可用”，不清的话禁用和重新启用
+		// 都要等一个同步周期才生效。写库报错时也清：报错不一定代表没有写进去。
+		InvalidateUserEnabledCache(user.Id)
+	}
 	return err
 }
 
+// Delete 把用户标记为已删除：用户名换成 deleted_<uuid>，状态改为已删除，行留在库里。
+//
+// 只写这两列。调用方手里的 user 可能是之前读出来的整行，把整行写回去会用读到的旧值
+// 覆盖这期间变化的余额和用量。
 func (user *User) Delete() error {
 	if user.Id == 0 {
 		return errors.New("id is required")
 	}
-	blacklist.BanUser(user.Id)
 	user.Username = fmt.Sprintf("deleted_%s", helper.GetUUID())
 	user.Status = common.UserStatusDeleted
-	err := DB.Model(user).Updates(user).Error
+	err := DB.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]interface{}{
+		"username": user.Username,
+		"status":   user.Status,
+	}).Error
+	InvalidateUserEnabledCache(user.Id)
 	return err
+}
+
+// UpdateUserStatusAndRole 只写状态和角色两列，传 0 的那一项不写。
+// 管理员启用、禁用、升降级用户时使用：这些操作不应该动到用户的其他字段。
+func UpdateUserStatusAndRole(id int, status int, role int) error {
+	if id == 0 {
+		return errors.New("id is required")
+	}
+	updates := map[string]interface{}{}
+	if status != 0 {
+		updates["status"] = status
+	}
+	if role != 0 {
+		updates["role"] = role
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	err := DB.Model(&User{}).Where("id = ?", id).Updates(updates).Error
+	if status != 0 {
+		InvalidateUserEnabledCache(id)
+	}
+	return err
+}
+
+// RegenerateUserAccessToken 给用户换一个新的 access token 并返回它，旧的立即失效。只写这一列。
+func RegenerateUserAccessToken(id int) (string, error) {
+	if id == 0 {
+		return "", errors.New("id is required")
+	}
+	var err error
+	// access_token 上有唯一索引。UUID 实际上不会重复，重试只是不把这种情况交给调用方处理。
+	for attempt := 0; attempt < 3; attempt++ {
+		token := helper.GetUUID()
+		result := DB.Model(&User{}).Where("id = ?", id).Update("access_token", token)
+		if result.Error == nil {
+			if result.RowsAffected != 1 {
+				return "", errors.New("user not found")
+			}
+			return token, nil
+		}
+		err = result.Error
+	}
+	return "", err
+}
+
+// UpdateUserEmail 只写 email 一列。邮箱是否已被占用由调用方先检查。
+func UpdateUserEmail(id int, email string) error {
+	if id == 0 {
+		return errors.New("id is required")
+	}
+	return DB.Model(&User{}).Where("id = ?", id).Update("email", email).Error
+}
+
+// EnsureUserAffCode 返回用户的邀请码；还没有时生成一个并写入。只写 aff_code 一列。
+//
+// 写入带着“这一列还是空的”条件：两个请求同时为同一个用户生成时，后到的那个改不到行，
+// 改为读出先写入的码，两边拿到的是同一个。
+func EnsureUserAffCode(id int) (string, error) {
+	if id == 0 {
+		return "", errors.New("id is required")
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		code, err := GenerateUniqueAffCode()
+		if err != nil {
+			return "", err
+		}
+		result := DB.Model(&User{}).
+			Where("id = ? AND (aff_code IS NULL OR aff_code = '')", id).
+			Update("aff_code", code)
+		if result.Error != nil {
+			// 唯一索引冲突：另一个用户刚好先用了这个码，换一个再试。
+			lastErr = result.Error
+			continue
+		}
+		if result.RowsAffected == 1 {
+			return code, nil
+		}
+		// 没有改到行：这个用户已经有邀请码了，或者用户不存在。
+		var user User
+		if err := DB.Select("aff_code").Where("id = ?", id).First(&user).Error; err != nil {
+			return "", err
+		}
+		if user.AffCode != "" {
+			return user.AffCode, nil
+		}
+		lastErr = errors.New("failed to assign an aff code")
+	}
+	return "", lastErr
 }
 
 // ValidateAndFill check password & user status

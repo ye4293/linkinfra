@@ -1,0 +1,238 @@
+package router
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"sync"
+	"testing"
+
+	"github.com/gin-contrib/sessions"
+	"github.com/gin-contrib/sessions/cookie"
+	"github.com/gin-gonic/gin"
+	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/middleware"
+	"github.com/songquanpeng/one-api/model"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+// consolePassword 是 addUser 建出来的用户的登录密码。
+const consolePassword = "console-pass-1"
+
+var (
+	consolePasswordHashOnce sync.Once
+	consolePasswordHash     string
+)
+
+// consoleEnv 是控制台接口（/api 下的管理接口）测试用的环境：
+// 真实的路由和中间件，内存里的 SQLite，不开 Redis。
+type consoleEnv struct {
+	t      *testing.T
+	db     *gorm.DB
+	server *httptest.Server
+
+	mu sync.Mutex
+	// pendingUserWrite 见 beforeNextUserUpdate。
+	pendingUserWrite func()
+}
+
+// useConsoleDB 把全局数据库换成内存里的 SQLite 并关掉 Redis，测试结束后还原。
+// 控制台接口的鉴权每次都按库里的用户判断，所以经过鉴权中间件的测试都需要一个有用户的库。
+func useConsoleDB(t *testing.T, extraModels ...interface{}) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	// ":memory:" 下每个连接是一个独立的库，限制为单连接。
+	sqlDB.SetMaxOpenConns(1)
+	models := append([]interface{}{&model.User{}, &model.Token{}, &model.Log{}, &model.Option{}, &model.GroupConfig{}}, extraModels...)
+	require.NoError(t, db.AutoMigrate(models...))
+
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldRedis, oldMemory := common.RedisEnabled, config.MemoryCacheEnabled
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.RedisEnabled, config.MemoryCacheEnabled = oldRedis, oldMemory
+		_ = sqlDB.Close()
+	})
+	model.DB, model.LOG_DB = db, db
+	// 限流中间件在注册路由时按这个开关选实现，必须在 SetApiRouter 之前关掉。
+	common.RedisEnabled, config.MemoryCacheEnabled = false, false
+	return db
+}
+
+func newConsoleEnv(t *testing.T, extraModels ...interface{}) *consoleEnv {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	db := useConsoleDB(t, extraModels...)
+
+	env := &consoleEnv{t: t, db: db}
+	// 在 UPDATE 开事务之前执行：这时连接是空闲的，可以用它写入“另一个请求”的改动。
+	require.NoError(t, db.Callback().Update().Before("gorm:begin_transaction").
+		Register("console_env:before_user_update", env.runPendingUserWrite))
+
+	r := gin.New()
+	r.Use(sessions.Sessions("session", cookie.NewStore([]byte("console-env-session-secret"))))
+	SetApiRouter(r)
+	// 只在测试里有的入口：返回可选认证中间件认出来的身份。
+	r.GET("/test/whoami", middleware.TryUserAuth(), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{
+			"id": c.GetInt("id"), "role": c.GetInt("role"), "username": c.GetString("username"),
+		}})
+	})
+	env.server = httptest.NewServer(r)
+	t.Cleanup(env.server.Close)
+	return env
+}
+
+// beforeNextUserUpdate 让 fn 在下一条写 users 表的 UPDATE 之前执行一次。
+// 处理函数通常先读出用户、再写回去；fn 落在这两步之间，用来模拟另一个请求在这期间改了同一行。
+func (env *consoleEnv) beforeNextUserUpdate(fn func()) {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	env.pendingUserWrite = fn
+}
+
+func (env *consoleEnv) runPendingUserWrite(tx *gorm.DB) {
+	if tx.Statement == nil || tx.Statement.Table != "users" {
+		return
+	}
+	env.mu.Lock()
+	fn := env.pendingUserWrite
+	env.pendingUserWrite = nil
+	env.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// addUser 直接在库里建一个启用状态的用户，密码是 consolePassword。
+func (env *consoleEnv) addUser(name string, role int, mutate ...func(*model.User)) model.User {
+	env.t.Helper()
+	consolePasswordHashOnce.Do(func() {
+		hash, err := common.Password2Hash(consolePassword)
+		require.NoError(env.t, err)
+		consolePasswordHash = hash
+	})
+	user := model.User{
+		Username:    name,
+		Password:    consolePasswordHash,
+		DisplayName: name,
+		Role:        role,
+		Status:      common.UserStatusEnabled,
+		AccessToken: "access-" + name,
+		AffCode:     "aff-" + name,
+		Group:       "Start",
+	}
+	for _, fn := range mutate {
+		fn(&user)
+	}
+	require.NoError(env.t, env.db.Create(&user).Error)
+	return user
+}
+
+// reload 读出用户当前在库里的记录。
+func (env *consoleEnv) reload(id int) model.User {
+	env.t.Helper()
+	var user model.User
+	require.NoError(env.t, env.db.First(&user, "id = ?", id).Error)
+	return user
+}
+
+// setUserColumns 直接改库，不经过任何接口：模拟改动发生在另一个实例上，
+// 这个进程的内存里没有留下任何痕迹。
+func (env *consoleEnv) setUserColumns(id int, values map[string]interface{}) {
+	env.t.Helper()
+	require.NoError(env.t, env.db.Table("users").Where("id = ?", id).UpdateColumns(values).Error)
+}
+
+type apiResult struct {
+	Status  int             `json:"-"`
+	Success bool            `json:"success"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data"`
+	Raw     string          `json:"-"`
+}
+
+// decode 把 data 解析到 out。
+func (r apiResult) decode(t *testing.T, out interface{}) {
+	t.Helper()
+	require.NoError(t, json.Unmarshal(r.Data, out), r.Raw)
+}
+
+// consoleClient 是一个调用方：带 access token（与前端相同），或者带 cookie 会话。
+type consoleClient struct {
+	env  *consoleEnv
+	http *http.Client
+	auth string
+}
+
+// as 返回用 user 的 access token 调接口的调用方。
+func (env *consoleEnv) as(user model.User) *consoleClient {
+	return &consoleClient{env: env, http: env.server.Client(), auth: "Bearer " + user.AccessToken}
+}
+
+// withToken 返回带任意 Authorization 值的调用方。
+func (env *consoleEnv) withToken(auth string) *consoleClient {
+	return &consoleClient{env: env, http: env.server.Client(), auth: auth}
+}
+
+// browser 返回一个只带 cookie 的调用方（先 login 才有会话）。
+func (env *consoleEnv) browser() *consoleClient {
+	env.t.Helper()
+	jar, err := cookiejar.New(nil)
+	require.NoError(env.t, err)
+	client := *env.server.Client()
+	client.Jar = jar
+	return &consoleClient{env: env, http: &client}
+}
+
+func (c *consoleClient) login(username string) apiResult {
+	c.env.t.Helper()
+	return c.call("POST", "/api/user/login", map[string]string{"username": username, "password": consolePassword})
+}
+
+// call 发请求。payload 是字符串时原样作为请求体，nil 表示没有请求体。
+func (c *consoleClient) call(method, path string, payload interface{}) apiResult {
+	c.env.t.Helper()
+	var data []byte
+	switch body := payload.(type) {
+	case nil:
+	case string:
+		data = []byte(body)
+	default:
+		var err error
+		data, err = json.Marshal(payload)
+		require.NoError(c.env.t, err)
+	}
+	req, err := http.NewRequest(method, c.env.server.URL+path, bytes.NewReader(data))
+	require.NoError(c.env.t, err)
+	if data != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.auth != "" {
+		req.Header.Set("Authorization", c.auth)
+	}
+	res, err := c.http.Do(req)
+	require.NoError(c.env.t, err)
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	require.NoError(c.env.t, err)
+	result := apiResult{Status: res.StatusCode, Raw: string(raw)}
+	// 被中间件拦下的请求不一定返回 JSON（例如限流只有状态码），解析失败时保留原文。
+	_ = json.Unmarshal(raw, &result)
+	return result
+}
+
+func (c *consoleClient) get(path string) apiResult {
+	c.env.t.Helper()
+	return c.call("GET", path, nil)
+}

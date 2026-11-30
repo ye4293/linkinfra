@@ -9,6 +9,7 @@ import (
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -17,6 +18,9 @@ func TestNewsletterAdminRoutesRequireAuthentication(t *testing.T) {
 	common.RedisEnabled = false
 	gin.SetMode(gin.TestMode)
 	t.Cleanup(func() { common.RedisEnabled = oldRedis; gin.SetMode(oldMode) })
+	// 鉴权按库里的用户判断角色，会话里只用到 id。
+	db := useConsoleDB(t)
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "test", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AccessToken: "newsletter-user", AffCode: "newsletter-user"}).Error)
 	for _, role := range []int{0, common.RoleCommonUser} {
 		router := gin.New()
 		router.Use(sessions.Sessions("test", cookie.NewStore([]byte("test-only-secret"))))
@@ -46,6 +50,9 @@ func TestNewsletterConfigurationRequiresRoot(t *testing.T) {
 	common.RedisEnabled = false
 	gin.SetMode(gin.TestMode)
 	t.Cleanup(func() { common.RedisEnabled = oldRedis; gin.SetMode(oldMode) })
+	// 鉴权按库里的用户判断角色，会话里只用到 id。
+	db := useConsoleDB(t)
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AccessToken: "newsletter-admin", AffCode: "newsletter-admin"}).Error)
 	router := gin.New()
 	router.Use(sessions.Sessions("test", cookie.NewStore([]byte("test-only-secret"))))
 	router.Use(func(c *gin.Context) {
