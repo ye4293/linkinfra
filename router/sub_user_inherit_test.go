@@ -270,6 +270,9 @@ func TestConsoleAPIsBeforeSubUserColumnsExist(t *testing.T) {
 	require.True(t, registered.Success, registered.Raw)
 	loggedIn := env.browser().call("POST", "/api/user/login", map[string]string{"username": "fresh", "password": "fresh-pass-1"})
 	require.True(t, loggedIn.Success, loggedIn.Raw)
+	// 读到的席位是“按等级”（-1），不是 0。
+	require.Contains(t, loggedIn.Raw, `"sub_user_seats":-1`)
+	require.Contains(t, self.Raw, `"sub_user_seats":-1`)
 
 	// 管理员在用户编辑页原样保存（表单把读到的整个对象带回来）、禁用和启用。
 	var loaded map[string]interface{}

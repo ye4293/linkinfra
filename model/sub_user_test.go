@@ -454,6 +454,15 @@ func TestSubUserSchemaReadyNeedsWholeSchema(t *testing.T) {
 			loaded, err := GetUserById(1, false)
 			require.NoError(t, err)
 			require.Equal(t, SubUserSeatsFollowTier, loaded.SubUserSeats)
+			// 生效的席位数是 0，和“创建成员还不可用”一致：即使等级配置里已经读得到席位。
+			for _, user := range []*User{loaded, {Id: 1, Group: "Start", SubUserSeats: 5}, {Id: 1, Group: "Start", SubUserSeats: SubUserSeatsFollowTier}} {
+				seats, err := EffectiveSubUserSeats(user)
+				require.NoError(t, err)
+				require.Zero(t, seats)
+			}
+			summary, err := GetSubUserSummary(1)
+			require.NoError(t, err)
+			require.Equal(t, SubUserSummary{}, *summary)
 
 			require.NoError(t, db.AutoMigrate(&User{}, &GroupConfig{}, &SubUserTransfer{}))
 			require.True(t, subUserSchemaReady())

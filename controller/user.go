@@ -96,6 +96,12 @@ func setupLogin(user *model.User, c *gin.Context) {
 		})
 		return
 	}
+	// 席位设置照实带上，免得响应里出现一个含义是“没有席位”的 0；
+	// 表结构还没有就绪时（库里还没有这一列）按“按等级”返回，与其他读用户的接口一致。
+	seats := user.SubUserSeats
+	if !model.SubUserSchemaReady() {
+		seats = model.SubUserSeatsFollowTier
+	}
 	cleanUser := model.User{
 		Id:          user.Id,
 		Username:    user.Username,
@@ -105,9 +111,8 @@ func setupLogin(user *model.User, c *gin.Context) {
 		AccessToken: user.AccessToken,
 		// 所属主用户的 id（主用户自己是 0）。前端据此区分子用户：子用户没有充值和邀请的入口。
 		// 它在创建时确定、之后不变，可以放进登录后的会话里。
-		ParentId: user.ParentId,
-		// 照实带上，免得响应里出现一个含义是“没有席位”的 0。
-		SubUserSeats: user.SubUserSeats,
+		ParentId:     user.ParentId,
+		SubUserSeats: seats,
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"message": "",

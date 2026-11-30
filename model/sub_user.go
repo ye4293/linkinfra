@@ -269,7 +269,13 @@ func clampSubUserSeats(seats int) int {
 //
 // 管理员给这个账号单独设置过（sub_user_seats >= 0）就用设置的值，否则按账号所在等级的配置取；
 // 分组不在等级配置里时为 0。子用户不能再有子用户，总是 0。
+//
+// 表结构还没有就绪时返回 0：这时子用户的接口都还不可用，席位数要和它们一致，
+// “席位大于 0”才是界面上可以放心显示成员管理入口的信号。
 func EffectiveSubUserSeats(user *User) (int, error) {
+	if !subUserSchemaReady() {
+		return 0, nil
+	}
 	return effectiveSubUserSeats(DB, user)
 }
 

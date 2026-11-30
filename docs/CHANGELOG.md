@@ -8,6 +8,19 @@
 
 ## 2026-12-01
 
+### test(sub-user): 用真实的二进制做本地联调和滚动发布演练，修掉演练发现的一处不一致
+- **分支**: `sub-user`
+- **类型**: test / fix / docs
+- **涉及文件**: `scripts/sub-user-e2e/harness.py`、`scripts/sub-user-e2e/scenario_fresh.py`、`scripts/sub-user-e2e/scenario_rollout.py`（均新增）、`model/sub_user.go`、`controller/user.go`、`model/sub_user_test.go`、`router/sub_user_inherit_test.go`、`CLAUDE.md`、`docs/plans/2026-11-30-sub-user-management.md`
+- **说明**:
+  - 两个联调脚本，起停真实的二进制、发 HTTP 请求、只读地查库。每次运行在新建的临时目录里用全新的 SQLite 库，不连接任何已有的数据库。用法写在 `harness.py` 开头。
+  - `scenario_fresh.py`：全新的库上新版本作为主节点，把子用户的完整流程走一遍，75 项检查。
+  - `scenario_rollout.py`：`v0.1.49` 建库 → 新版本的非主节点先启动 → 新版本的主节点迁移（非主节点不重启）→ 回滚到 `v0.1.49` → 再次升级，63 项检查。
+  - 演练发现的不一致：主节点迁移完成后的头几秒里，非主节点的成员列表已经显示了席位数（它直接读到了新列），但创建成员仍然返回“还不可用”（它每 5 秒才重新探测一次表结构）。现在没有就绪时生效的席位数一律返回 0（`EffectiveSubUserSeats`），登录响应里的席位设置在没有就绪时返回 -1，与其他读用户的接口一致。
+- **验证**: 两个脚本全部通过（75 项、63 项），用仓库里的副本又各跑了一遍。演练里非主节点在主节点迁移完成 4.6 秒后自己用上了新的表结构。这两处改动的变异检查 3 处，对应的测试全部失败。`go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过，`model`、`controller`、`middleware`、`router` 另外带 `-race` 跑过。
+- **没有验证的部分**: 演练用的是 SQLite 和同一台机器上的多个进程。真实的 PostgreSQL / MySQL（行锁、加列时预编译语句的行为）、多实例之间的 Redis 缓存没有验证。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`
+
 ### feat(sub-user): 套餐订单退款时，主用户余额不够的部分从子用户扣回
 - **分支**: `sub-user`
 - **类型**: feat / test

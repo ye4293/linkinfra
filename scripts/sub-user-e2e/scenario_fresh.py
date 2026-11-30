@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""联调一：全新的 SQLite 库，新版本的二进制作为主节点，把子用户的完整流程走一遍。"""
+import sys
+
+from harness import Server, check, columns, make_run_dir, new_binary, query, summary, tables
+
+NEW = new_binary()
+RUN = make_run_dir("fresh")
+DOLLAR = 500000
+
+server = Server(NEW, RUN, 39211, master=True, name="new-master").start()
+try:
+    print("== 启动和迁移")
+    check({"parent_id", "sub_user_seats"} <= set(columns(RUN, "users")), "users 表有 parent_id 和 sub_user_seats")
+    check("sub_user_seats" in columns(RUN, "group_configs"), "group_configs 表有 sub_user_seats")
+    check("sub_user_transfers" in tables(RUN), "有 sub_user_transfers 表")
+    seats = {row["group_key"]: row["sub_user_seats"] for row in query(RUN, "SELECT group_key, sub_user_seats FROM group_configs")}
+    check(seats == {"Start": 2, "Build": 3, "Scale": 6, "Enterprise": 10}, "四个等级的默认席位是 2、3、6、10", seats)
+    check(len(query(RUN, "SELECT * FROM options WHERE key = 'MigratedSubUserSeatsV1'")) == 1, "默认席位的迁移标记已写入")
+
+    print("== 准备账号")
+    login = server.login("root", "12345678")
+    check(login.ok, "root 登录", login)
+    root = login.data["access_token"]
+    check(login.data.get("parent_id") == 0, "登录响应里 root 的 parent_id 是 0", login.data)
+    created = server.call("POST", "/api/user/", root, {"username": "owner", "password": "owner-pass-1", "display_name": "Owner"})
+    check(created.ok, "管理员创建主用户 owner", created)
+    owner_login = server.login("owner", "owner-pass-1")
+    owner = owner_login.data["access_token"]
+    owner_id = owner_login.data["id"]
+    saved = server.call("PUT", "/api/user/", root, {"id": owner_id, "quota": 10 * DOLLAR})
+    check(saved.ok, "管理员给 owner 10 美元余额", saved)
+    self_view = server.call("GET", "/api/user/self", owner).data
+    check(self_view["group"] == "Start" and self_view["sub_user_seat_limit"] == 2 and self_view["sub_user_seats"] == -1,
+          "owner 在 Start 等级，生效的席位是 2（没有单独设置）", {k: self_view.get(k) for k in ("group", "sub_user_seats", "sub_user_seat_limit")})
+
+    print("== 创建子用户")
+    listed = server.call("GET", "/api/sub-user/", owner)
+    check(listed.ok and listed.data["summary"] == {"seat_limit": 2, "seats_used": 0, "quota_total": 0} and listed.data["list"] == [],
+          "成员列表为空，席位 0/2", listed)
+    alice = server.call("POST", "/api/sub-user/", owner, {"username": "alice", "password": "alice-pass-1", "quota": 2 * DOLLAR})
+    check(alice.ok and alice.data["quota"] == 2 * DOLLAR, "创建 alice 并同时划拨 2 美元", alice)
+    alice_id = alice.data["id"]
+    bob = server.call("POST", "/api/sub-user/", owner, {"username": "bob", "password": "bob-pass-01", "display_name": "Bob"})
+    check(bob.ok and bob.data["quota"] == 0, "创建 bob，余额为 0", bob)
+    bob_id = bob.data["id"]
+    full = server.call("POST", "/api/sub-user/", owner, {"username": "carol", "password": "carol-pass-1"})
+    check(not full.ok and full.message == "All seats are in use.", "第三个被拒绝：席位已满", full)
+    dup = server.call("POST", "/api/sub-user/", owner, {"username": "root", "password": "whatever-1"})
+    check(not dup.ok, "用户名与已有账号重复被拒绝", dup)
+    row = query(RUN, "SELECT parent_id, quota, gift_quota, role, aff_code, \"group\" FROM users WHERE id = ?", (alice_id,))[0]
+    check(row == {"parent_id": owner_id, "quota": 2 * DOLLAR, "gift_quota": 0, "role": 1, "aff_code": None, "group": "Start"},
+          "库里 alice 的归属、余额、角色正确，没有赠额和邀请码", row)
+    check(query(RUN, "SELECT quota FROM users WHERE id = ?", (owner_id,))[0]["quota"] == 8 * DOLLAR, "owner 的余额减了 2 美元")
+
+    print("== 子用户自己")
+    alice_login = server.login("alice", "alice-pass-1")
+    check(alice_login.ok and alice_login.data["parent_id"] == owner_id, "alice 可以登录，登录响应里带着主用户的 id", alice_login)
+    alice_token = alice_login.data["access_token"]
+    alice_self = server.call("GET", "/api/user/self", alice_token).data
+    check(alice_self["parent_id"] == owner_id and alice_self["sub_user_seat_limit"] == 0 and alice_self["aff_code"] == "",
+          "alice 的资料：有主用户、没有席位、没有邀请码", {k: alice_self.get(k) for k in ("parent_id", "sub_user_seat_limit", "aff_code")})
+    key = server.call("POST", "/api/token/", alice_token, {"name": "alice-key", "expired_time": -1, "unlimited_quota": True})
+    check(key.ok, "alice 创建 API key", key)
+    api_key = "sk-" + key.data["key"]
+    check(server.call("GET", "/v1/models", api_key).status == 200, "alice 的 API key 可以通过转发接口的鉴权")
+    for name, method, path, body in [
+        ("成员列表", "GET", "/api/sub-user/", None),
+        ("创建成员", "POST", "/api/sub-user/", {"username": "nested", "password": "nested-pass"}),
+        ("兑换码", "POST", "/api/user/topup", {"key": "x"}),
+        ("Stripe 充值", "POST", "/api/user/stripe/pay", {"amount": 10}),
+        ("充值下单", "POST", "/api/charge/create_order", {"charge_id": 1}),
+        ("邀请码", "GET", "/api/user/aff", None),
+        ("注销自己", "DELETE", "/api/user/self", None),
+    ]:
+        result = server.call(method, path, alice_token, body)
+        check(result.status == 403, "alice 不能调用：" + name, result)
+    check(server.call("GET", "/api/log/self?page=1&pagesize=10", alice_token).ok, "alice 可以看自己的日志")
+
+    print("== 划拨、回收和流水")
+    moved = server.call("POST", "/api/sub-user/quota", owner, {"id": bob_id, "action": "allocate", "quota": DOLLAR})
+    check(moved.ok and moved.data["owner_quota"] == 7 * DOLLAR and moved.data["member"]["quota"] == DOLLAR, "给 bob 划拨 1 美元", moved)
+    moved = server.call("POST", "/api/sub-user/quota", owner, {"id": alice_id, "action": "reclaim", "all": True})
+    check(moved.ok and moved.data["quota"] == 2 * DOLLAR and moved.data["owner_quota"] == 9 * DOLLAR, "从 alice 全部收回 2 美元", moved)
+    too_much = server.call("POST", "/api/sub-user/quota", owner, {"id": bob_id, "action": "allocate", "quota": 100 * DOLLAR})
+    check(not too_much.ok and too_much.message == "Your balance is not enough.", "余额不够时划拨被拒绝", too_much)
+    foreign = server.call("POST", "/api/sub-user/quota", owner, {"id": 1, "action": "allocate", "quota": 1})
+    check(not foreign.ok and foreign.message == "Member not found.", "不能给不是自己成员的账号（root）划拨", foreign)
+    transfers = server.call("GET", "/api/sub-user/transfers", owner)
+    summary_rows = [(t["username"], t["type"], t["quota"]) for t in transfers.data["list"]]
+    check(summary_rows == [("alice", 2, 2 * DOLLAR), ("bob", 1, DOLLAR), ("alice", 1, 2 * DOLLAR)], "流水三条，新的在前", summary_rows)
+    logs = server.call("GET", "/api/sub-user/logs?pagesize=50", owner)
+    member_ids = {log["user_id"] for log in logs.data["list"]}
+    check(logs.ok and member_ids and member_ids <= {alice_id, bob_id}, "成员日志里只有自己成员的记录", member_ids)
+    check(server.call("GET", "/api/sub-user/logs?user_id=1", owner).message == "Member not found.", "不能查不是自己成员的日志")
+    check(server.call("GET", "/api/sub-user/logs/stat", owner).data == {"quota": 0}, "消耗合计为 0（没有调用过）")
+
+    print("== 启用、禁用和重置密码")
+    disabled = server.call("POST", "/api/sub-user/manage", owner, {"id": alice_id, "action": "disable"})
+    check(disabled.ok and disabled.data["status"] == 2, "禁用 alice", disabled)
+    check(server.call("GET", "/v1/models", api_key).status == 403, "禁用后 alice 的 API key 立即被拒")
+    check(not server.call("GET", "/api/user/self", alice_token).ok, "禁用后 alice 的控制台被拒")
+    check(not server.login("alice", "alice-pass-1").ok, "禁用后 alice 不能登录")
+    check(server.call("POST", "/api/sub-user/manage", owner, {"id": alice_id, "action": "enable"}).ok, "启用 alice")
+    check(server.call("GET", "/v1/models", api_key).status == 200, "启用后 alice 的 API key 恢复")
+    reset = server.call("PUT", "/api/sub-user/", owner, {"id": alice_id, "password": "alice-new-pass"})
+    check(reset.ok, "重置 alice 的密码", reset)
+    check(not server.call("GET", "/api/user/self", alice_token).ok, "重置密码后旧的控制台登录失效")
+    check(not server.login("alice", "alice-pass-1").ok and server.login("alice", "alice-new-pass").ok, "只有新密码能登录")
+    check(server.call("GET", "/v1/models", api_key).status == 200, "重置密码不影响 API key")
+
+    print("== 主用户被禁用")
+    check(server.call("POST", "/api/user/manage", root, {"username": "owner", "action": "disable"}).ok, "管理员禁用 owner")
+    check(server.call("GET", "/v1/models", api_key).status == 403, "主用户被禁用后，子用户的 API key 被拒")
+    check(not server.login("alice", "alice-new-pass").ok, "主用户被禁用后，子用户不能登录")
+    check(server.call("POST", "/api/user/manage", root, {"username": "owner", "action": "enable"}).ok, "管理员恢复 owner")
+    check(server.call("GET", "/v1/models", api_key).status == 200, "主用户恢复后，子用户的 API key 恢复")
+
+    print("== 管理员：席位")
+    saved = server.call("PUT", "/api/user/", root, {"id": owner_id, "sub_user_seats": 3})
+    check(saved.ok, "管理员给 owner 单独设置 3 个席位", saved)
+    check(server.call("GET", "/api/sub-user/", owner).data["summary"]["seat_limit"] == 3, "owner 的席位变成 3")
+    carol = server.call("POST", "/api/sub-user/", owner, {"username": "carol", "password": "carol-pass-1"})
+    check(carol.ok, "现在可以创建第三个成员 carol", carol)
+    carol_id = carol.data["id"]
+    form = server.call("GET", "/api/user/%d" % owner_id, root).data
+    form["parent_id"] = 1
+    check(server.call("PUT", "/api/user/", root, form).ok, "管理员原样保存 owner 的表单（混进一个 parent_id）")
+    row = query(RUN, "SELECT parent_id, sub_user_seats, quota FROM users WHERE id = ?", (owner_id,))[0]
+    check(row == {"parent_id": 0, "sub_user_seats": 3, "quota": 9 * DOLLAR}, "parent_id 没有被改，席位和余额不变", row)
+    tiers = {t["group_key"]: t for t in server.call("GET", "/api/group-config/", root).data}
+    start = tiers["Start"]
+    check(start["sub_user_seats"] == 2, "等级配置接口返回 Start 的席位 2", start)
+    start["sub_user_seats"] = 4
+    check(server.call("PUT", "/api/group-config/", root, start).ok, "管理员把 Start 的席位改成 4")
+    server.call("POST", "/api/user/", root, {"username": "plain", "password": "plain-pass-1"})
+    plain = server.login("plain", "plain-pass-1").data["access_token"]
+    check(server.call("GET", "/api/sub-user/", plain).data["summary"]["seat_limit"] == 4, "没有单独设置的账号按等级有 4 个席位")
+    check(server.call("GET", "/api/sub-user/", owner).data["summary"]["seat_limit"] == 3, "单独设置过的 owner 仍然是 3")
+
+    print("== 管理员：删除和提升")
+    for name, result in [
+        ("删除还有成员的 owner", server.call("POST", "/api/user/manage", root, {"username": "owner", "action": "delete"})),
+        ("批量删除里有子用户", server.call("POST", "/api/user/batchdelete", root, {"ids": [alice_id]})),
+        ("把子用户提升为管理员", server.call("POST", "/api/user/manage", root, {"username": "alice", "action": "promote"})),
+    ]:
+        check(not result.ok, "被拒绝：" + name, result)
+    removed = server.call("POST", "/api/user/manage", root, {"username": "bob", "action": "delete"})
+    check(removed.ok, "管理员删除 bob（余额 1 美元）", removed)
+    check(query(RUN, "SELECT quota FROM users WHERE id = ?", (owner_id,))[0]["quota"] == 10 * DOLLAR, "bob 的余额回到了 owner")
+    check(query(RUN, "SELECT quota, status FROM users WHERE id = ?", (bob_id,))[0] == {"quota": 0, "status": 3}, "bob 已删除，余额为 0")
+    newest = server.call("GET", "/api/sub-user/transfers", owner).data["list"][0]
+    check((newest["username"], newest["type"], newest["quota"], newest["operator_id"]) == ("bob", 3, DOLLAR, 0), "流水里记着从已删除的 bob 收回 1 美元", newest)
+    listed = server.call("GET", "/api/sub-user/", owner).data
+    check([m["username"] for m in listed["list"]] == ["carol", "alice"] and listed["summary"]["seats_used"] == 2, "列表里不再有 bob，席位空出", listed["summary"])
+
+    print("== 欠款清算")
+    check(server.call("PUT", "/api/user/", root, {"id": carol_id, "quota": -3 * DOLLAR}).ok, "把 carol 的余额改成 -3 美元（模拟收回之后才结算的用量）")
+    listed = server.call("GET", "/api/sub-user/", owner).data
+    check(query(RUN, "SELECT quota FROM users WHERE id = ?", (carol_id,))[0]["quota"] == 0, "打开成员列表后 carol 的欠款被清算")
+    check(query(RUN, "SELECT quota FROM users WHERE id = ?", (owner_id,))[0]["quota"] == 7 * DOLLAR, "欠款记到 owner 头上")
+
+    print("== 最后核对")
+    family = query(RUN, "SELECT COALESCE(SUM(quota), 0) AS total FROM users WHERE id = ? OR parent_id = ?", (owner_id, owner_id))[0]["total"]
+    check(family == 7 * DOLLAR, "一家的余额合计是 10 - 3 = 7 美元", family)
+    ledger = query(RUN, "SELECT type, COUNT(*) AS n, SUM(quota) AS total FROM sub_user_transfers WHERE parent_id = ? GROUP BY type ORDER BY type", (owner_id,))
+    check(ledger == [{"type": 1, "n": 2, "total": 3 * DOLLAR}, {"type": 2, "n": 1, "total": 2 * DOLLAR},
+                     {"type": 3, "n": 1, "total": DOLLAR}, {"type": 4, "n": 1, "total": 3 * DOLLAR}], "流水按类型的合计正确", ledger)
+finally:
+    server.stop()
+
+log = open(server.log_path).read()
+check("panic" not in log.lower(), "服务日志里没有 panic")
+sys.exit(0 if summary() else 1)
