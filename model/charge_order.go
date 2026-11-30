@@ -164,8 +164,11 @@ func stripeChargeRefund(charge *stripe.Charge) error {
 	orderId := charge.Metadata["appOrderId"]
 	userId := charge.Metadata["userId"]
 
-	var reversedInviterId int
+	// 子用户的表结构是否就绪要在事务外面问（见 subUserSchemaReady）。没有就绪时不可能有子用户。
+	subUsersReady := subUserSchemaReady()
 	var refundedUserId int
+	var fromSubUsers []subUserClawback
+	var reversal commissionReversal
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		// 原子改单：只有成功状态的订单才能退款
@@ -186,8 +189,9 @@ func stripeChargeRefund(charge *stripe.Charge) error {
 		// 余额与 topup_quota 都虚高，等级也虚高。
 		// 余额不足时扣到 0 为止，绝不产生负余额。
 		quotaToRevoke := AmountToQuota(order.Amount)
+		// 锁住这一行：它向子用户划拨时也要先拿这把锁，所以划拨不会落在下面的“读余额”和“扣余额”之间。
 		var u User
-		if err := tx.Where("id = ?", order.UserId).First(&u).Error; err != nil {
+		if err := forUpdate(tx).Where("id = ?", order.UserId).First(&u).Error; err != nil {
 			return err
 		}
 		actualQuota := quotaToRevoke
@@ -211,30 +215,41 @@ func stripeChargeRefund(charge *stripe.Charge) error {
 			}).Error; err != nil {
 			return err
 		}
-		if actualQuota < quotaToRevoke {
+		// 自己的余额不够扣：剩下的从名下子用户的余额里扣。否则把充值划给子用户再退款，
+		// 钱退回去了，额度却还留在子用户那里照样可以用。
+		var clawed int64
+		if shortfall := quotaToRevoke - actualQuota; subUsersReady && shortfall > 0 && u.ParentId == 0 {
+			var err error
+			fromSubUsers, clawed, err = clawBackFromSubUsers(tx, u.Id, shortfall, "refund of order "+orderId)
+			if err != nil {
+				return err
+			}
+		}
+		if revoked := actualQuota + clawed; revoked < quotaToRevoke {
 			logger.SysError(fmt.Sprintf(
 				"refund for order %s: revoked %d of %d quota from user %d (balance insufficient)",
-				orderId, actualQuota, quotaToRevoke, order.UserId))
+				orderId, revoked, quotaToRevoke, order.UserId))
 		}
 
 		// 冲正这笔充值产生的邀请返现，防「充值→拿返现→退款」套利
-		inviterId, reversed, err := ReverseCommission(tx, orderId)
-		if err != nil {
-			return err
-		}
-		if inviterId > 0 && reversed > 0 {
-			reversedInviterId = inviterId
-			RecordLog(inviterId, LogTypeAffCommission, fmt.Sprintf(
-				"referral commission reversed %s due to order %s refund",
-				common.LogQuota(reversed), orderId))
-		}
-		return nil
+		var err error
+		reversal, err = reverseCommission(tx, orderId, subUsersReady)
+		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	// 事务外刷缓存。
+	// 以下都在事务提交之后做：日志和 Redis 都不参与事务回滚。
+	// （返现冲正的这条日志原来写在事务里面，事务如果最后没有提交成功，日志也已经写出去了。）
+	if reversal.InviterId > 0 && reversal.Reversed > 0 {
+		RecordLog(reversal.InviterId, LogTypeAffCommission, fmt.Sprintf(
+			"referral commission reversed %s due to order %s refund",
+			common.LogQuota(reversal.Reversed), orderId))
+	}
+	logSubUserClawbacks(refundedUserId, fromSubUsers, fmt.Sprintf("order %s of the team owner was refunded", orderId))
+	logSubUserClawbacks(reversal.InviterId, reversal.FromSubUsers, fmt.Sprintf("the referral commission of order %s was reversed", orderId))
+
 	// 刻意不调 RecalcUserLevelAndRefreshCache：等级只升不降是有意的产品决定，
 	// 避免用户等级反复跳动引发客诉。若将来要支持降级，需显式实现而非依赖此处副作用。
 	if refundedUserId > 0 {
@@ -242,8 +257,8 @@ func stripeChargeRefund(charge *stripe.Charge) error {
 			logger.SysError("failed to refresh quota cache after refund: " + err.Error())
 		}
 	}
-	if reversedInviterId > 0 {
-		if err := CacheUpdateUserQuota2(reversedInviterId); err != nil {
+	if reversal.InviterId > 0 && reversal.Reversed > 0 {
+		if err := CacheUpdateUserQuota2(reversal.InviterId); err != nil {
 			logger.SysError("failed to refresh inviter quota cache after refund: " + err.Error())
 		}
 	}

@@ -379,6 +379,82 @@ func prepareUserDeletion(tx *gorm.DB, userId int) ([]int, error) {
 	return []int{target.ParentId, userId}, nil
 }
 
+// subUserClawback 是退款时从一个子用户的余额里扣回的额度。
+type subUserClawback struct {
+	SubUserId int
+	Quota     int64
+}
+
+// clawBackFromSubUsers 从主用户名下子用户的余额里扣回最多 amount，返回每个子用户被扣了多少和合计。
+//
+// 用在主用户的充值被退款（或者它拿到的邀请返现要冲正）、而它自己的余额已经不够扣的时候。
+// 没有这一步的话，主用户把余额划给子用户再去退款，钱退回去了，额度却还留在子用户那里照样可以用。
+//
+// 只动正的余额，按 id 从小到大扣，已删除的子用户剩下的余额也算；不会把谁扣成负数。
+// 扣掉的额度不回到主用户：那笔钱已经退给付款人了。每个被扣的子用户写一条流水，remark 里是原因。
+// 调用前必须已经锁住主用户行。
+func clawBackFromSubUsers(tx *gorm.DB, parentId int, amount int64, remark string) ([]subUserClawback, int64, error) {
+	if parentId <= 0 || amount <= 0 {
+		return nil, 0, nil
+	}
+	var ids []int
+	err := tx.Model(&User{}).Where("parent_id = ? AND quota > 0", parentId).Order("id").Pluck("id", &ids).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	var clawbacks []subUserClawback
+	var taken int64
+	for _, id := range ids {
+		if taken >= amount {
+			break
+		}
+		var child User
+		err := forUpdate(tx).Where("id = ? AND parent_id = ?", id, parentId).First(&child).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		take := min(child.Quota, amount-taken)
+		if take <= 0 {
+			continue
+		}
+		// 条件里带着要扣的数：SQLite 没有行锁，余额在读出之后掉到不够了就不动它。
+		result := tx.Model(&User{}).Where("id = ? AND parent_id = ? AND quota >= ?", id, parentId, take).
+			Update("quota", gorm.Expr("quota - ?", take))
+		if result.Error != nil {
+			return nil, 0, result.Error
+		}
+		if result.RowsAffected != 1 {
+			continue
+		}
+		if err := recordSubUserTransfer(tx, parentId, &child, SubUserTransferRefundClawback, take, 0, remark); err != nil {
+			return nil, 0, err
+		}
+		clawbacks = append(clawbacks, subUserClawback{SubUserId: id, Quota: take})
+		taken += take
+	}
+	return clawbacks, taken, nil
+}
+
+// logSubUserClawbacks 在事务提交之后，给被扣的子用户和主用户各写一条日志并刷新余额缓存。
+// reason 是给用户看的原因，例如 "order X of the team owner was refunded"。
+func logSubUserClawbacks(parentId int, clawbacks []subUserClawback, reason string) {
+	if len(clawbacks) == 0 {
+		return
+	}
+	var total int64
+	ids := make([]int, 0, len(clawbacks)+1)
+	for _, clawback := range clawbacks {
+		total += clawback.Quota
+		ids = append(ids, clawback.SubUserId)
+		RecordLog(clawback.SubUserId, LogTypeSystem, fmt.Sprintf("%s was deducted from this account: %s", common.LogQuota(clawback.Quota), reason))
+	}
+	RecordLog(parentId, LogTypeSystem, fmt.Sprintf("%s was deducted from the balances of team members: %s", common.LogQuota(total), reason))
+	refreshQuotaCaches(append(ids, parentId)...)
+}
+
 // SettleSubUserDebts 清算一个主用户名下的子用户（见 settleSubUserDebts）。没有需要清算的时候只做一次查询。
 func SettleSubUserDebts(parentId int) error {
 	if parentId <= 0 || !subUserSchemaReady() {

@@ -240,37 +240,61 @@ func GrantCommission(tx *gorm.DB, inviteeId int, topupAmount float64,
 //
 // 幂等：status != Granted 时直接返回，重复冲正不会二次扣款。
 func ReverseCommission(tx *gorm.DB, sourceNo string) (int, int64, error) {
+	reversal, err := reverseCommission(tx, sourceNo, false)
+	return reversal.InviterId, reversal.Reversed, err
+}
+
+// commissionReversal 是一次返现冲正的结果。
+type commissionReversal struct {
+	InviterId int
+	// Reversed 是实际扣回的额度：邀请人自己余额里扣的，加上从它名下子用户扣的。
+	Reversed int64
+	// FromSubUsers 是其中从邀请人名下子用户扣回的部分。
+	FromSubUsers []subUserClawback
+}
+
+// reverseCommission 是 ReverseCommission 的实现。
+//
+// includeSubUsers 为 true 时，邀请人自己的余额不够扣的部分继续从它名下子用户的余额里扣
+// （邀请人可以把返现划给子用户，见 clawBackFromSubUsers）。这个开关由调用方在事务外面决定：
+// 子用户的表结构是否就绪不能在事务里查（见 subUserSchemaReady）。
+func reverseCommission(tx *gorm.DB, sourceNo string, includeSubUsers bool) (commissionReversal, error) {
 	if sourceNo == "" {
-		return 0, 0, nil
+		return commissionReversal{}, nil
 	}
 
 	var record AffCommissionRecord
 	if err := tx.Where("source_no = ?", sourceNo).First(&record).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 那笔充值本来就没有返现（无邀请人、比例为 0 等）
-			return 0, 0, nil
+			return commissionReversal{}, nil
 		}
-		return 0, 0, err
+		return commissionReversal{}, err
 	}
 
 	if record.Status != AffCommissionStatusGranted {
 		// 已冲正过
-		return 0, 0, nil
+		return commissionReversal{}, nil
 	}
 
+	inviterQuery := tx
+	if includeSubUsers {
+		// 先锁邀请人这一行，再去动它的子用户，与划拨、回收的加锁顺序相同。
+		inviterQuery = forUpdate(tx)
+	}
 	var inviter User
-	if err := tx.Where("id = ?", record.InviterId).First(&inviter).Error; err != nil {
+	if err := inviterQuery.Where("id = ?", record.InviterId).First(&inviter).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 邀请人已注销：只标记记录，无处可扣
 			if markErr := markCommissionReversed(tx, &record, 0); markErr != nil {
-				return 0, 0, markErr
+				return commissionReversal{}, markErr
 			}
 			logger.SysError(fmt.Sprintf(
 				"commission reversal for %s: inviter %d no longer exists, %d quota unrecoverable",
 				sourceNo, record.InviterId, record.CommissionQuota))
-			return record.InviterId, 0, nil
+			return commissionReversal{InviterId: record.InviterId}, nil
 		}
-		return 0, 0, err
+		return commissionReversal{}, err
 	}
 
 	actualReverse := record.CommissionQuota
@@ -289,21 +313,40 @@ func ReverseCommission(tx *gorm.DB, sourceNo string) (int, int64, error) {
 				"quota":      gorm.Expr("quota - ?", actualReverse),
 				"gift_quota": gorm.Expr("gift_quota - ?", actualReverse),
 			}).Error; err != nil {
-			return 0, 0, err
+			return commissionReversal{}, err
 		}
 	}
 
-	if err := markCommissionReversed(tx, &record, actualReverse); err != nil {
-		return 0, 0, err
+	// 邀请人自己的余额不够扣：剩下的从它名下子用户的余额里扣。
+	var fromSubUsers []subUserClawback
+	var clawed int64
+	if shortfall := record.CommissionQuota - actualReverse; includeSubUsers && shortfall > 0 && inviter.ParentId == 0 {
+		var err error
+		fromSubUsers, clawed, err = clawBackFromSubUsers(tx, inviter.Id, shortfall, "commission reversal of order "+sourceNo)
+		if err != nil {
+			return commissionReversal{}, err
+		}
+		if clawed > 0 {
+			// 这部分返现同样“没有发生过”，累计获赠额跟着减。
+			if err := tx.Model(&User{}).Where("id = ?", inviter.Id).
+				Update("gift_quota", gorm.Expr("gift_quota - ?", clawed)).Error; err != nil {
+				return commissionReversal{}, err
+			}
+		}
+	}
+	reversed := actualReverse + clawed
+
+	if err := markCommissionReversed(tx, &record, reversed); err != nil {
+		return commissionReversal{}, err
 	}
 
-	if actualReverse < record.CommissionQuota {
+	if reversed < record.CommissionQuota {
 		logger.SysError(fmt.Sprintf(
 			"commission reversal for %s incomplete: reversed %d of %d from inviter %d (balance insufficient)",
-			sourceNo, actualReverse, record.CommissionQuota, record.InviterId))
+			sourceNo, reversed, record.CommissionQuota, record.InviterId))
 	}
 
-	return record.InviterId, actualReverse, nil
+	return commissionReversal{InviterId: record.InviterId, Reversed: reversed, FromSubUsers: fromSubUsers}, nil
 }
 
 // markCommissionReversed 把记录标记为已冲正。
