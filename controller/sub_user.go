@@ -54,23 +54,35 @@ func subUserSuccess(c *gin.Context, data interface{}) {
 	})
 }
 
-// GetSubUsers 列出自己名下的子用户，同时返回席位和余额的合计。
-// 查询参数：page、pagesize、keyword（匹配用户名和显示名）、status（1 启用，2 禁用）。
-func GetSubUsers(c *gin.Context) {
-	parentId := c.GetInt("id")
+// subUserPaging 读分页参数：不合法的页码退回第 1 页，不合法的每页条数退回默认值，每页最多 subUserMaxPageSize 条。
+func subUserPaging(c *gin.Context) (page int, pageSize int) {
 	page, err := strconv.Atoi(c.Query("page"))
 	if err != nil || page < 1 {
 		page = 1
 	}
-	pageSize, err := strconv.Atoi(c.Query("pagesize"))
+	pageSize, err = strconv.Atoi(c.Query("pagesize"))
 	if err != nil || pageSize <= 0 {
 		pageSize = subUserDefaultPageSize
 	}
 	if pageSize > subUserMaxPageSize {
 		pageSize = subUserMaxPageSize
 	}
+	return page, pageSize
+}
+
+// GetSubUsers 列出自己名下的子用户，同时返回席位和余额的合计。
+// 查询参数：page、pagesize、keyword（匹配用户名和显示名）、status（1 启用，2 禁用）。
+func GetSubUsers(c *gin.Context) {
+	parentId := c.GetInt("id")
+	page, pageSize := subUserPaging(c)
 	status, _ := strconv.Atoi(c.Query("status"))
 	keyword := strings.TrimSpace(c.Query("keyword"))
+
+	// 先清算：子用户的欠款记到主用户头上，已删除子用户剩下的余额回到主用户，
+	// 这样页面上看到的余额就是清算之后的。失败只记日志，不影响列表本身。
+	if err := model.SettleSubUserDebts(parentId); err != nil {
+		logger.Error(c.Request.Context(), "failed to settle sub-user balances: "+err.Error())
+	}
 
 	summary, err := model.GetSubUserSummary(parentId)
 	if err != nil {
@@ -114,16 +126,18 @@ type createSubUserRequest struct {
 	Username    string `json:"username"`
 	Password    string `json:"password"`
 	DisplayName string `json:"display_name"`
+	// Quota 是创建时同时划拨的额度，不填或 0 表示不划拨。
+	Quota int64 `json:"quota"`
 }
 
-// CreateSubUser 在席位以内创建一个子用户。
+// CreateSubUser 在席位以内创建一个子用户，可以同时划拨一笔余额。
 func CreateSubUser(c *gin.Context) {
 	var request createSubUserRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		subUserInvalidParameter(c)
 		return
 	}
-	member, err := model.CreateSubUser(c.GetInt("id"), request.Username, request.Password, request.DisplayName)
+	member, err := model.CreateSubUser(c.GetInt("id"), request.Username, request.Password, request.DisplayName, request.Quota)
 	if err != nil {
 		subUserFail(c, err)
 		return
@@ -184,4 +198,68 @@ func ManageSubUser(c *gin.Context) {
 		return
 	}
 	subUserSuccess(c, member)
+}
+
+type subUserQuotaRequest struct {
+	Id     int    `json:"id"`
+	Action string `json:"action"`
+	// Quota 是额度单位的整数（不是美元）。
+	Quota int64 `json:"quota"`
+	// All 只用于回收：收回这个子用户当前的全部余额，忽略 Quota。
+	All bool `json:"all"`
+}
+
+// ChangeSubUserQuota 把自己的余额划拨给子用户（allocate），或者从子用户收回（reclaim）。
+func ChangeSubUserQuota(c *gin.Context) {
+	var request subUserQuotaRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		subUserInvalidParameter(c)
+		return
+	}
+	parentId := c.GetInt("id")
+	var result *model.SubUserTransferResult
+	var err error
+	switch request.Action {
+	case "allocate":
+		if request.All {
+			// “全部”只对回收有意义。划拨全部余额不是一个应该被顺手触发的操作。
+			subUserInvalidParameter(c)
+			return
+		}
+		result, err = model.AllocateSubUserQuota(parentId, request.Id, request.Quota)
+	case "reclaim":
+		result, err = model.ReclaimSubUserQuota(parentId, request.Id, request.Quota, request.All)
+	default:
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "Unsupported action.",
+		})
+		return
+	}
+	if err != nil {
+		subUserFail(c, err)
+		return
+	}
+	subUserSuccess(c, result)
+}
+
+// GetSubUserTransfers 列出自己和子用户之间的余额流水，新的在前。
+// 查询参数：page、pagesize、user_id（子用户）、type、start_timestamp、end_timestamp。
+func GetSubUserTransfers(c *gin.Context) {
+	page, pageSize := subUserPaging(c)
+	subUserId, _ := strconv.Atoi(c.Query("user_id"))
+	transferType, _ := strconv.Atoi(c.Query("type"))
+	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	list, total, err := model.ListSubUserTransfers(c.GetInt("id"), subUserId, transferType, startTimestamp, endTimestamp, page, pageSize)
+	if err != nil {
+		subUserFail(c, err)
+		return
+	}
+	subUserSuccess(c, gin.H{
+		"list":        list,
+		"currentPage": page,
+		"pageSize":    pageSize,
+		"total":       total,
+	})
 }

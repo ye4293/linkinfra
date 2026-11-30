@@ -252,13 +252,18 @@ func ownedSubUsers(tx *gorm.DB, parentId int) *gorm.DB {
 	return tx.Model(&User{}).Where("parent_id = ? AND status <> ?", parentId, common.UserStatusDeleted)
 }
 
+// forUpdate 给接下来的查询加上行锁（SELECT ... FOR UPDATE），只在事务里有意义。
+// SQLite 没有行锁，它的驱动会去掉这个子句。
+func forUpdate(tx *gorm.DB) *gorm.DB {
+	return tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate})
+}
+
 // lockSubUserOwner 在事务里锁住主用户这一行并返回它。
 // 同一个主用户名下的创建、划拨、回收都先拿这把锁，所以它们是串行的：
-// 两个并发的创建不会超出席位，互相之间也不会死锁。（SQLite 没有行锁，驱动会去掉这个子句。）
+// 两个并发的创建不会超出席位，互相之间也不会死锁。
 func lockSubUserOwner(tx *gorm.DB, parentId int) (*User, error) {
 	var owner User
-	err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
-		Where("id = ?", parentId).First(&owner).Error
+	err := forUpdate(tx).Where("id = ?", parentId).First(&owner).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrSubUserOwnerUnavailable
 	}
@@ -372,13 +377,18 @@ func timesAfter(times []time.Time, cutoff time.Time) []time.Time {
 	return times
 }
 
-// CreateSubUser 在席位以内给主用户创建一个子用户。
+// CreateSubUser 在席位以内给主用户创建一个子用户。initialQuota 大于 0 时同时从主用户的余额里划拨这么多给它。
 //
 // 不走 User.Insert：那个函数会发注册赠额、生成邀请码。子用户没有赠额（否则反复创建就能刷赠额）、
-// 没有邀请码和邀请人，余额从 0 开始，只来自主用户的划拨。不受注册开关限制。
-func CreateSubUser(parentId int, username string, password string, displayName string) (*SubUserView, error) {
+// 没有邀请码和邀请人，余额只来自主用户的划拨。不受注册开关限制。
+//
+// 创建和划拨在同一个事务里：主用户的余额不够时整个创建不生效，不会留下一个没有余额的子用户。
+func CreateSubUser(parentId int, username string, password string, displayName string, initialQuota int64) (*SubUserView, error) {
 	if !subUserSchemaReady() {
 		return nil, ErrSubUserNotReady
+	}
+	if initialQuota < 0 {
+		return nil, ErrSubUserInvalidAmount
 	}
 	username, err := normalizeSubUserUsername(username)
 	if err != nil {
@@ -411,9 +421,14 @@ func CreateSubUser(parentId int, username string, password string, displayName s
 	}
 	// reserved 记下这次创建是否已经计入频率上限；创建没有成功时要撤销。
 	reserved := false
+	var settled []int
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		owner, err := lockSubUserOwner(tx, parentId)
 		if err != nil {
+			return err
+		}
+		// 先把已有子用户的欠款记到主用户头上，再看余额够不够划拨。
+		if settled, err = settleSubUserDebts(tx, parentId); err != nil {
 			return err
 		}
 		seats, err := effectiveSubUserSeats(tx, owner)
@@ -452,6 +467,13 @@ func CreateSubUser(parentId int, username string, password string, displayName s
 			}
 			return err
 		}
+		if initialQuota > 0 {
+			if err := moveQuotaToSubUser(tx, parentId, child.Id, initialQuota); err != nil {
+				return err
+			}
+			child.Quota = initialQuota
+			return recordSubUserTransfer(tx, parentId, &child, SubUserTransferAllocate, initialQuota, parentId, "")
+		}
 		return nil
 	})
 	if err != nil {
@@ -463,6 +485,16 @@ func CreateSubUser(parentId int, username string, password string, displayName s
 
 	RecordLog(parentId, LogTypeManage, fmt.Sprintf("Created member %s (id %d)", child.Username, child.Id))
 	RecordLog(child.Id, LogTypeSystem, "Account created by the team owner")
+	// 余额变过的账号：被清算的子用户、新建并划拨了余额的子用户，以及主用户。
+	touched := settled
+	if initialQuota > 0 {
+		touched = append(touched, child.Id)
+		RecordLog(parentId, LogTypeManage, fmt.Sprintf("Allocated %s to member %s (id %d)", common.LogQuota(initialQuota), child.Username, child.Id))
+		RecordLog(child.Id, LogTypeManage, fmt.Sprintf("Received %s from the team owner", common.LogQuota(initialQuota)))
+	}
+	if len(touched) > 0 {
+		refreshQuotaCaches(append(touched, parentId)...)
+	}
 	view := subUserViewOf(&child)
 	return &view, nil
 }

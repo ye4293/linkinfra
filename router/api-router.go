@@ -95,6 +95,8 @@ func SetApiRouter(router *gin.Engine) {
 			subUserRoute.POST("/", controller.CreateSubUser)
 			subUserRoute.PUT("/", controller.UpdateSubUser)
 			subUserRoute.POST("/manage", controller.ManageSubUser)
+			subUserRoute.POST("/quota", controller.ChangeSubUserQuota)
+			subUserRoute.GET("/transfers", controller.GetSubUserTransfers)
 			subUserRoute.GET("/:id", controller.GetSubUser)
 		}
 		affRoute := apiRouter.Group("/aff")

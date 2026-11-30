@@ -458,6 +458,7 @@ func TestInitDBMigratesSubUserSchema(t *testing.T) {
 		require.True(t, db.Migrator().HasColumn(&User{}, "sub_user_seats"))
 		require.True(t, db.Migrator().HasIndex(&User{}, "idx_users_parent_id"))
 		require.True(t, db.Migrator().HasColumn(&GroupConfig{}, "sub_user_seats"))
+		require.True(t, db.Migrator().HasTable(&SubUserTransfer{}))
 	}
 
 	// 全新的库。
@@ -478,6 +479,7 @@ func TestInitDBMigratesSubUserSchema(t *testing.T) {
 	require.NoError(t, db.Migrator().DropColumn(&GroupConfig{}, "sub_user_seats"))
 	require.NoError(t, db.Migrator().DropColumn(&User{}, "parent_id"))
 	require.NoError(t, db.Migrator().DropColumn(&User{}, "sub_user_seats"))
+	require.NoError(t, db.Migrator().DropTable(&SubUserTransfer{}))
 	require.NoError(t, db.Where(&Option{Key: migratedSubUserSeatsOptionKey}).Delete(&Option{}).Error)
 	require.NoError(t, closeDB(db))
 
@@ -735,7 +737,7 @@ func TestCreateSubUserReleasesRateLimitOnFailure(t *testing.T) {
 	}))
 	// 席位 1 个，上限是 10 次。失败 15 次。
 	for i := 0; i < 15; i++ {
-		_, err := CreateSubUser(owner.Id, fmt.Sprintf("f%02d", i), testMemberPassword, "")
+		_, err := CreateSubUser(owner.Id, fmt.Sprintf("f%02d", i), testMemberPassword, "", 0)
 		require.Error(t, err, "第 %d 次应当失败", i)
 	}
 	require.EqualValues(t, 1, countUsers(t, db))
@@ -743,12 +745,12 @@ func TestCreateSubUserReleasesRateLimitOnFailure(t *testing.T) {
 	// 之后仍然可以成功创建满 10 个（每次建完直接改库腾出席位），第 11 个才被拒绝。
 	fail = false
 	for i := 0; i < 10; i++ {
-		member, err := CreateSubUser(owner.Id, fmt.Sprintf("m%02d", i), testMemberPassword, "")
+		member, err := CreateSubUser(owner.Id, fmt.Sprintf("m%02d", i), testMemberPassword, "", 0)
 		require.NoError(t, err, "第 %d 个", i+1)
 		require.NoError(t, db.Model(&User{}).Where("id = ?", member.Id).
 			Updates(map[string]interface{}{"status": common.UserStatusDeleted, "username": fmt.Sprintf("deleted_m%02d", i)}).Error)
 	}
-	_, err := CreateSubUser(owner.Id, "m10", testMemberPassword, "")
+	_, err := CreateSubUser(owner.Id, "m10", testMemberPassword, "", 0)
 	require.ErrorIs(t, err, ErrSubUserCreateTooFrequent)
 }
 
@@ -771,7 +773,7 @@ func TestCreateSubUserConcurrentlyRespectsSeats(t *testing.T) {
 			go func(i int) {
 				defer wg.Done()
 				<-start
-				_, errs[i] = CreateSubUser(owner.Id, username(i), testMemberPassword, "")
+				_, errs[i] = CreateSubUser(owner.Id, username(i), testMemberPassword, "", 0)
 			}(i)
 		}
 		close(start)
@@ -837,7 +839,7 @@ func TestSubUserOwnerMustBeAnEnabledMainAccount(t *testing.T) {
 	db := newSubUserTestDB(t)
 	owner := addTestUser(t, db, 1, "owner")
 	grantSeats(t, db, owner.Id, 5)
-	member, err := CreateSubUser(owner.Id, "member", testMemberPassword, "")
+	member, err := CreateSubUser(owner.Id, "member", testMemberPassword, "", 0)
 	require.NoError(t, err)
 	// 子用户的席位列被直接改成了正数：仍然不能创建。
 	grantSeats(t, db, member.Id, 5)
@@ -851,7 +853,7 @@ func TestSubUserOwnerMustBeAnEnabledMainAccount(t *testing.T) {
 		"子用户": member.Id, "被禁用的主用户": disabled.Id, "已删除的主用户": deleted.Id,
 		"不存在的用户": 999, "0": 0, "负数": -3,
 	} {
-		_, err := CreateSubUser(parentId, "nested", testMemberPassword, "")
+		_, err := CreateSubUser(parentId, "nested", testMemberPassword, "", 0)
 		require.ErrorIs(t, err, ErrSubUserOwnerUnavailable, name)
 	}
 	require.Equal(t, before, countUsers(t, db))

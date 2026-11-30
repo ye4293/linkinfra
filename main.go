@@ -218,6 +218,13 @@ func main() {
 
 	common.SafeGoroutine(model.StartRankingWorker)
 
+	// 定时清算子用户的余额（欠款记到主用户头上）。只在主节点上跑：多个实例同时清算没有意义。
+	if config.IsMasterNode {
+		common.SafeGoroutine(func() {
+			model.RunSubUserSettlement(context.Background())
+		})
+	}
+
 	// Initialize HTTP server
 	server := gin.New()
 	server.Use(gin.Recovery())

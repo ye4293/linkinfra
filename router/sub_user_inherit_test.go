@@ -93,6 +93,39 @@ func TestSubUserAccessFollowsParentStatus(t *testing.T) {
 	assertUsable(false, "主用户的行不存在")
 }
 
+// 子用户的请求按主用户的分组选渠：走真实的令牌鉴权和分发中间件。
+// 这里故意让子用户自己行上的分组与主用户不同，确认用到的是主用户的。
+func TestSubUserRequestsUseParentGroupChannels(t *testing.T) {
+	env := newRoutingEnv(t)
+	// env.user 在 routingGroup，这个分组下有渠道 1、3、5（各来源优先级最高的）；
+	// "other-group" 下只有渠道 6。
+	member := model.User{
+		Username: "route-member", Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+		AccessToken: "routing-member-access", Group: "other-group", ParentId: env.user.Id,
+	}
+	require.NoError(t, env.db.Omit("aff_code").Create(&member).Error)
+	stranger := model.User{
+		Username: "route-solo", Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+		AccessToken: "routing-solo-access", AffCode: "route-solo", Group: "other-group",
+	}
+	require.NoError(t, env.db.Create(&stranger).Error)
+	addKey := func(user model.User, key string) string {
+		t.Helper()
+		require.NoError(t, env.db.Create(&model.Token{UserId: user.Id, Key: key, Name: key, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+		return "Bearer sk-" + key
+	}
+
+	memberKey := addKey(member, "routememberkey01")
+	require.Equal(t, []int{1, 3, 5}, env.selections(memberKey, "/v1/chat/completions", chatBody), "子用户用的是主用户分组下的渠道")
+	// 对照：同样在 other-group 的独立用户，用的是自己分组下的渠道。
+	require.Equal(t, []int{6}, env.selections(addKey(stranger, "routesolokey0001"), "/v1/chat/completions", chatBody))
+
+	// 主用户被禁用：子用户的请求被拒。
+	require.NoError(t, env.db.Model(&model.User{}).Where("id = ?", env.user.Id).Update("status", common.UserStatusDisabled).Error)
+	status, body := env.call("POST", "/v1/chat/completions", memberKey, chatBody)
+	require.Equal(t, http.StatusForbidden, status, body)
+}
+
 // 读用户的接口不返回密码的哈希：自己的资料、管理员读单个用户、列表和搜索。
 func TestUserReadsNeverReturnPasswordHash(t *testing.T) {
 	env := newConsoleEnv(t)

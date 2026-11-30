@@ -666,6 +666,9 @@ func TestSubUserAPIBeforeColumnsExist(t *testing.T) {
 		"详情": client.get("/api/sub-user/5"),
 		"修改": client.call("PUT", "/api/sub-user/", `{"id":5,"display_name":"x"}`),
 		"禁用": client.call("POST", "/api/sub-user/manage", `{"id":5,"action":"disable"}`),
+		"划拨": client.call("POST", "/api/sub-user/quota", `{"id":5,"action":"allocate","quota":10}`),
+		"回收": client.call("POST", "/api/sub-user/quota", `{"id":5,"action":"reclaim","quota":10}`),
+		"流水": client.get("/api/sub-user/transfers"),
 	} {
 		require.False(t, result.Success, name)
 		require.Equal(t, notReady, result.Message, name)

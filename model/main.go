@@ -130,6 +130,11 @@ func InitDB(envName string) (db *gorm.DB, err error) {
 		if err != nil {
 			return nil, err
 		}
+		// 子用户的余额流水。紧跟在 users 后面：users 的新列和这张表一起才算子用户的表结构。
+		err = db.AutoMigrate(&SubUserTransfer{})
+		if err != nil {
+			return nil, err
+		}
 		err = db.AutoMigrate(&Option{})
 		if err != nil {
 			return nil, err
