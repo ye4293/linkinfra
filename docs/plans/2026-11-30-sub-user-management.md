@@ -137,6 +137,8 @@ Checkout 这一条退款后不扣回是现有情况，与子用户无关，本�
 
 管理员的用户编辑页保存时，余额按表单打开时的值整个覆盖，这是现有行为，本期不改。管理员打开表单到保存之间发生的划拨会被盖掉；后续可以把管理员改余额做成按差额调整。
 
+做前端走查时还碰到这个接口的另一个现有问题，同样没有改：**管理员把余额改成 0 不生效**。`PUT /api/user/` 最后是 `Updates(struct)`，只写非零的字段，提交 `quota: 0` 时接口返回成功，但库里的余额没有变（在 `v0.1.49` 的二进制上确认过）；按代码，这时还会写一条“Admin changed user quota from … to $0”的日志。人工处理 Checkout 链路的退款时，如果要把一个账号的余额清零，要改成一个很小的正数，或者直接改库。修它要区分“提交了 0”和“没有提交”，而这个接口可能还有别的调用方（例如 CRM）在提交不完整的对象，所以没有顺手改。
+
 ### 2.5 启用、禁用和删除
 
 禁用子用户是把 `status` 改成 2，要求立即生效。
@@ -230,20 +232,21 @@ Checkout 这一条退款后不扣回是现有情况，与子用户无关，本�
 
 ### 2.10 前端（linkinfra-web）
 
-以下基于对前端仓库的只读调研，关键几处（鉴权方式、日志表格、菜单过滤）已经对照代码核对过，行号没有逐一复核。
+已实现（2026-12-01），在前端仓库的 `sub-user` 分支，发布说明是那边的 `docs/releases/2026-12-01-team-members.md`。下面是实现后的样子，与初稿不同的地方写明了原因。主用户删除成员的按钮没有做，等第 6 节第 9 项。
 
-1. 会话：登录响应里的 `parent_id` 映射进会话，字段名 `parentId`，涉及 `auth.config.ts` 的 `authorize` 映射、jwt 和 session 回调，以及 `types/next-auth.d.ts`。会话 30 天有效，只在登录时写入；`parent_id` 创建后不变，可以放。席位数会变，不放进会话。
-2. 菜单：`constants/data.ts` 加一项 `Team`（`/dashboard/team`）。菜单现在只按 `roles` 过滤（`components/layout/sidebar.tsx`、`mobile-sidebar.tsx`、`components/dashboard-nav.tsx`），给 `NavItem`（`types/index.ts`）加一个 `mainAccountOnly`，子用户看不到 `Team` 和 `Billing`。`Team` 在席位数大于 0、或者名下已经有成员时显示，两个数都取自 `/api/user/self`（`sub_user_seat_limit`、`sub_user_seats_used`）。只看席位数不够：管理员把席位调成 0 之后，已有的成员仍然要能禁用、收回余额（2.2），入口不能跟着消失。
-3. 页面 `app/dashboard/team/page.tsx`，内容放在 `sections/team/`，按现有模块的写法组织（`views/listing-page.tsx` 加 `tables/` 下的四个文件），表格用通用的 `components/ui/table/data-table.tsx`。
-   - 顶部：席位（已用 / 总数）、子用户余额合计、新建按钮（席位满时禁用）。
-   - 列表：用户名和显示名、状态、余额、累计消耗、请求数、操作（划拨、回收、启用或禁用、重置密码、删除）。
-   - 弹窗：新建、划拨和回收（按美元输入，换算成额度单位）、重置密码、删除确认（复用 `components/modal/alert-modal.tsx`，写明剩余余额会回到主用户）。
-   - 两个页签：调用日志、余额流水。
-4. 日志：`sections/log/tables/index.tsx` 的 `LogTable` 现在不接收参数，接口在组件内部按角色决定。给它加可选的 `endpoint`、`extraParams` 和成员筛选，不传时行为不变；团队页传 `/api/sub-user/logs`。调用方式与现有日志页相同（浏览器直连后端）。
-5. 代理：`app/api/sub-user/` 下每个路径一个 `route.ts`，用 `ApiHandler`，各几行。
-6. 子用户登录后隐藏充值和邀请的入口，共 5 处：侧栏的 `Billing`、头像下拉里的 `Billing`（`components/layout/user-nav.tsx`）、概览页余额卡上的 `View billing` 链接（`sections/overview/view/overview.tsx`）、新手引导的第一步（`components/getting-started-guide.tsx`）、充值页本身（`sections/topup/view/topupPage.tsx`，直接访问时显示“余额由主账号划拨”）。概览页的余额卡保留。
-7. 管理后台：用户列表（`sections/user/tables/columns.tsx`）加“主账号”一列；用户编辑表单（`sections/user/user-form.tsx`）加“子用户席位”（留空表示按等级），子用户的分组显示为继承、不可编辑；等级配置页（`sections/setting/view/discountPage.tsx`）每个等级加“子用户席位”。
-8. 文案：英文原文作 key 的部分补 `locales/interface-zh.json`；用 `t.xxx` 的部分 `locales/zh.ts` 和 `locales/en.ts` 都要加。新的查询参数登记到 `lib/searchparams.ts`。金额显示用 `utils/render.ts` 的 `renderQuota`。
+1. 会话：登录响应里的 `parent_id` 映射进会话，字段名 `parentId`（`auth.config.ts` 的 `authorize` 映射、jwt 和 session 回调，`types/next-auth.d.ts`）。只在登录时写入。会话 30 天有效，这个字段上线之前签发的会话里没有它，所以是不是成员账号有两个来源，任何一个说是就算：会话里的 `parentId`，和运行时读到的 `GET /api/user/self`（`lib/account-profile.ts`，缓存一分钟，换账号时立刻作废）。席位数会变，不放进会话。
+2. 菜单：`constants/data.ts` 加一项 `Team`（`/dashboard/team`）。`NavItem`（`types/index.ts`）加两个标记：`mainAccountOnly`（成员看不到，`Billing` 和 `Team` 都有）和 `requiresTeam`（只有 `Team` 有）。过滤写成一个纯函数（`lib/team.ts` 的 `visibleNavItems`），两个侧栏共用。`Team` 在席位数大于 0、或者名下已经有成员时显示，两个数都取自 `/api/user/self`（`sub_user_seat_limit`、`sub_user_seats_used`）。只看席位数不够：管理员把席位调成 0 之后，已有的成员仍然要能禁用、收回余额（2.2），入口不能跟着消失。
+   - 初稿没有考虑到的：侧栏是服务端渲染的，那时还没有个人资料，每次整页刷新菜单都会先少一项、再跳出来。读到资料之后把结果记在 cookie `linkinfra-team-nav` 里（`<账号 id>.<1 或 0>`），服务端渲染时读出来，做法与现有的语言偏好 cookie 相同。它不是权限：不是当前账号的、格式不对的不用，会话里已经标明是成员的不看它，读到资料之后以资料为准并改正它。
+3. 页面：三个独立的页面（初稿是一个页面加两个页签），内容在 `sections/team/`。分开是因为每个页面的筛选条件存在各自的地址栏里，互不干扰，成员列表里的“查看用量”“查看余额流水”也可以直接带着成员筛选跳过去。
+   - `/dashboard/team`：席位（已用 / 总数）、成员余额合计、自己的余额；列表（用户名和显示名、状态、余额、累计消耗、请求数），可以搜索、按状态筛选；操作有划拨、收回、查看用量、查看流水、修改显示名、重置密码、启用或禁用（禁用要确认）。新建时可以生成密码、顺手划拨初始余额，创建成功和重置密码之后显示登录地址、用户名和密码（密码只在这里出现一次）。金额按美元输入，换算成额度单位；只接受普通的十进制写法。
+   - `/dashboard/team/logs`：成员的调用日志，加同样筛选条件下的消费合计。
+   - `/dashboard/team/transfers`：余额流水，每条写明对主用户余额的影响（退款扣回那一类是“没有”：钱从成员那里扣走了，但没有回到主用户）。
+4. 日志：`sections/log/tables/index.tsx` 的 `LogTable` 加了可选参数 `endpoint`、`extraParams`、`maxPageSize`、`filterSlot`、`extraFilterActive`、`onResetFilters`，不传时与原来完全一样。团队页传 `/api/sub-user/logs`，按普通用户的口径显示（没有渠道和详情两列，没有按渠道、按用户名的搜索）。调用方式与现有日志页相同（浏览器直连后端）。
+   - `maxPageSize` 是初稿没有的：后端的成员日志接口每页最多 100 条，而日志页可以选每页 500 条，“导出全部”按一万条一页取。传了之后每页条数不超过它，也不提供“导出全部”。
+5. 代理：`app/api/sub-user/` 下列表与创建修改、`manage`、`quota`、`transfers`、`logs/stat` 各一个 `route.ts`。列表那一个的后端地址要带末尾的斜杠（`/api/sub-user/`），否则 gin 先回一个重定向。
+6. 成员登录后隐藏充值和邀请的入口，共 5 处：侧栏的 `Billing`、头像下拉里的 `Billing`、概览页余额卡上的 `View billing` 链接（换成一句“由团队主账号划拨”）、新手引导的第一步（换成成员的版本）、充值页本身（直接访问时只显示余额和说明）。概览页的余额卡保留。成员直接打开团队的三个页面时显示“团队由主账号管理”。
+7. 管理后台：用户列表加“主账号”一列；用户编辑表单加 `Team seats`（留空表示按等级），成员账号的表单里没有这一项，分组不可编辑，没有折扣页签；等级配置页每个等级加 `Team seats`。后端的响应里没有席位字段时（旧版本，或者表结构还没有就绪）不显示这些输入，保存时也不提交：提交一个 0 会被当成一次修改（2.11）。
+8. 文案：英文原文作 key 的部分补了 `locales/interface-zh.json`（135 条，包括后端返回的提示）；用 `t.xxx` 的部分（用户列表的列名）`locales/zh.ts` 和 `locales/en.ts` 都加了。成员筛选的查询参数 `member` 登记在 `lib/searchparams.ts`。
 
 ### 2.11 发布兼容
 
@@ -326,7 +329,13 @@ Checkout 这一条退款后不扣回是现有情况，与子用户无关，本�
 
 **执行计划**（没有做）：在接近线上规模的日志库上对“全部子用户”的查询执行 `EXPLAIN`。这需要只读访问线上或其副本，执行前先征得你的同意。
 
-**前端**：`npx tsc --noEmit`、`pnpm build`、`pnpm lint`；浏览器里用主用户、子用户、管理员三种身份各走一遍。金额换算这类纯函数放在 `lib/` 下，按现有的 `node:test` 脚本方式测。
+**前端**（已做，2026-12-01）：
+
+- 纯函数（成员账号的判断、团队入口和它的提示、菜单过滤、金额换算和显示、表单校验、流水方向、接口结果的归一化、个人资料的缓存）放在 `lib/team.ts` 和 `lib/account-profile.ts`，`node:test` 20 项。变异检查 85 处，对应的测试全部失败；过程中补了 3 处测试缺口，去掉了 2 处多余的判断。
+- `tsc --noEmit`、`next build` 通过。ESLint 在新增的文件上没有任何报告；修改过的文件，改动前后的报告完全相同（都是原有的）。
+- 界面走查：前端仓库的 `scripts/team-walkthrough/`，起真实的后端二进制（临时 SQLite 库）、模拟上游、前端的生产构建和无头 Chrome，用主用户、成员、管理员三种身份实际操作，每一步核对页面和后端的数据。168 项全部通过。成员用自己的 API key 发了真实的转发请求（到模拟上游），所以日志、消费合计、余额的显示是对着真实的扣费结果核对的。
+- 新前端配旧后端（`v0.1.49`）：25 项全部通过，没有团队入口，现有页面和管理后台的保存不受影响。
+- 没有验证：只在 Chrome 上走过；“新后端、表结构还没有就绪”那几秒里的前端表现是按接口行为推断的；没有连过线上的后端。
 
 **每次提交前**：`go build ./... && go vet ./...`，`go test ./... -count=1`，`model`、`controller`、`middleware`、`router` 另外带 `-race`。
 
@@ -350,7 +359,7 @@ Checkout 这一条退款后不扣回是现有情况，与子用户无关，本�
 4. 子用户余额不足时提醒主用户。现在的提醒邮件发给令牌所属的用户，而子用户通常没有邮箱。
 5. 操作记录：谁在什么时候创建、禁用、重置了谁。本期只有余额流水。
 6. 邮件邀请加首次登录改密码，代替主用户设初始密码。
-7. 账号被禁用后前端自动退出并提示。现在后端返回 `User has been banned`，前端没有统一处理。
+7. 账号被禁用后前端自动退出并提示。现在后端返回 `User has been banned`，前端没有统一处理。主用户重置成员的密码或者禁用成员之后也是这样：成员已经打开的控制台不会跳到登录页，页面还在，但所有请求都被拒绝，数据显示为空（走查时确认过），要自己退出重新登录。
 8. 席位的来源：按等级给默认席位（`group_configs` 加一列），或者自助购买。
 
 可以更晚：
@@ -390,11 +399,11 @@ Checkout 这一条退款后不扣回是现有情况，与子用户无关，本�
 7. 退款和返现冲正的扣回。
 8. 文档：`docs/CHANGELOG.md`、发布说明。
 
-前端：
+前端（已完成，前端仓库 `sub-user` 分支的四个提交；删除成员的按钮除外，等第 6 节第 9 项）：
 
 1. 会话里的 `parentId`、菜单过滤。
-2. 团队页：列表、新建、启用和禁用、划拨和回收、重置密码、删除。
-3. `LogTable` 参数化，团队页的日志和流水页签。
+2. 团队页：列表、新建、启用和禁用、划拨和回收、重置密码。
+3. `LogTable` 参数化，成员用量页和余额流水页。
 4. 子用户隐藏充值和邀请入口。
 5. 管理后台的“主账号”列、席位字段和等级配置页的席位。
 
