@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -8,6 +10,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/model"
+	"gorm.io/gorm"
 )
 
 // persistGroupRatio 把内存中的 common.GroupRatio 持久化到 options 表。
@@ -61,16 +64,39 @@ func GetAllGroupConfigs(c *gin.Context) {
 	})
 }
 
+// groupConfigRequest 是创建、保存等级配置的请求体。
+// 席位单独接收（外层的同名字段优先于嵌入结构体里的）：要区分“没有提交”和“提交了 0”。
+type groupConfigRequest struct {
+	model.GroupConfig
+	SubUserSeats *int `json:"sub_user_seats"`
+}
+
+// subUserSeatsToWrite 决定这次请求要不要写等级的子用户席位，返回 nil 表示不写。
+//
+// 没有提交、或者提交的值与已保存的相同，都不写：还没有更新的前端不带这个字段；
+// 更新后的前端会把读到的值原样带回来，这时不应该因为这一列还不存在（发布期间）而保存失败，
+// 也不应该因为库里的值超出范围（只可能来自直接改库）而改不了别的字段。
+func subUserSeatsToWrite(submitted *int, stored int) (*int, string) {
+	if submitted == nil || *submitted == stored {
+		return nil, ""
+	}
+	if *submitted < 0 || *submitted > model.SubUserSeatsMax {
+		return nil, fmt.Sprintf("sub_user_seats must be between 0 and %d.", model.SubUserSeatsMax)
+	}
+	return submitted, ""
+}
+
 // CreateGroupConfigHandler 创建分组等级配置
 func CreateGroupConfigHandler(c *gin.Context) {
-	var config model.GroupConfig
-	if err := c.ShouldBindJSON(&config); err != nil {
+	var request groupConfigRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "Invalid parameters: " + err.Error(),
 		})
 		return
 	}
+	config := request.GroupConfig
 
 	if config.GroupKey == "" || config.DisplayName == "" {
 		c.JSON(http.StatusOK, gin.H{
@@ -87,8 +113,17 @@ func CreateGroupConfigHandler(c *gin.Context) {
 		})
 		return
 	}
+	// 新建的等级席位是 0。
+	seats, msg := subUserSeatsToWrite(request.SubUserSeats, 0)
+	if msg != "" {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": msg,
+		})
+		return
+	}
 
-	if err := model.CreateGroupConfig(&config); err != nil {
+	if err := model.CreateGroupConfig(&config, seats); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "Failed to create group config: " + err.Error(),
@@ -108,14 +143,15 @@ func CreateGroupConfigHandler(c *gin.Context) {
 
 // UpdateGroupConfigHandler 更新分组等级配置
 func UpdateGroupConfigHandler(c *gin.Context) {
-	var config model.GroupConfig
-	if err := c.ShouldBindJSON(&config); err != nil {
+	var request groupConfigRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "Invalid parameters: " + err.Error(),
 		})
 		return
 	}
+	config := request.GroupConfig
 
 	if config.ID == 0 {
 		c.JSON(http.StatusOK, gin.H{
@@ -133,7 +169,31 @@ func UpdateGroupConfigHandler(c *gin.Context) {
 		return
 	}
 
-	if err := model.UpdateGroupConfig(&config); err != nil {
+	// 已保存的席位：用来判断这次请求是不是真的要改它。
+	storedSeats := 0
+	if request.SubUserSeats != nil {
+		stored, err := model.GetGroupConfigByID(config.ID)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "Failed to load group config: " + err.Error(),
+			})
+			return
+		}
+		if err == nil {
+			storedSeats = stored.SubUserSeats
+		}
+	}
+	seats, msg := subUserSeatsToWrite(request.SubUserSeats, storedSeats)
+	if msg != "" {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": msg,
+		})
+		return
+	}
+
+	if err := model.UpdateGroupConfig(&config, seats); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "Failed to update group config: " + err.Error(),

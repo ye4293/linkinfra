@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -58,12 +59,16 @@ func useConsoleDB(t *testing.T, extraModels ...interface{}) *gorm.DB {
 
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldRedis, oldMemory := common.RedisEnabled, config.MemoryCacheEnabled
+	// 保存系统设置和等级配置的接口会改这两个进程内的全局状态。
+	oldOptions, oldGroupRatio := config.OptionMap, maps.Clone(common.GroupRatio)
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = oldDB, oldLogDB
 		common.RedisEnabled, config.MemoryCacheEnabled = oldRedis, oldMemory
+		config.OptionMap, common.GroupRatio = oldOptions, oldGroupRatio
 		_ = sqlDB.Close()
 	})
 	model.DB, model.LOG_DB = db, db
+	config.OptionMap = map[string]string{}
 	// 限流中间件在注册路由时按这个开关选实现，必须在 SetApiRouter 之前关掉。
 	common.RedisEnabled, config.MemoryCacheEnabled = false, false
 	return db
@@ -88,9 +93,28 @@ func newConsoleEnv(t *testing.T, extraModels ...interface{}) *consoleEnv {
 			"id": c.GetInt("id"), "role": c.GetInt("role"), "username": c.GetString("username"),
 		}})
 	})
+	// 只在测试里有的入口：经过令牌鉴权（转发接口用的那一个），返回计价用的分组。不请求上游。
+	r.GET("/test/relay", middleware.TokenAuth(), func(c *gin.Context) {
+		group, err := model.CacheGetUserGroup(c.GetInt("id"))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"id": c.GetInt("id"), "group": group}})
+	})
 	env.server = httptest.NewServer(r)
 	t.Cleanup(env.server.Close)
 	return env
+}
+
+// addToken 给用户建一个不限额度的 API key，返回请求头里要带的值。
+func (env *consoleEnv) addToken(user model.User, key string) string {
+	env.t.Helper()
+	require.NoError(env.t, env.db.Create(&model.Token{
+		UserId: user.Id, Key: key, Name: key, Status: common.TokenStatusEnabled,
+		ExpiredTime: -1, UnlimitedQuota: true,
+	}).Error)
+	return "Bearer sk-" + key
 }
 
 // beforeNextUserUpdate 让 fn 在下一条写 users 表的 UPDATE 之前执行一次。

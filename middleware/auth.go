@@ -91,8 +91,19 @@ func authHelper(c *gin.Context, minRole int) {
 		c.Abort()
 		return
 	}
-	// 只放行启用状态：被禁用的、已删除的（它们的 access token 还留在行上）都不能通过。
-	if user.Status != common.UserStatusEnabled {
+	// 只放行可用的账号：被禁用的、已删除的（它们的 access token 还留在行上）都不能通过；
+	// 子用户的主用户不可用时，子用户同样不能通过。
+	usable, err := model.IsAccountUsable(user)
+	if err != nil {
+		logger.Error(c.Request.Context(), "failed to check the owner of this account: "+err.Error())
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": "Failed to verify the login status, please try again later",
+		})
+		c.Abort()
+		return
+	}
+	if !usable {
 		if credential == consoleCredentialSession {
 			clearConsoleSession(c)
 		}
@@ -114,8 +125,13 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Set("username", user.Username)
 	c.Set("role", user.Role)
 	c.Set("id", user.Id)
+	// 所属主用户的 id，主用户自己是 0（见 MainAccountOnly）。
+	c.Set(ctxKeyParentId, user.ParentId)
 	c.Next()
 }
+
+// ctxKeyParentId 是 gin 上下文里存当前用户所属主用户 id 的 key。
+const ctxKeyParentId = "parent_id"
 
 func UserAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
@@ -138,11 +154,16 @@ func RootAuth() func(c *gin.Context) {
 // TryUserAuth 可选认证中间件：有认证信息就解析并设置 role/id，没有则跳过（不 abort）
 // 用于公开端点需要根据角色返回不同数据的场景
 //
-// 与 authHelper 用同一套规则认人：状态和角色取库里当前的值，不是启用状态的账号按没有登录处理。
+// 与 authHelper 用同一套规则认人：状态和角色取库里当前的值，不可用的账号（自己不是启用状态，
+// 或者是子用户而主用户不可用）按没有登录处理。
 func TryUserAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 		user, credential, err := resolveConsoleUser(c)
+		usable := false
+		if err == nil && user != nil {
+			usable, err = model.IsAccountUsable(user)
+		}
 		switch {
 		case err != nil:
 			logger.Error(ctx, "TryUserAuth: failed to load the user: "+err.Error())
@@ -150,8 +171,8 @@ func TryUserAuth() func(c *gin.Context) {
 			if credential == consoleCredentialAccessToken {
 				logger.Info(ctx, "TryUserAuth: token provided but validation failed")
 			}
-		case user.Status != common.UserStatusEnabled:
-			logger.Info(ctx, "TryUserAuth: account is not enabled, treating the request as anonymous")
+		case !usable:
+			logger.Info(ctx, "TryUserAuth: account is not usable, treating the request as anonymous")
 		default:
 			if credential == consoleCredentialSession {
 				logger.Info(ctx, "TryUserAuth: resolved from session, username="+user.Username)
@@ -161,6 +182,7 @@ func TryUserAuth() func(c *gin.Context) {
 			c.Set("username", user.Username)
 			c.Set("role", user.Role)
 			c.Set("id", user.Id)
+			c.Set(ctxKeyParentId, user.ParentId)
 		}
 		c.Next()
 	}

@@ -201,6 +201,11 @@ func InitDB(envName string) (db *gorm.DB, err error) {
 		if err := InitGroupConfigs(db); err != nil {
 			logger.SysError("failed to init group configs: " + err.Error())
 		}
+		// 各等级默认的子用户席位，只写入一次。失败只记 log 不阻止启动：
+		// 席位保持 0（没有人能创建子用户），管理员可以在等级配置页手动填。
+		if err := SeedSubUserSeatDefaults(db); err != nil {
+			logger.SysError("failed to seed sub-user seats: " + err.Error())
+		}
 		// provider id 的部分唯一索引。失败只记 log 不阻止启动：通常是已有
 		// 重复数据，那需要人工决定怎么合并，不该让服务起不来。应用层的
 		// 「先查再建」仍在，只是关不掉并发竞态窗口。

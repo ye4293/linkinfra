@@ -2,7 +2,6 @@ package model
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +15,6 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
-	"gorm.io/gorm"
 )
 
 var (
@@ -169,13 +167,16 @@ func CacheGetUserChannelRatios(id int) (UserChannelRatios, error) {
 
 // InvalidateUserChannelRatiosCache 清除指定用户的渠道折扣缓存。
 // 旧版本实例使用的 key 一并清除：滚动发布期间在新版本上改了折扣，旧版本实例也要重新读库。
+// 子用户用的是主用户的折扣，所以名下子用户的缓存一并清除。
 func InvalidateUserChannelRatiosCache(id int) {
 	if id <= 0 || !common.RedisEnabled {
 		return
 	}
-	for _, format := range []string{userChannelRatiosCacheKeyFormat, legacyUserChannelRatiosCacheKeyFormat} {
-		if err := common.RedisDel(fmt.Sprintf(format, id)); err != nil {
-			logger.SysError("Redis del user channel ratios error: " + err.Error())
+	for _, userId := range append([]int{id}, subUserIds(id)...) {
+		for _, format := range []string{userChannelRatiosCacheKeyFormat, legacyUserChannelRatiosCacheKeyFormat} {
+			if err := common.RedisDel(fmt.Sprintf(format, userId)); err != nil {
+				logger.SysError("Redis del user channel ratios error: " + err.Error())
+			}
 		}
 	}
 }
@@ -183,12 +184,16 @@ func InvalidateUserChannelRatiosCache(id int) {
 // InvalidateUserGroupCache 清除指定用户的分组缓存。
 // 等级升级后必须调用，否则计费仍按旧分组的折扣走，最长陈旧一个
 // config.SyncFrequency 周期。
+// 子用户用的是主用户的分组，所以名下子用户的缓存一并清除。
 func InvalidateUserGroupCache(id int) {
 	if id <= 0 || !common.RedisEnabled {
 		return
 	}
-	if err := common.RedisDel(fmt.Sprintf("user_group:%d", id)); err != nil {
-		logger.SysError("Redis del user group error: " + err.Error())
+	// 逐个删除：线上的 Redis 是集群模式，一条命令里带多个 key 会跨槽报错。
+	for _, userId := range append([]int{id}, subUserIds(id)...) {
+		if err := common.RedisDel(fmt.Sprintf("user_group:%d", userId)); err != nil {
+			logger.SysError("Redis del user group error: " + err.Error())
+		}
 	}
 }
 
@@ -201,22 +206,20 @@ func decodeChannelRatiosJSON(s string) (UserChannelRatios, error) {
 	return parseUserChannelRatios(raw), nil
 }
 
+// fetchUserChannelRatiosFromDB 读取计费用的渠道折扣。子用户用主用户的折扣（含计费标签折扣），
+// 读取时取主用户当前的值。
 func fetchUserChannelRatiosFromDB(id int) (UserChannelRatios, error) {
-	var raw sql.NullString
-	err := DB.Model(&User{}).Where("id = ?", id).Limit(1).Pluck("channel_ratios", &raw).Error
+	owner, err := billingOwner(id)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return UserChannelRatios{}, nil
-		}
 		return UserChannelRatios{}, err
 	}
-	if !raw.Valid || raw.String == "" {
+	if owner.ChannelRatios == "" {
 		return UserChannelRatios{}, nil
 	}
-	m, parseErr := decodeChannelRatiosJSON(raw.String)
+	m, parseErr := decodeChannelRatiosJSON(owner.ChannelRatios)
 	if parseErr != nil {
 		// DB 里的数据破了，返回空配置不阻塞计费，同时上报
-		logger.SysError(fmt.Sprintf("user %d channel_ratios in DB is not valid JSON: %s", id, parseErr.Error()))
+		logger.SysError(fmt.Sprintf("user %d channel_ratios in DB is not valid JSON: %s", owner.Id, parseErr.Error()))
 		return UserChannelRatios{}, nil
 	}
 	return m, nil
@@ -310,6 +313,7 @@ func CacheIsUserEnabled(userId int) (bool, error) {
 }
 
 // InvalidateUserEnabledCache 清除“用户是否可用”的缓存，让状态的修改对令牌鉴权立即生效。
+// 主用户不可用时子用户也不可用，所以名下子用户的缓存一并清除。
 //
 // 清缓存和读缓存之间仍有一个很窄的窗口：另一个请求在状态写库之前读到了旧状态、
 // 在这里清除之后才把它写进缓存，旧值会留到缓存过期（一个同步周期）。
@@ -318,8 +322,10 @@ func InvalidateUserEnabledCache(userId int) {
 	if userId <= 0 || !common.RedisEnabled {
 		return
 	}
-	if err := common.RedisDel(fmt.Sprintf("user_enabled:%d", userId)); err != nil {
-		logger.SysError("Redis del user enabled error: " + err.Error())
+	for _, id := range append([]int{userId}, subUserIds(userId)...) {
+		if err := common.RedisDel(fmt.Sprintf("user_enabled:%d", id)); err != nil {
+			logger.SysError("Redis del user enabled error: " + err.Error())
+		}
 	}
 }
 

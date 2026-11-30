@@ -42,6 +42,25 @@ type User struct {
 	// TopupQuota 累计真实充值总额（仅 Stripe 入账），只增不减；退款冲正例外。
 	// 用户等级升级以此为唯一依据，赠金不计入。
 	TopupQuota int64 `json:"topup_quota" gorm:"type:bigint;default:0;column:topup_quota"`
+	// ParentId 是所属主用户的 id，0 表示这个账号本身是主用户。只在创建子用户时写入，之后不改。
+	ParentId int `json:"parent_id" gorm:"type:int;default:0;column:parent_id;index"`
+	// SubUserSeats 是管理员给这个账号单独设置的子用户席位数；-1（SubUserSeatsFollowTier）表示
+	// 没有单独设置，按等级取。生效的席位数见 EffectiveSubUserSeats。
+	//
+	// 注意：GORM 创建记录时把带 default 的零值字段当成“没有填”，写入的是默认值 -1。
+	// 要把席位设成 0，只能在创建之后单独更新这一列（见 SetUserSubUserSeats）。
+	SubUserSeats int `json:"sub_user_seats" gorm:"type:int;default:-1;column:sub_user_seats"`
+}
+
+// userReadOmits 是把用户读出来返回给接口时不取的列。
+//
+// 密码不出库。parent_id 和 sub_user_seats 在发布期间可能还不存在（见 subUserSchemaReady），
+// 而 Omit 会让 GORM 把其余的列逐个点名，点到不存在的列整条查询就报错，所以这时一并不取。
+func userReadOmits() []string {
+	if subUserSchemaReady() {
+		return []string{"password"}
+	}
+	return []string{"password", "parent_id", "sub_user_seats"}
 }
 
 // ChannelRatios 的解析和取值见 channel_billing_tag.go：UserChannelRatios.Resolve 是取值顺序的唯一定义，
@@ -72,7 +91,7 @@ func GetCurrentPageUsersAndCount(page int, pageSize int) (users []*User, total i
 	offset := (page - 1) * pageSize
 
 	// 获取当前页面的用户列表，忽略密码字段
-	err = DB.Order("id desc").Limit(pageSize).Offset(offset).Omit("password").Find(&users).Error
+	err = DB.Order("id desc").Limit(pageSize).Offset(offset).Omit(userReadOmits()...).Find(&users).Error
 	if err != nil {
 		return nil, total, err
 	}
@@ -82,7 +101,7 @@ func GetCurrentPageUsersAndCount(page int, pageSize int) (users []*User, total i
 }
 
 func GetAllUsers(startIdx int, num int) (users []*User, err error) {
-	err = DB.Order("id desc").Limit(num).Offset(startIdx).Omit("password").Where("status != ?", common.UserStatusDeleted).Find(&users).Error
+	err = DB.Order("id desc").Limit(num).Offset(startIdx).Omit(userReadOmits()...).Where("status != ?", common.UserStatusDeleted).Find(&users).Error
 	return users, err
 }
 
@@ -94,7 +113,7 @@ func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (u
 	// 原实现是给 PG 单开一个分支、把 id 条件整个删掉 —— 那不是兼容而是
 	// 放弃功能：管理员在 PG 上输入用户 ID 会搜不到人，且不报错。
 	// 与 channel.go / redemption.go / log.go 的处理方式对齐。
-	query := DB.Omit("password").
+	query := DB.Omit(userReadOmits()...).
 		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
 			helper.String2Int(keyword), likeKeyword, likeKeyword, likeKeyword)
 	if status != nil {
@@ -117,7 +136,7 @@ func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (u
 
 func SearchUsers(keyword string) (users []*User, err error) {
 	// 同上：统一用 String2Int，不再为 PG 砍掉 id 搜索
-	err = DB.Omit("password").
+	err = DB.Omit(userReadOmits()...).
 		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
 			helper.String2Int(keyword), keyword+"%", keyword+"%", keyword+"%").
 		Find(&users).Error
@@ -133,7 +152,7 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	if selectAll {
 		err = DB.First(&user, "id = ?", id).Error
 	} else {
-		err = DB.Omit("password").First(&user, "id = ?", id).Error
+		err = DB.Omit(userReadOmits()...).First(&user, "id = ?", id).Error
 	}
 	return &user, err
 }
@@ -154,9 +173,16 @@ func GetUserIdByAffCode(affCode string) (int, error) {
 	if affCode == "" {
 		return 0, errors.New("affCode is required")
 	}
+	// 读整行：要看 parent_id，而这一列在发布期间可能还不存在，SELECT * 不依赖它。
 	var user User
-	err := DB.Select("id").First(&user, "aff_code = ?", affCode).Error
-	return user.Id, err
+	if err := DB.First(&user, "aff_code = ?", affCode).Error; err != nil {
+		return 0, err
+	}
+	// 子用户不能当邀请人。它们本来就没有邀请码，这里是防止库里的数据被直接改过。
+	if user.ParentId != 0 {
+		return 0, gorm.ErrRecordNotFound
+	}
+	return user.Id, nil
 }
 
 func GetUserByEmail(email string) (*User, error) {
@@ -230,7 +256,11 @@ func (user *User) Insert(inviterId int) error {
 		}
 		user.AffCode = affCode
 	}
-	result := DB.Create(user)
+	// 这个函数只用来建主用户（注册、OAuth、管理员建用户），不写 parent_id 和 sub_user_seats，
+	// 由数据库填默认值（0 和 -1）。发布期间如果有实例先于主节点（负责加列）启动，注册不受影响。
+	user.ParentId = 0
+	user.SubUserSeats = SubUserSeatsFollowTier
+	result := DB.Omit("parent_id", "sub_user_seats").Create(user)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -397,6 +427,14 @@ func (user *User) ValidateAndFill() (err error) {
 	if !okay || user.Status != common.UserStatusEnabled {
 		return errors.New("invalid username or password, or account is suspended")
 	}
+	// 子用户的主用户不可用时，子用户也不能登录。
+	usable, err := IsAccountUsable(user)
+	if err != nil {
+		return err
+	}
+	if !usable {
+		return errors.New("invalid username or password, or account is suspended")
+	}
 	return nil
 }
 
@@ -515,16 +553,19 @@ func IsAdmin(userId int) bool {
 	return user.Role >= common.RoleAdminUser
 }
 
+// IsUserEnabled 判断用户现在能不能用（令牌鉴权用，结果会被缓存，见 CacheIsUserEnabled）。
+// 子用户还要求主用户是启用状态。用户不存在时返回 false，不报错。
 func IsUserEnabled(userId int) (bool, error) {
 	if userId == 0 {
 		return false, errors.New("user id is empty")
 	}
+	// 读整行：要用到 parent_id，而这一列在发布期间可能还不存在，SELECT * 不依赖它。
 	var user User
-	err := DB.Where("id = ?", userId).Select("status").Find(&user).Error
+	err := DB.Where("id = ?", userId).Limit(1).Find(&user).Error
 	if err != nil {
 		return false, err
 	}
-	return user.Status == common.UserStatusEnabled, nil
+	return IsAccountUsable(&user)
 }
 
 func ValidateAccessToken(token string) (user *User) {
@@ -554,14 +595,15 @@ func GetUserEmail(id int) (email string, err error) {
 	return email, err
 }
 
+// GetUserGroup 返回计价和选渠用的等级分组。子用户用主用户的分组：读取时取主用户当前的值，
+// 所以主用户升级、管理员改分组、等级改名之后，子用户不需要任何同步就跟着变。
+// 用户不存在时返回空串，不报错。
 func GetUserGroup(id int) (group string, err error) {
-	groupCol := "`group`"
-	if common.UsingPostgreSQL {
-		groupCol = `"group"`
+	owner, err := billingOwner(id)
+	if err != nil {
+		return "", err
 	}
-
-	err = DB.Model(&User{}).Where("id = ?", id).Select(groupCol).Find(&group).Error
-	return group, err
+	return owner.Group, nil
 }
 
 func IncreaseUserQuota(id int, quota int64) (err error) {

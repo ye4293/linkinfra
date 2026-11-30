@@ -1,9 +1,12 @@
 package model
 
 import (
+	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/logger"
 	"gorm.io/gorm"
 )
 
@@ -21,7 +24,15 @@ type GroupConfig struct {
 	// UpgradeThreshold 升到本等级所需的累计真实充值 quota（对应 users.topup_quota）。
 	// 0 表示无门槛。等级判定取「满足门槛的最高等级」，并列时取 SortOrder 较小者。
 	UpgradeThreshold int64 `json:"upgrade_threshold" gorm:"type:bigint;default:0"`
+	// SubUserSeats 这个等级的账号默认有多少个子用户席位，0 表示没有。
+	// 管理员给单个账号单独设置过席位时不看这里（见 EffectiveSubUserSeats）。
+	SubUserSeats int `json:"sub_user_seats" gorm:"type:int;default:0;column:sub_user_seats"`
 }
+
+// groupConfigSeatsColumn 是等级配置里的席位列。创建和保存等级配置时都不带这一列，要改席位时单独写：
+//   - 还没有更新的前端提交的内容里没有它，整个对象保存会把它清成 0；
+//   - 发布期间如果有实例先于主节点（负责加列）启动，这一列还不存在，带上它整个保存会失败。
+const groupConfigSeatsColumn = "sub_user_seats"
 
 func GetAllGroupConfigs() (configs []GroupConfig, err error) {
 	err = DB.Order("sort_order asc, id asc").Find(&configs).Error
@@ -34,12 +45,36 @@ func GetGroupConfigByKey(key string) (*GroupConfig, error) {
 	return &config, err
 }
 
-func CreateGroupConfig(config *GroupConfig) error {
-	return DB.Create(config).Error
+// CreateGroupConfig 创建等级配置。subUserSeats 为 nil 时不写席位（数据库默认 0）。
+func CreateGroupConfig(config *GroupConfig, subUserSeats *int) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit(groupConfigSeatsColumn).Create(config).Error; err != nil {
+			return err
+		}
+		return writeGroupConfigSeats(tx, config, subUserSeats)
+	})
 }
 
-func UpdateGroupConfig(config *GroupConfig) error {
-	return DB.Save(config).Error
+// UpdateGroupConfig 保存等级配置（席位以外的全部字段）。subUserSeats 为 nil 时不动席位。
+func UpdateGroupConfig(config *GroupConfig, subUserSeats *int) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit(groupConfigSeatsColumn).Save(config).Error; err != nil {
+			return err
+		}
+		return writeGroupConfigSeats(tx, config, subUserSeats)
+	})
+}
+
+func writeGroupConfigSeats(tx *gorm.DB, config *GroupConfig, subUserSeats *int) error {
+	if subUserSeats == nil {
+		return nil
+	}
+	if err := tx.Model(&GroupConfig{}).Where("id = ?", config.ID).
+		Update(groupConfigSeatsColumn, *subUserSeats).Error; err != nil {
+		return err
+	}
+	config.SubUserSeats = *subUserSeats
+	return nil
 }
 
 func DeleteGroupConfigByID(id int) error {
@@ -59,6 +94,67 @@ var defaultUpgradeThresholds = map[string]int64{
 	"Build":      50 * 500000,
 	"Scale":      300 * 500000,
 	"Enterprise": 1000 * 500000,
+}
+
+// defaultSubUserSeats 各等级默认的子用户席位数。全新的库在初始化等级配置时写入，
+// 已有的库由 SeedSubUserSeatDefaults 按键名写入一次。之后以管理员在等级配置页填的为准。
+var defaultSubUserSeats = map[string]int{
+	"Start":      2,
+	"Build":      3,
+	"Scale":      6,
+	"Enterprise": 10,
+}
+
+// migratedSubUserSeatsOptionKey options 表里的一次性迁移标记位。
+const migratedSubUserSeatsOptionKey = "MigratedSubUserSeatsV1"
+
+// SeedSubUserSeatDefaults 给已有的等级配置写入默认的子用户席位数，只做一次。
+//
+// group_configs.sub_user_seats 这一列是新加的，加列之后已有的等级全是 0（没有席位）。
+// 这里按键名给四个等级写入默认值，只改还是 0 的行；键名对不上的等级保持 0，由管理员手动填。
+//
+// 幂等：靠 options 表的标记位保证只执行一次。标记写入之后，管理员把某个等级改回 0
+// 不会在下次启动时又被写成默认值。
+func SeedSubUserSeatDefaults(db *gorm.DB) error {
+	var opt Option
+	// 用结构体条件而非 Where("key = ?")，理由同 BackfillTopupQuota。
+	err := db.Where(&Option{Key: migratedSubUserSeatsOptionKey}).First(&opt).Error
+	if err == nil {
+		return nil // 已迁移过
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+
+	keys := make([]string, 0, len(defaultSubUserSeats))
+	for key := range defaultSubUserSeats {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var seeded, skipped []string
+	err = db.Transaction(func(tx *gorm.DB) error {
+		for _, key := range keys {
+			result := tx.Model(&GroupConfig{}).
+				Where("group_key = ? AND "+groupConfigSeatsColumn+" = ?", key, 0).
+				Update(groupConfigSeatsColumn, defaultSubUserSeats[key])
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected > 0 {
+				seeded = append(seeded, fmt.Sprintf("%s=%d", key, defaultSubUserSeats[key]))
+			} else {
+				skipped = append(skipped, key)
+			}
+		}
+		return tx.Create(&Option{Key: migratedSubUserSeatsOptionKey, Value: "1"}).Error
+	})
+	if err != nil {
+		return err
+	}
+	logger.SysLog(fmt.Sprintf(
+		"seed sub-user seats done: set %v; left unchanged (no such tier, or already set) %v", seeded, skipped))
+	return nil
 }
 
 // InitGroupConfigs 在表为空时，从现有 GroupRatio 初始化默认配置。
@@ -97,6 +193,8 @@ func InitGroupConfigs(db *gorm.DB) error {
 			SortOrder:   order,
 			// CommissionRate 保持零值：返现默认全局关闭，由管理员在后台逐级开启
 			UpgradeThreshold: defaultUpgradeThresholds[key],
+			// 不在默认四档里的 key 取到零值，没有席位。
+			SubUserSeats: defaultSubUserSeats[key],
 		}
 		if err := db.Create(&config).Error; err != nil {
 			return err

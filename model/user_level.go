@@ -76,6 +76,8 @@ func RecalcUserLevel(userId int) (changed bool, err error) {
 		Update("group", target.GroupKey).Error; err != nil {
 		return false, err
 	}
+	// 子用户按主用户的分组计价（读取时取，见 GetUserGroup），这里只是把它们行上的分组也改过来。
+	syncSubUserGroupColumn(userId, target.GroupKey)
 
 	RecordLog(userId, LogTypeSystem, fmt.Sprintf(
 		"level upgraded from %s to %s (cumulative top-up %s)",

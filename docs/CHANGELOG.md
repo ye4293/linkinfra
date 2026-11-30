@@ -8,6 +8,22 @@
 
 ## 2026-11-30
 
+### feat(sub-user): 表结构、各等级的默认席位，子用户的分组、折扣和可用状态跟随主用户
+- **分支**: `sub-user`
+- **类型**: feat / test
+- **涉及文件**: `model/sub_user.go`（新增）、`model/user.go`、`model/cache.go`、`model/group_config.go`、`model/user_level.go`、`model/main.go`、`middleware/auth.go`、`controller/group_config.go`；测试 `model/sub_user_test.go`、`router/sub_user_inherit_test.go`（均新增）、`router/console_env_test.go`
+- **说明**: 子用户管理的第 2 步，这一步之后还不能创建子用户（创建和管理接口在后面的提交里）。
+  - 表结构：`users` 新增 `parent_id`（所属主用户，0 表示主用户，带索引）和 `sub_user_seats`（管理员单独设置的席位，默认 -1 表示按等级）；`group_configs` 新增 `sub_user_seats`（这个等级默认的席位数）。都由主节点的 AutoMigrate 创建。
+  - 默认席位：Start 2、Build 3、Scale 6、Enterprise 10。全新的库在初始化等级配置时写入；已有的库在主节点启动时按键名写入一次（options 表的 `MigratedSubUserSeatsV1` 标记），只改还是 0 的行，之后以管理员在等级配置页填的为准。生效的席位数见 `EffectiveSubUserSeats`：单独设置优先，否则按等级，上限 500，子用户总是 0。
+  - 继承：`GetUserGroup` 和渠道折扣的读取对子用户返回主用户当前的值（读取时取，不复制）。主用户升级时清掉子用户的分组缓存，并把子用户行上的分组也改过来（只用于显示和回滚到旧版本时）。清主用户的分组、折扣缓存时，子用户的一并清除。
+  - 可用状态：新增 `IsAccountUsable`，账号自己是启用状态、子用户还要求主用户是启用状态。令牌鉴权（`IsUserEnabled`）、控制台鉴权、可选认证、账号密码登录都用它。主用户的状态变化时，子用户的 `user_enabled` 缓存一并清除。
+  - 等级配置接口（`POST`、`PUT /api/group-config/`）：请求里的 `sub_user_seats` 没有提交、为 `null`、或者与已保存的相同时不写这一列；有变化时校验 0 到 500 的整数并和其他字段在同一个事务里保存。
+  - 子用户不能当邀请人（`GetUserIdByAffCode`）。
+- **发布兼容**: 新版本的实例可能先于主节点启动，这时新列还不存在。注册不写新列；保存等级配置不带新列；计价和鉴权用到的读取读整行，不点名新列；不取密码的读取在列不存在时把新列一并排除；按 `parent_id` 查子用户的步骤先确认两列都已经存在（确认后不再查，不存在时最多每 5 秒查一次）。
+- **验证**: `go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过，`model`、`controller`、`middleware`、`router` 另外带 `-race` 跑过。新测试 19 个：模型层 15 个，路由层 4 个（真实的路由和中间件）。其中一个用真实的启动流程在 SQLite 文件上跑迁移，包括“用户和等级配置已经存在、还没有新列”的升级情况。新列不存在的情况用删掉这几列的测试库模拟。变异检查 45 处，对应的测试全部失败；第一遍有两处没有被抓住（已有的库里 Scale 的默认值、启动时写入默认席位的调用），补了测试后重跑通过。
+- **没有验证的部分**: 真实的 PostgreSQL / MySQL 上的加列和默认值；线上四个等级的键名是否就是 `Start`、`Build`、`Scale`、`Enterprise`（对不上的等级席位保持 0，启动日志里会列出来）；真实的 Redis。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`
+
 ### fix(auth): 禁用和删除用户立即生效，几个接口不再把读到的整行用户写回去
 - **分支**: `sub-user`（自 `v0.1.49`）
 - **类型**: fix / test
