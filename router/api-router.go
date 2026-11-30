@@ -55,18 +55,21 @@ func SetApiRouter(router *gin.Engine) {
 			selfRoute := userRoute.Group("/")
 			selfRoute.Use(middleware.UserAuth())
 			{
+				// mainOnly 挡住子用户：子用户的余额只来自主用户的划拨，不能自己充值、用兑换码、
+				// 参与邀请，也不能注销自己（要由主用户删除，余额才能回到主用户）。
+				mainOnly := middleware.MainAccountOnly()
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.GET("/models", controller.ListAvailableModels)
 				selfRoute.PUT("/self", controller.UpdateSelf)
-				selfRoute.DELETE("/self", controller.DeleteSelf)
+				selfRoute.DELETE("/self", mainOnly, controller.DeleteSelf)
 				selfRoute.GET("/token", controller.GenerateAccessToken)
-				selfRoute.GET("/aff", controller.GetAffCode)
-				selfRoute.GET("/aff/stats", controller.GetAffStats)
-				selfRoute.GET("/aff/records", controller.GetAffCommissionRecords)
-				selfRoute.GET("/invitees", controller.GetInvitees)
-				selfRoute.POST("/topup", controller.TopUp)
+				selfRoute.GET("/aff", mainOnly, controller.GetAffCode)
+				selfRoute.GET("/aff/stats", mainOnly, controller.GetAffStats)
+				selfRoute.GET("/aff/records", mainOnly, controller.GetAffCommissionRecords)
+				selfRoute.GET("/invitees", mainOnly, controller.GetInvitees)
+				selfRoute.POST("/topup", mainOnly, controller.TopUp)
 				selfRoute.GET("/topup/self", controller.GetUserTopUps)
-				selfRoute.POST("/stripe/pay", middleware.CriticalRateLimit(), controller.RequestStripePay)
+				selfRoute.POST("/stripe/pay", middleware.CriticalRateLimit(), mainOnly, controller.RequestStripePay)
 			}
 
 			adminRoute := userRoute.Group("/")
@@ -83,6 +86,16 @@ func SetApiRouter(router *gin.Engine) {
 				adminRoute.GET("/topup", controller.GetUserTopUps)
 				adminRoute.POST("/topup/complete", controller.CompleteTopUp)
 			}
+		}
+		// 子用户（团队成员）管理：主用户管理自己名下的子用户，子用户自己不能调用。
+		subUserRoute := apiRouter.Group("/sub-user")
+		subUserRoute.Use(middleware.UserAuth(), middleware.MainAccountOnly())
+		{
+			subUserRoute.GET("/", controller.GetSubUsers)
+			subUserRoute.POST("/", controller.CreateSubUser)
+			subUserRoute.PUT("/", controller.UpdateSubUser)
+			subUserRoute.POST("/manage", controller.ManageSubUser)
+			subUserRoute.GET("/:id", controller.GetSubUser)
 		}
 		affRoute := apiRouter.Group("/aff")
 		affRoute.Use(middleware.AdminAuth())
@@ -218,7 +231,7 @@ func SetApiRouter(router *gin.Engine) {
 	}
 	cryptoaiRoute := apiRouter.Group("/")
 	// cryptoaiRoute.GET("/pay/crypt/get_qrcode", middleware.UserAuth(), middleware.GlobalAPIRateLimit(), controller.GetQrcode)
-	cryptoaiRoute.GET("/pay/get_qrcode", middleware.UserAuth(), middleware.GlobalAPIRateLimit(), controller.GetQrcode)
+	cryptoaiRoute.GET("/pay/get_qrcode", middleware.UserAuth(), middleware.MainAccountOnly(), middleware.GlobalAPIRateLimit(), controller.GetQrcode)
 	cryptoaiRoute.GET("/pay/get_channel", middleware.UserAuth(), middleware.GlobalAPIRateLimit(), controller.GetPayChannel)
 	cryptoaiRoute.GET("/crypt/callback", middleware.CryptCallbackAuth(), controller.CryptCallback)
 
@@ -246,7 +259,7 @@ func SetApiRouter(router *gin.Engine) {
 
 	chargeRoute := apiRouter.Group("/charge")
 	chargeRoute.GET("/get_config", middleware.UserAuth(), middleware.GlobalWebRateLimit(), controller.GetChargeConfigs)
-	chargeRoute.POST("/create_order", middleware.UserAuth(), middleware.GlobalWebRateLimit(), controller.CreateChargeOrder)
+	chargeRoute.POST("/create_order", middleware.UserAuth(), middleware.MainAccountOnly(), middleware.GlobalWebRateLimit(), controller.CreateChargeOrder)
 	chargeRoute.GET("/get_order", middleware.UserAuth(), middleware.GlobalWebRateLimit(), controller.GetUserChargeOrders)
 	chargeRoute.POST("/stripe_callback", middleware.GlobalWebRateLimit(), controller.StripeCallback)
 

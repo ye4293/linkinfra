@@ -133,6 +133,35 @@ func authHelper(c *gin.Context, minRole int) {
 // ctxKeyParentId 是 gin 上下文里存当前用户所属主用户 id 的 key。
 const ctxKeyParentId = "parent_id"
 
+// MainAccountOnly 只放行主用户，必须排在 UserAuth / AdminAuth / RootAuth 之后。
+//
+// 子用户的余额只来自主用户的划拨，所以充值、兑换码、邀请这些入口对子用户关闭；
+// 子用户不能再管理子用户，也不能注销自己（要由主用户删除，余额才能回到主用户）。
+func MainAccountOnly() func(c *gin.Context) {
+	return func(c *gin.Context) {
+		value, authenticated := c.Get(ctxKeyParentId)
+		parentId, ok := value.(int)
+		if !authenticated || !ok {
+			// 没有经过登录鉴权就到了这里，是路由配置的错误：拒绝，而不是当成主用户放行。
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"success": false,
+				"message": "Not authorized for this operation, not logged in and no access token provided",
+			})
+			c.Abort()
+			return
+		}
+		if parentId != 0 {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"message": "This operation is not available to team member accounts.",
+			})
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
 func UserAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		authHelper(c, common.RoleCommonUser)

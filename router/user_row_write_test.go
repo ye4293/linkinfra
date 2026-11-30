@@ -8,6 +8,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // 这几个接口各自只改用户的一个字段（access token、邀请码、邮箱）。
@@ -75,10 +76,10 @@ func TestSelfServiceEndpointsDoNotWriteBackStaleBalance(t *testing.T) {
 			before := env.reload(user.Id)
 
 			fired := false
-			env.beforeNextUserUpdate(func() {
+			env.beforeNextUserUpdate(func(conn *gorm.DB) {
 				fired = true
 				// 另一个请求的扣费：余额减少，已用额度和请求数增加。
-				require.NoError(t, env.db.Exec(
+				require.NoError(t, conn.Exec(
 					"UPDATE users SET quota = quota - ?, used_quota = used_quota + ?, request_count = request_count + 1 WHERE id = ?",
 					spent, spent, user.Id).Error)
 			})
@@ -108,9 +109,9 @@ func TestAffCodeIsNotOverwrittenByConcurrentRequest(t *testing.T) {
 	user := env.addUser("affrace", common.RoleCommonUser)
 	env.setUserColumns(user.Id, map[string]interface{}{"aff_code": nil})
 
-	env.beforeNextUserUpdate(func() {
+	env.beforeNextUserUpdate(func(conn *gorm.DB) {
 		// 另一个请求先一步写入了邀请码。
-		require.NoError(t, env.db.Exec("UPDATE users SET aff_code = ? WHERE id = ?", "first1", user.Id).Error)
+		require.NoError(t, conn.Exec("UPDATE users SET aff_code = ? WHERE id = ?", "first1", user.Id).Error)
 	})
 	result := env.as(user).get("/api/user/aff")
 	require.True(t, result.Success, result.Raw)
@@ -182,9 +183,9 @@ func TestManageUserDoesNotWriteBackStaleBalance(t *testing.T) {
 			before := env.reload(target.Id)
 
 			fired := false
-			env.beforeNextUserUpdate(func() {
+			env.beforeNextUserUpdate(func(conn *gorm.DB) {
 				fired = true
-				require.NoError(t, env.db.Exec(
+				require.NoError(t, conn.Exec(
 					"UPDATE users SET quota = quota - ?, used_quota = used_quota + ?, request_count = request_count + 1 WHERE id = ?",
 					spent, spent, target.Id).Error)
 			})

@@ -394,7 +394,8 @@ func GetSelf(c *gin.Context) {
 	// 兜底生成 aff_code：老用户在 aff_code 生成逻辑加入前注册，该字段为空。
 	// 与 GetAffCode 一致——空则生成并落库，保证 /api/user/self 返回的 user
 	// 一定有邀请码（InviteCard 等前端依赖此字段拼 referral link，否则空显示 Loading）。
-	if user.AffCode == "" {
+	// 子用户除外：它们没有邀请码，也不能当邀请人。
+	if user.AffCode == "" && user.ParentId == 0 {
 		if affCode, affErr := model.EnsureUserAffCode(user.Id); affErr == nil {
 			user.AffCode = affCode
 		}

@@ -3,13 +3,18 @@ package model
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 子用户：users.parent_id 指向所属的主用户，0 表示这个账号本身是主用户。
@@ -25,8 +30,33 @@ const (
 	SubUserSeatsMax = 500
 )
 
-// ErrSubUserNotReady 表示 users 表还没有子用户用的两列（见 subUserSchemaReady）。
-var ErrSubUserNotReady = errors.New("sub-user management is not available yet, please try again in a few minutes")
+// SubUserError 是可以直接把信息给用户看的错误：提交的内容不合规范、席位已满、找不到成员等。
+// 其余的错误（数据库出错等）由接口层记日志，只给用户一个笼统的提示。
+type SubUserError struct{ message string }
+
+func (e *SubUserError) Error() string { return e.message }
+
+func newSubUserError(format string, args ...interface{}) *SubUserError {
+	return &SubUserError{message: fmt.Sprintf(format, args...)}
+}
+
+var (
+	// ErrSubUserNotReady 表示 users 表还没有子用户用的两列（见 subUserSchemaReady）。
+	ErrSubUserNotReady = &SubUserError{"Team management is not available yet, please try again in a few minutes."}
+	// ErrSubUserNotFound 表示要操作的 id 不是当前主用户名下没有删除的子用户。
+	// 不区分“不存在”和“是别人的”，免得被用来探测别人的账号。
+	ErrSubUserNotFound = &SubUserError{"Member not found."}
+	// ErrSubUserNoSeats 表示这个账号没有席位（等级没有席位，或者管理员把它设成了 0）。
+	ErrSubUserNoSeats = &SubUserError{"Your account has no seats for members."}
+	// ErrSubUserSeatsFull 表示席位已经用完。
+	ErrSubUserSeatsFull = &SubUserError{"All seats are in use."}
+	// ErrSubUserUsernameTaken 表示用户名已经被占用（用户名在全站唯一）。
+	ErrSubUserUsernameTaken = &SubUserError{"This username is already taken."}
+	// ErrSubUserOwnerUnavailable 表示发起操作的账号不能管理子用户：它本身是子用户，或者不是启用状态。
+	ErrSubUserOwnerUnavailable = &SubUserError{"This account cannot manage members."}
+	// ErrSubUserCreateTooFrequent 表示这个主用户最近创建的子用户太多（见 subUserCreateLimit）。
+	ErrSubUserCreateTooFrequent = &SubUserError{"Too many members were created recently, please try again later."}
+)
 
 // subUserSchemaProbeInterval 是确认“列还不存在”之后，隔多久再查一次。
 var subUserSchemaProbeInterval = 5 * time.Second
@@ -176,4 +206,436 @@ func effectiveSubUserSeats(tx *gorm.DB, user *User) (int, error) {
 	}
 	// 分组不在等级配置里时 config 是零值，席位为 0。
 	return clampSubUserSeats(config.SubUserSeats), nil
+}
+
+// ---- 子用户的创建和管理 ----
+
+// 与 User 上 validate 标签的限制一致：子用户之后在个人设置里保存资料时走的是同一套校验，
+// 这里放进去的值必须能通过它。
+const (
+	subUserUsernameMaxLength    = 12
+	subUserDisplayNameMaxLength = 20
+	subUserPasswordMinLength    = 8
+	subUserPasswordMaxLength    = 20
+)
+
+// SubUserView 是主用户能看到的子用户资料。不含密码、access token 等任何凭证。
+type SubUserView struct {
+	Id           int    `json:"id"`
+	Username     string `json:"username"`
+	DisplayName  string `json:"display_name"`
+	Email        string `json:"email"`
+	Status       int    `json:"status"`
+	Quota        int64  `json:"quota"`
+	UsedQuota    int64  `json:"used_quota"`
+	RequestCount int    `json:"request_count"`
+}
+
+var subUserViewColumns = []string{"id", "username", "display_name", "email", "status", "quota", "used_quota", "request_count"}
+
+// SubUserSummary 是主用户的席位和子用户余额的合计。
+type SubUserSummary struct {
+	// SeatLimit 是当前生效的席位数，SeatsUsed 是没有删除的子用户数（启用和禁用的都占席位）。
+	SeatLimit int `json:"seat_limit"`
+	SeatsUsed int `json:"seats_used"`
+	// QuotaTotal 是没有删除的子用户的余额合计。
+	QuotaTotal int64 `json:"quota_total"`
+}
+
+// ownedSubUsers 是“parentId 名下没有删除的子用户”这个范围，所有按 id 操作子用户的查询都从它开始。
+// 归属条件和 id 在同一条 SQL 里：别人的子用户、主用户的 id、已经删除的子用户，一律查不到、改不到。
+func ownedSubUsers(tx *gorm.DB, parentId int) *gorm.DB {
+	if parentId <= 0 {
+		// parent_id = 0 匹配的是全部主用户，绝不能让它成为条件。
+		return tx.Model(&User{}).Where("1 = 0")
+	}
+	return tx.Model(&User{}).Where("parent_id = ? AND status <> ?", parentId, common.UserStatusDeleted)
+}
+
+// lockSubUserOwner 在事务里锁住主用户这一行并返回它。
+// 同一个主用户名下的创建、划拨、回收都先拿这把锁，所以它们是串行的：
+// 两个并发的创建不会超出席位，互相之间也不会死锁。（SQLite 没有行锁，驱动会去掉这个子句。）
+func lockSubUserOwner(tx *gorm.DB, parentId int) (*User, error) {
+	var owner User
+	err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+		Where("id = ?", parentId).First(&owner).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrSubUserOwnerUnavailable
+	}
+	if err != nil {
+		return nil, err
+	}
+	if owner.ParentId != 0 || owner.Status != common.UserStatusEnabled {
+		return nil, ErrSubUserOwnerUnavailable
+	}
+	return &owner, nil
+}
+
+func normalizeSubUserUsername(raw string) (string, error) {
+	username := strings.TrimSpace(raw)
+	if username == "" {
+		return "", newSubUserError("Username is required.")
+	}
+	if utf8.RuneCountInString(username) > subUserUsernameMaxLength {
+		return "", newSubUserError("Username must be at most %d characters.", subUserUsernameMaxLength)
+	}
+	for _, r := range username {
+		// 登录时用户名和邮箱填在同一个输入框里，先按用户名查，所以用户名不能长得像邮箱。
+		if r == '@' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", newSubUserError("Username cannot contain '@' or whitespace.")
+		}
+	}
+	return username, nil
+}
+
+func validateSubUserPassword(password string) error {
+	length := utf8.RuneCountInString(password)
+	if length < subUserPasswordMinLength || length > subUserPasswordMaxLength {
+		return newSubUserError("Password must be %d to %d characters.", subUserPasswordMinLength, subUserPasswordMaxLength)
+	}
+	return nil
+}
+
+func normalizeSubUserDisplayName(raw string) (string, error) {
+	displayName := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(displayName) > subUserDisplayNameMaxLength {
+		return "", newSubUserError("Display name must be at most %d characters.", subUserDisplayNameMaxLength)
+	}
+	return displayName, nil
+}
+
+// subUserCreateWindow 是创建频率上限的统计窗口。
+const subUserCreateWindow = 24 * time.Hour
+
+// subUserCreateLimit 返回一个主用户在一个窗口内最多可以创建多少个子用户。
+//
+// 删除子用户之后行还留在库里，席位却空出来了，可以再建。没有这个上限的话，
+// 反复创建和删除可以把 users 表撑大。
+func subUserCreateLimit(seats int) int {
+	return max(10, 2*seats)
+}
+
+// subUserCreateLimiter 记录每个主用户最近创建子用户的时间。只在本进程的内存里：
+// 有多个实例时，实际的上限是这个数乘以实例数。
+type subUserCreateLimiter struct {
+	mu      sync.Mutex
+	db      *gorm.DB
+	created map[int][]time.Time
+	sweptAt time.Time
+}
+
+var subUserCreations = &subUserCreateLimiter{}
+
+// reserve 在窗口内的创建次数还没有到 limit 时记下一次并返回 true。创建没有成功要调 release 撤销。
+func (l *subUserCreateLimiter) reserve(parentId int, limit int, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.created == nil || l.db != DB {
+		// 换了数据库（只在测试里发生）：之前的记录属于另一个库里的用户。
+		l.db, l.created, l.sweptAt = DB, map[int][]time.Time{}, now
+	}
+	cutoff := now.Add(-subUserCreateWindow)
+	if now.Sub(l.sweptAt) >= time.Hour {
+		// 顺手清掉所有主用户的过期记录，不让只创建过一次的主用户一直占着内存。
+		for id, times := range l.created {
+			if kept := timesAfter(times, cutoff); len(kept) == 0 {
+				delete(l.created, id)
+			} else {
+				l.created[id] = kept
+			}
+		}
+		l.sweptAt = now
+	}
+	recent := timesAfter(l.created[parentId], cutoff)
+	if len(recent) >= limit {
+		l.created[parentId] = recent
+		return false
+	}
+	l.created[parentId] = append(recent, now)
+	return true
+}
+
+// release 撤销最近的一次 reserve。
+func (l *subUserCreateLimiter) release(parentId int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if times := l.created[parentId]; len(times) > 0 {
+		l.created[parentId] = times[:len(times)-1]
+	}
+}
+
+// timesAfter 返回 times 里晚于 cutoff 的那些（times 按时间升序）。
+func timesAfter(times []time.Time, cutoff time.Time) []time.Time {
+	for len(times) > 0 && !times[0].After(cutoff) {
+		times = times[1:]
+	}
+	return times
+}
+
+// CreateSubUser 在席位以内给主用户创建一个子用户。
+//
+// 不走 User.Insert：那个函数会发注册赠额、生成邀请码。子用户没有赠额（否则反复创建就能刷赠额）、
+// 没有邀请码和邀请人，余额从 0 开始，只来自主用户的划拨。不受注册开关限制。
+func CreateSubUser(parentId int, username string, password string, displayName string) (*SubUserView, error) {
+	if !subUserSchemaReady() {
+		return nil, ErrSubUserNotReady
+	}
+	username, err := normalizeSubUserUsername(username)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSubUserPassword(password); err != nil {
+		return nil, err
+	}
+	displayName, err = normalizeSubUserDisplayName(displayName)
+	if err != nil {
+		return nil, err
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	// 哈希很慢，放在事务外面算，不占着主用户那一行的锁。
+	passwordHash, err := common.Password2Hash(password)
+	if err != nil {
+		return nil, err
+	}
+
+	child := User{
+		Username:    username,
+		Password:    passwordHash,
+		DisplayName: displayName,
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		AccessToken: helper.GetUUID(),
+		ParentId:    parentId,
+	}
+	// reserved 记下这次创建是否已经计入频率上限；创建没有成功时要撤销。
+	reserved := false
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		owner, err := lockSubUserOwner(tx, parentId)
+		if err != nil {
+			return err
+		}
+		seats, err := effectiveSubUserSeats(tx, owner)
+		if err != nil {
+			return err
+		}
+		if seats <= 0 {
+			return ErrSubUserNoSeats
+		}
+		var used int64
+		if err := ownedSubUsers(tx, parentId).Count(&used).Error; err != nil {
+			return err
+		}
+		if used >= int64(seats) {
+			return ErrSubUserSeatsFull
+		}
+		var taken int64
+		if err := tx.Model(&User{}).Where("username = ?", username).Count(&taken).Error; err != nil {
+			return err
+		}
+		if taken > 0 {
+			return ErrSubUserUsernameTaken
+		}
+		// 放在其他检查之后：被别的原因拒绝的请求不占用额度。
+		if !subUserCreations.reserve(parentId, subUserCreateLimit(seats), time.Now()) {
+			return ErrSubUserCreateTooFrequent
+		}
+		reserved = true
+		// 行上的分组写成主用户当前的值。计价不看它（见 billingOwner），只用于显示和回滚到旧版本时。
+		child.Group = owner.Group
+		// aff_code 上有唯一索引，不能写空串，留 NULL。
+		if err := tx.Omit("aff_code").Create(&child).Error; err != nil {
+			if isDuplicateKeyError(err) {
+				// 上面查过之后、插入之前被别人占用了。
+				return ErrSubUserUsernameTaken
+			}
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		if reserved {
+			subUserCreations.release(parentId)
+		}
+		return nil, err
+	}
+
+	RecordLog(parentId, LogTypeManage, fmt.Sprintf("Created member %s (id %d)", child.Username, child.Id))
+	RecordLog(child.Id, LogTypeSystem, "Account created by the team owner")
+	view := subUserViewOf(&child)
+	return &view, nil
+}
+
+func subUserViewOf(user *User) SubUserView {
+	return SubUserView{
+		Id:           user.Id,
+		Username:     user.Username,
+		DisplayName:  user.DisplayName,
+		Email:        user.Email,
+		Status:       user.Status,
+		Quota:        user.Quota,
+		UsedQuota:    user.UsedQuota,
+		RequestCount: user.RequestCount,
+	}
+}
+
+// findOwnedSubUser 读出 parentId 名下的一个子用户，找不到时返回 ErrSubUserNotFound。
+func findOwnedSubUser(tx *gorm.DB, parentId int, id int) (*SubUserView, error) {
+	var views []SubUserView
+	if err := ownedSubUsers(tx, parentId).Select(subUserViewColumns).Where("id = ?", id).Limit(1).Find(&views).Error; err != nil {
+		return nil, err
+	}
+	if len(views) == 0 {
+		return nil, ErrSubUserNotFound
+	}
+	return &views[0], nil
+}
+
+// GetSubUser 返回主用户名下的一个子用户。
+func GetSubUser(parentId int, id int) (*SubUserView, error) {
+	if !subUserSchemaReady() {
+		return nil, ErrSubUserNotReady
+	}
+	return findOwnedSubUser(DB, parentId, id)
+}
+
+// ListSubUsers 分页列出主用户名下没有删除的子用户。keyword 匹配用户名和显示名；
+// status 是启用或禁用时按状态筛选，其他值不筛选。
+func ListSubUsers(parentId int, keyword string, status int, page int, pageSize int) ([]SubUserView, int64, error) {
+	if !subUserSchemaReady() {
+		return nil, 0, ErrSubUserNotReady
+	}
+	query := ownedSubUsers(DB, parentId)
+	if keyword != "" {
+		like := "%" + keyword + "%"
+		query = query.Where("(username "+likeOp()+" ? OR display_name "+likeOp()+" ?)", like, like)
+	}
+	if status == common.UserStatusEnabled || status == common.UserStatusDisabled {
+		query = query.Where("status = ?", status)
+	}
+	// 计数和取列表各用一份条件，互不影响。
+	var total int64
+	if err := query.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	views := make([]SubUserView, 0, pageSize)
+	err := query.Session(&gorm.Session{}).Select(subUserViewColumns).
+		Order("id desc").Offset((page - 1) * pageSize).Limit(pageSize).Find(&views).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	return views, total, nil
+}
+
+// GetSubUserSummary 返回主用户的席位数、已用席位和子用户余额合计。
+func GetSubUserSummary(parentId int) (*SubUserSummary, error) {
+	var owner User
+	if err := DB.Where("id = ?", parentId).First(&owner).Error; err != nil {
+		return nil, err
+	}
+	seats, err := EffectiveSubUserSeats(&owner)
+	if err != nil {
+		return nil, err
+	}
+	summary := &SubUserSummary{SeatLimit: seats}
+	if !subUserSchemaReady() {
+		return summary, nil
+	}
+	var totals struct {
+		Used  int64
+		Total int64
+	}
+	if err := ownedSubUsers(DB, parentId).
+		Select("COUNT(*) AS used, COALESCE(SUM(quota), 0) AS total").Scan(&totals).Error; err != nil {
+		return nil, err
+	}
+	summary.SeatsUsed = int(totals.Used)
+	summary.QuotaTotal = totals.Total
+	return summary, nil
+}
+
+// UpdateSubUser 修改子用户的显示名、重置密码。两个参数为 nil 表示不改那一项。
+//
+// 重置密码时同时换掉 access token：这个子用户已经登录的控制台会话随之失效，
+// 要用新密码重新登录。API key 不受影响。
+func UpdateSubUser(parentId int, id int, displayName *string, password *string) (*SubUserView, error) {
+	if !subUserSchemaReady() {
+		return nil, ErrSubUserNotReady
+	}
+	updates := map[string]interface{}{}
+	if displayName != nil {
+		name, err := normalizeSubUserDisplayName(*displayName)
+		if err != nil {
+			return nil, err
+		}
+		if name == "" {
+			return nil, newSubUserError("Display name cannot be empty.")
+		}
+		updates["display_name"] = name
+	}
+	if password != nil {
+		if err := validateSubUserPassword(*password); err != nil {
+			return nil, err
+		}
+		passwordHash, err := common.Password2Hash(*password)
+		if err != nil {
+			return nil, err
+		}
+		updates["password"] = passwordHash
+		updates["access_token"] = helper.GetUUID()
+	}
+	if len(updates) == 0 {
+		return nil, newSubUserError("Nothing to update.")
+	}
+
+	// 归属条件在 UPDATE 自己的 WHERE 里：不是自己名下的子用户时一行也改不到。
+	// 不看影响行数（值没有变时 MySQL 报 0 行），改完按同样的条件读一次，读不到就是找不到。
+	if err := ownedSubUsers(DB, parentId).Where("id = ?", id).Updates(updates).Error; err != nil {
+		return nil, err
+	}
+	view, err := findOwnedSubUser(DB, parentId, id)
+	if err != nil {
+		return nil, err
+	}
+	if password != nil {
+		RecordLog(parentId, LogTypeManage, fmt.Sprintf("Reset the password of member %s (id %d)", view.Username, view.Id))
+		RecordLog(view.Id, LogTypeSystem, "Password was reset by the team owner")
+	}
+	return view, nil
+}
+
+// SetSubUserStatus 启用或禁用子用户，立即生效：它的 API key、控制台和登录都随状态变化。
+func SetSubUserStatus(parentId int, id int, status int) (*SubUserView, error) {
+	if !subUserSchemaReady() {
+		return nil, ErrSubUserNotReady
+	}
+	if status != common.UserStatusEnabled && status != common.UserStatusDisabled {
+		return nil, newSubUserError("Unsupported status.")
+	}
+	// 先读出来：不是自己名下的子用户时到这里就返回了。
+	current, err := findOwnedSubUser(DB, parentId, id)
+	if err != nil {
+		return nil, err
+	}
+	changed := current.Status != status
+	if changed {
+		if err := ownedSubUsers(DB, parentId).Where("id = ?", id).Update("status", status).Error; err != nil {
+			return nil, err
+		}
+	}
+	// 状态没有变也清一次：缓存里可能留着别的实例写入的旧值。
+	InvalidateUserEnabledCache(id)
+	view, err := findOwnedSubUser(DB, parentId, id)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		action := "Enabled"
+		if status == common.UserStatusDisabled {
+			action = "Disabled"
+		}
+		RecordLog(parentId, LogTypeManage, fmt.Sprintf("%s member %s (id %d)", action, view.Username, view.Id))
+	}
+	return view, nil
 }

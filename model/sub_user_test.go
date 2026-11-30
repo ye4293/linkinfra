@@ -1,7 +1,9 @@
 package model
 
 import (
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,7 +11,10 @@ import (
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/redistest"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // newSubUserTestDB 建一个带用户、等级配置、日志和选项表的测试库。
@@ -651,4 +656,281 @@ func TestGroupConfigWritesLeaveSeatsAlone(t *testing.T) {
 	configs, err := GetAllGroupConfigs()
 	require.NoError(t, err)
 	require.Len(t, configs, 3)
+}
+
+// ---- 创建和管理 ----
+
+const testMemberPassword = "member-pass-1"
+
+// grantSeats 模拟管理员给账号单独设置席位。
+func grantSeats(t *testing.T, db *gorm.DB, userId int, seats int) {
+	t.Helper()
+	require.NoError(t, db.Model(&User{}).Where("id = ?", userId).Update("sub_user_seats", seats).Error)
+}
+
+func countUsers(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var count int64
+	require.NoError(t, db.Model(&User{}).Count(&count).Error)
+	return count
+}
+
+// 创建频率上限的计数：按主用户分别计，窗口是 24 小时，没有成功的创建可以撤销。
+func TestSubUserCreateLimiter(t *testing.T) {
+	setupTestDB(t)
+	limiter := &subUserCreateLimiter{}
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	at := func(hours float64) time.Time { return start.Add(time.Duration(hours * float64(time.Hour))) }
+
+	for i := 0; i < 3; i++ {
+		require.True(t, limiter.reserve(1, 3, at(float64(i))))
+	}
+	require.False(t, limiter.reserve(1, 3, at(3)), "窗口内已经有 3 次")
+	require.True(t, limiter.reserve(2, 3, at(3)), "别的主用户分开计数")
+
+	// 撤销最近的一次之后可以再记一次。
+	limiter.release(1)
+	require.True(t, limiter.reserve(1, 3, at(3)))
+	require.False(t, limiter.reserve(1, 3, at(3)))
+	limiter.release(99) // 没有记录的主用户：什么也不做
+
+	// 最早的一次（0 点）满 24 小时后才空出一个名额。
+	require.False(t, limiter.reserve(1, 3, at(24).Add(-time.Second)))
+	require.True(t, limiter.reserve(1, 3, at(24)))
+	require.False(t, limiter.reserve(1, 3, at(24)))
+
+	// 过了窗口的记录会被清掉，不一直占着内存。
+	require.True(t, limiter.reserve(3, 3, at(72)))
+	limiter.mu.Lock()
+	_, keptFirst := limiter.created[1]
+	_, keptSecond := limiter.created[2]
+	limiter.mu.Unlock()
+	require.False(t, keptFirst)
+	require.False(t, keptSecond)
+	require.True(t, limiter.reserve(1, 3, at(72)))
+
+	// 换了数据库：之前的记录不再算数。
+	require.True(t, limiter.reserve(4, 1, at(72)))
+	require.False(t, limiter.reserve(4, 1, at(72)))
+	setupTestDB(t)
+	require.True(t, limiter.reserve(4, 1, at(72)))
+
+	// 上限：至少 10 个，席位多时是席位数的 2 倍。
+	for seats, want := range map[int]int{0: 10, 2: 10, 5: 10, 6: 12, 10: 20, 500: 1000} {
+		require.Equal(t, want, subUserCreateLimit(seats), "seats=%d", seats)
+	}
+}
+
+// 没有创建成功的请求不占频率上限的额度，包括在事务里失败的。
+func TestCreateSubUserReleasesRateLimitOnFailure(t *testing.T) {
+	db := newSubUserTestDB(t)
+	owner := addTestUser(t, db, 1, "owner")
+	grantSeats(t, db, owner.Id, 1)
+	// 让插入失败：access_token 上有唯一索引，插入前的回调把它改成已经存在的值。
+	fail := true
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:collide", func(tx *gorm.DB) {
+		if user, ok := tx.Statement.Dest.(*User); ok && fail && user.ParentId != 0 {
+			user.AccessToken = owner.AccessToken
+		}
+	}))
+	// 席位 1 个，上限是 10 次。失败 15 次。
+	for i := 0; i < 15; i++ {
+		_, err := CreateSubUser(owner.Id, fmt.Sprintf("f%02d", i), testMemberPassword, "")
+		require.Error(t, err, "第 %d 次应当失败", i)
+	}
+	require.EqualValues(t, 1, countUsers(t, db))
+
+	// 之后仍然可以成功创建满 10 个（每次建完直接改库腾出席位），第 11 个才被拒绝。
+	fail = false
+	for i := 0; i < 10; i++ {
+		member, err := CreateSubUser(owner.Id, fmt.Sprintf("m%02d", i), testMemberPassword, "")
+		require.NoError(t, err, "第 %d 个", i+1)
+		require.NoError(t, db.Model(&User{}).Where("id = ?", member.Id).
+			Updates(map[string]interface{}{"status": common.UserStatusDeleted, "username": fmt.Sprintf("deleted_m%02d", i)}).Error)
+	}
+	_, err := CreateSubUser(owner.Id, "m10", testMemberPassword, "")
+	require.ErrorIs(t, err, ErrSubUserCreateTooFrequent)
+}
+
+// 并发创建不会超出席位。
+//
+// 注意：测试库是单连接的 SQLite，事务本来就是一个接一个执行的；
+// PostgreSQL 和 MySQL 上靠的是对主用户行的行锁，见 TestSubUserOwnerLockSQL。
+func TestCreateSubUserConcurrentlyRespectsSeats(t *testing.T) {
+	db := newSubUserTestDB(t)
+	owner := addTestUser(t, db, 1, "owner")
+	grantSeats(t, db, owner.Id, 2)
+
+	const attempts = 8
+	errs := make([]error, attempts)
+	run := func(username func(i int) string) {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < attempts; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				_, errs[i] = CreateSubUser(owner.Id, username(i), testMemberPassword, "")
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+	}
+
+	run(func(i int) string { return fmt.Sprintf("c%d", i) })
+	succeeded := 0
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+			continue
+		}
+		require.ErrorIs(t, err, ErrSubUserSeatsFull)
+	}
+	require.Equal(t, 2, succeeded)
+	require.EqualValues(t, 3, countUsers(t, db))
+
+	// 同名的并发创建只成功一个。
+	grantSeats(t, db, owner.Id, 10)
+	run(func(int) string { return "same-name" })
+	succeeded = 0
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+			continue
+		}
+		require.ErrorIs(t, err, ErrSubUserUsernameTaken)
+	}
+	require.Equal(t, 1, succeeded)
+	require.EqualValues(t, 4, countUsers(t, db))
+}
+
+// 席位检查靠的是事务里对主用户行的行锁（SELECT ... FOR UPDATE）。SQLite 没有行锁，
+// 上面的并发测试测不到它；这里确认在 PostgreSQL 和 MySQL 上生成的 SQL 确实带着这个子句。
+// 没有连接真实的数据库：只生成 SQL，不执行。
+func TestSubUserOwnerLockSQL(t *testing.T) {
+	dialectors := map[string]gorm.Dialector{
+		"postgres": postgres.New(postgres.Config{DSN: "host=127.0.0.1 port=1 user=u dbname=d sslmode=disable", PreferSimpleProtocol: true}),
+		"mysql":    mysql.New(mysql.Config{DSN: "u:p@tcp(127.0.0.1:1)/d", SkipInitializeWithVersion: true}),
+	}
+	for name, dialector := range dialectors {
+		t.Run(name, func(t *testing.T) {
+			db, err := gorm.Open(dialector, &gorm.Config{
+				DryRun: true, DisableAutomaticPing: true,
+				Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+			})
+			require.NoError(t, err)
+			var statements []string
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:capture", func(tx *gorm.DB) {
+				statements = append(statements, tx.Statement.SQL.String())
+			}))
+			_, _ = lockSubUserOwner(db, 7)
+			require.Len(t, statements, 1)
+			require.Contains(t, statements[0], "users")
+			require.Contains(t, statements[0], "FOR UPDATE")
+		})
+	}
+}
+
+// 只有启用状态的主用户可以创建子用户；子用户不能再有子用户。
+func TestSubUserOwnerMustBeAnEnabledMainAccount(t *testing.T) {
+	db := newSubUserTestDB(t)
+	owner := addTestUser(t, db, 1, "owner")
+	grantSeats(t, db, owner.Id, 5)
+	member, err := CreateSubUser(owner.Id, "member", testMemberPassword, "")
+	require.NoError(t, err)
+	// 子用户的席位列被直接改成了正数：仍然不能创建。
+	grantSeats(t, db, member.Id, 5)
+	disabled := addTestUser(t, db, 10, "disabled", func(u *User) { u.Status = common.UserStatusDisabled })
+	grantSeats(t, db, disabled.Id, 5)
+	deleted := addTestUser(t, db, 11, "removed", func(u *User) { u.Status = common.UserStatusDeleted })
+	grantSeats(t, db, deleted.Id, 5)
+	before := countUsers(t, db)
+
+	for name, parentId := range map[string]int{
+		"子用户": member.Id, "被禁用的主用户": disabled.Id, "已删除的主用户": deleted.Id,
+		"不存在的用户": 999, "0": 0, "负数": -3,
+	} {
+		_, err := CreateSubUser(parentId, "nested", testMemberPassword, "")
+		require.ErrorIs(t, err, ErrSubUserOwnerUnavailable, name)
+	}
+	require.Equal(t, before, countUsers(t, db))
+}
+
+// parent_id = 0 匹配的是全部主用户：主用户 id 为 0 或负数时，任何查询和修改都不能落到它们身上。
+func TestSubUserScopeNeverMatchesMainAccounts(t *testing.T) {
+	db := newSubUserTestDB(t)
+	first := addTestUser(t, db, 1, "first")
+	addTestUser(t, db, 2, "second")
+	name, password := "hijacked", "hijacked-pass"
+
+	for _, parentId := range []int{0, -1} {
+		var count int64
+		require.NoError(t, ownedSubUsers(db, parentId).Count(&count).Error)
+		require.Zero(t, count)
+
+		_, err := GetSubUser(parentId, first.Id)
+		require.ErrorIs(t, err, ErrSubUserNotFound)
+		list, total, err := ListSubUsers(parentId, "", 0, 1, 10)
+		require.NoError(t, err)
+		require.Empty(t, list)
+		require.Zero(t, total)
+		_, err = UpdateSubUser(parentId, first.Id, &name, &password)
+		require.ErrorIs(t, err, ErrSubUserNotFound)
+		_, err = SetSubUserStatus(parentId, first.Id, common.UserStatusDisabled)
+		require.ErrorIs(t, err, ErrSubUserNotFound)
+		require.Nil(t, subUserIds(parentId))
+	}
+	stored := reloadTestUser(t, db, first.Id)
+	require.Equal(t, "first", stored.DisplayName)
+	require.Equal(t, common.UserStatusEnabled, stored.Status)
+}
+
+// 开着 Redis 时：禁用和启用子用户立即对令牌鉴权生效。
+func TestSetSubUserStatusTakesEffectImmediatelyWithCache(t *testing.T) {
+	db := newSubUserTestDB(t)
+	fake := redistest.Use(t)
+	owner := addTestUser(t, db, 1, "owner")
+	member := addTestUser(t, db, 2, "member", childOf(owner.Id))
+	stranger := addTestUser(t, db, 3, "solo")
+	enabled := func(id int) bool {
+		t.Helper()
+		ok, err := CacheIsUserEnabled(id)
+		require.NoError(t, err)
+		return ok
+	}
+	require.True(t, enabled(member.Id))
+	require.True(t, enabled(stranger.Id))
+
+	view, err := SetSubUserStatus(owner.Id, member.Id, common.UserStatusDisabled)
+	require.NoError(t, err)
+	require.Equal(t, common.UserStatusDisabled, view.Status)
+	require.False(t, enabled(member.Id), "禁用之后令牌应当立即被拒")
+
+	view, err = SetSubUserStatus(owner.Id, member.Id, common.UserStatusEnabled)
+	require.NoError(t, err)
+	require.Equal(t, common.UserStatusEnabled, view.Status)
+	require.True(t, enabled(member.Id), "启用之后令牌应当立即可用")
+
+	// 缓存里留着过期的“不可用”时，再启用一次可以把它清掉，即使库里的状态本来就是启用。
+	fake.Set("user_enabled:2", "0")
+	require.False(t, enabled(member.Id))
+	_, err = SetSubUserStatus(owner.Id, member.Id, common.UserStatusEnabled)
+	require.NoError(t, err)
+	require.True(t, enabled(member.Id))
+
+	// 只能设成启用或禁用。
+	for _, status := range []int{common.UserStatusDeleted, 0, 9} {
+		_, err = SetSubUserStatus(owner.Id, member.Id, status)
+		var known *SubUserError
+		require.ErrorAs(t, err, &known, "status=%d", status)
+	}
+	require.Equal(t, common.UserStatusEnabled, reloadTestUser(t, db, member.Id).Status)
+
+	// 不是自己的子用户：不改状态，也不动它的缓存。
+	_, err = SetSubUserStatus(owner.Id, stranger.Id, common.UserStatusDisabled)
+	require.ErrorIs(t, err, ErrSubUserNotFound)
+	_, ok := fake.Get("user_enabled:3")
+	require.True(t, ok)
+	require.True(t, enabled(stranger.Id))
 }

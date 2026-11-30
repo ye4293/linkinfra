@@ -41,7 +41,7 @@ type consoleEnv struct {
 
 	mu sync.Mutex
 	// pendingUserWrite 见 beforeNextUserUpdate。
-	pendingUserWrite func()
+	pendingUserWrite func(conn *gorm.DB)
 }
 
 // useConsoleDB 把全局数据库换成内存里的 SQLite 并关掉 Redis，测试结束后还原。
@@ -119,7 +119,10 @@ func (env *consoleEnv) addToken(user model.User, key string) string {
 
 // beforeNextUserUpdate 让 fn 在下一条写 users 表的 UPDATE 之前执行一次。
 // 处理函数通常先读出用户、再写回去；fn 落在这两步之间，用来模拟另一个请求在这期间改了同一行。
-func (env *consoleEnv) beforeNextUserUpdate(fn func()) {
+//
+// fn 里的写入必须用传进来的 conn：被测的 UPDATE 在事务里时，测试库唯一的连接正被这个事务占着，
+// 再去拿连接会一直等下去。conn 用的就是当前这个连接（在事务里时是同一个事务）。
+func (env *consoleEnv) beforeNextUserUpdate(fn func(conn *gorm.DB)) {
 	env.mu.Lock()
 	defer env.mu.Unlock()
 	env.pendingUserWrite = fn
@@ -134,7 +137,7 @@ func (env *consoleEnv) runPendingUserWrite(tx *gorm.DB) {
 	env.pendingUserWrite = nil
 	env.mu.Unlock()
 	if fn != nil {
-		fn()
+		fn(tx.Session(&gorm.Session{NewDB: true}))
 	}
 }
 
