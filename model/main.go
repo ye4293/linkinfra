@@ -186,6 +186,11 @@ func InitDB(envName string) (db *gorm.DB, err error) {
 		if err != nil {
 			return nil, err
 		}
+		// Checkout 充值的退款处理到哪了。只有退款处理会读写这张表。
+		err = db.AutoMigrate(&TopUpRefund{})
+		if err != nil {
+			return nil, err
+		}
 		err = db.AutoMigrate(&GroupConfig{})
 		if err != nil {
 			return nil, err

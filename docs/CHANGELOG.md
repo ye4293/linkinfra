@@ -8,6 +8,22 @@
 
 ## 2026-12-01
 
+### feat(topup): Checkout 充值被 Stripe 退款后自动扣回额度
+- **分支**: `sub-user`
+- **类型**: feat / test / docs
+- **涉及文件**: `controller/topup_stripe.go`、`model/topup_refund.go`（新增）、`model/aff_commission.go`、`model/aff_query.go`、`model/main.go`；测试 `model/topup_refund_test.go`、`controller/topup_stripe_refund_test.go`（均新增）；`scripts/sub-user-e2e/harness.py`、`scenario_fresh.py`、`scenario_rollout.py`；`docs/plans/2026-12-01-admin-quota-delta-and-checkout-refund.md`、`docs/plans/2026-11-30-sub-user-management.md`、`CLAUDE.md`
+- **说明**: 做子用户管理时发现的现有问题，与子用户无关，确认要修（2026-12-01）。前端现在用的充值入口（`POST /api/user/stripe/pay`）在 Stripe 退款之后不会扣回额度，订单也不会变成退款状态，只能人工调整余额。
+  - `/api/stripe/webhook` 增加处理 `charge.refunded`。事件里是这笔扣款，带着扣款总额和**累计**已退的金额；用它的 PaymentIntent 向 Stripe 查 Checkout 会话，取出订单号（充值订单上没有存 PaymentIntent 的 id）。不是这条链路的扣款返回 200、不处理；查询失败、订单还没有入账（退款的事件先到）时返回 503，Stripe 之后会重试。
+  - 按退款占扣款的比例扣回入账的额度，支持多次部分退款。规则与套餐订单链路相同：从充值用户的余额里扣，不够时扣到 0 为止，不产生负余额；真实支付的订单同时减累计充值；它是主用户而自己的余额不够时，剩下的从名下子用户的余额里扣；仍然不够的记为损失。邀请返现按同样的比例冲正。不重算等级。
+  - 新表 `top_up_refunds`（每个订单最多一行）记处理到哪了：累计已退的金额、累计应扣回和实际扣回的额度、返现应冲正和实际冲正的数。每次事件只处理“累计应扣回的数”与表里记的之间的差额，所以 Stripe 重发的事件、几次部分退款、乱序到达的事件都不会重复扣。
+  - 全额退款时订单状态改成 `refunded`；部分退款的订单保持 `success`。
+  - 返现的统计：部分冲正的返现记录仍然是“已发放”，邀请人看到的返现合计、管理员报表的返现合计和邀请人排行改成减去已经扣回的部分，报表里“已扣回”的合计算上部分冲正的记录。没有部分冲正的记录时这些数与原来相同。
+  - 套餐订单链路（`/api/charge/stripe_callback`）的行为没有变：整笔冲正返现的函数里“从邀请人和它的子用户扣回一笔额度”的部分抽出来与按比例冲正共用，原有的测试没有改动并且通过。
+- **上线时要做的**: 全部实例升级完成之后，在 Stripe 后台给 `/api/stripe/webhook` 对应的端点加上 `charge.refunded` 事件。不加的话这部分代码不会被触发，行为与现在相同；提前加的话，旧版本的实例收到这个事件会当作不认识的事件返回 200，这个事件就丢了。订阅之前已经发生的退款不会被自动处理。
+- **验证**: 新增 21 个测试（模型层 16 个、webhook 层 5 个）。充值都走真实的建单和入账函数；webhook 的事件用 stripe-go 自带的工具签名、走真实的验签；“按 PaymentIntent 查会话”另有一个测试把 stripe-go 的接口地址指向本地的假服务器，核对实际发出的请求和对响应的解析。变异检查 119 处，对应的测试全部失败（第一遍有 3 处测试缺口，补了测试）；另有 5 处预期存活的单独确认过（2 处是行锁，SQLite 上测不出来；3 处是等价的写法）。`go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过，`model`、`controller`、`middleware`、`router` 另外带 `-race` 跑过。两个联调脚本加了退款进度表和退款 webhook 的检查，在真实的二进制上 98 项、67 项全部通过。
+- **没有验证的部分**: 真实的 Stripe 退款事件，和按 `payment_intent` 查会话的真实返回（按 stripe-go v78 的类型写的，联调脚本不向外部服务发请求）：上线并订阅事件之后要用一笔真实的小额充值做一次部分退款、再做一次全额退款来确认。真实的 PostgreSQL / MySQL 上的行锁和多实例同时收到同一个事件的情况。线上的 webhook 端点现在订阅了哪些事件、有没有别的系统在读 `top_ups.status`，没有核实。拒付（`charge.dispute.*`）和退款被撤销的情况不处理。
+- **关联计划**: `docs/plans/2026-12-01-admin-quota-delta-and-checkout-refund.md`
+
 ### fix(user): 管理员改余额按差额调整，可以改成 0，不覆盖这期间的余额变化
 - **分支**: `sub-user`
 - **类型**: fix / test / docs

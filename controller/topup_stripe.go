@@ -2,6 +2,7 @@ package controller
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -185,11 +186,85 @@ func StripeWebhook(c *gin.Context) {
 		}
 	case stripe.EventTypeCheckoutSessionExpired:
 		stripeSessionExpired(event)
+	case stripe.EventTypeChargeRefunded:
+		if err := stripeChargeRefunded(event); err != nil {
+			// 返回非 2xx 让 Stripe 重试（查不到会话、支付完成的事件还没有处理、扣回失败等）。
+			// 已经处理过的退款重试时差额是 0，不会重复扣（见 model.TopUpRefund）。
+			log.Printf("Stripe 退款处理失败，将重试: %v\n", err)
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+			return
+		}
 	default:
 		log.Printf("不支持的 Stripe Webhook 事件类型: %s\n", event.Type)
 	}
 
 	c.Status(http.StatusOK)
+}
+
+// lookupStripeTradeNo 按 PaymentIntent 找到 Checkout 会话，返回创建会话时带上的订单号
+// （client_reference_id，也就是 top_ups.trade_no）。找不到会话时返回空串。
+//
+// 退款事件里是这笔扣款（Charge），上面没有订单号，充值订单上也没有存 PaymentIntent 的 id，
+// 所以向 Stripe 查一次。是个变量，测试里换成不请求 Stripe 的实现。
+var lookupStripeTradeNo = func(paymentIntentId string) (string, error) {
+	stripe.Key = config.StripeApiSecret
+	params := &stripe.CheckoutSessionListParams{PaymentIntent: stripe.String(paymentIntentId)}
+	params.Limit = stripe.Int64(1)
+	iter := session.List(params)
+	if iter.Next() {
+		return iter.CheckoutSession().ClientReferenceID, nil
+	}
+	return "", iter.Err()
+}
+
+// stripeChargeRefunded 处理 charge.refunded：Checkout 充值被退款之后扣回额度、冲正返现。
+// 规则见 model.RefundTopUpOrder。返回错误时 webhook 回非 2xx，Stripe 之后会重试。
+//
+// 不是这条链路的扣款（套餐订单的扣款也会触发同一个事件）不处理，返回 nil。
+func stripeChargeRefunded(event stripe.Event) error {
+	var charge stripe.Charge
+	if err := json.Unmarshal(event.Data.Raw, &charge); err != nil {
+		// 解析不了的事件重试也没有用。
+		log.Printf("Stripe 退款事件解析失败: %v\n", err)
+		return nil
+	}
+	if charge.Status != stripe.ChargeStatusSucceeded || charge.Amount <= 0 || charge.AmountRefunded <= 0 {
+		return nil
+	}
+	if charge.PaymentIntent == nil || charge.PaymentIntent.ID == "" {
+		log.Printf("Stripe 退款事件没有 payment_intent，不是 Checkout 充值: charge=%s\n", charge.ID)
+		return nil
+	}
+	piId := charge.PaymentIntent.ID
+
+	tradeNo, err := lookupStripeTradeNo(piId)
+	if err != nil {
+		return fmt.Errorf("look up checkout session of %s: %w", piId, err)
+	}
+	if tradeNo == "" {
+		log.Printf("Stripe 退款事件找不到 Checkout 订单号，不处理: payment_intent=%s\n", piId)
+		return nil
+	}
+
+	LockOrder(tradeNo)
+	defer UnlockOrder(tradeNo)
+
+	result, err := model.RefundTopUpOrder(tradeNo, charge.Amount, charge.AmountRefunded)
+	if errors.Is(err, model.ErrTopUpOrderNotFound) {
+		// 这个订单号不是 Checkout 充值的（例如套餐订单链路的扣款）。
+		log.Printf("Stripe 退款事件对应的不是 Checkout 充值订单，不处理: tradeNo=%s\n", tradeNo)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("refund top-up %s: %w", tradeNo, err)
+	}
+	if !result.Applied {
+		log.Printf("Stripe 退款事件没有新的要处理: tradeNo=%s, refunded=%d/%d\n", tradeNo, charge.AmountRefunded, charge.Amount)
+		return nil
+	}
+	log.Printf("Stripe 退款已处理: tradeNo=%s, userId=%d, refunded=%d/%d, quota revoked %d of %d, commission reversed %d, full=%v\n",
+		tradeNo, result.UserId, charge.AmountRefunded, charge.Amount, result.QuotaRevoked, result.QuotaDue, result.CommissionReversed, result.Full)
+	return nil
 }
 
 func stripeSessionCompleted(event stripe.Event) error {

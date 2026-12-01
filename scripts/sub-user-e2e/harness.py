@@ -15,6 +15,8 @@
 
 脚本结束时打印通过和失败的项数，有失败时退出码是 1。临时目录的位置会打印出来，里面有各个实例的日志。
 """
+import hashlib
+import hmac
 import json
 import os
 import signal
@@ -134,6 +136,19 @@ class Server:
         except ValueError:
             parsed = {}
         return Result(status, text, parsed)
+
+    def stripe_webhook(self, event, secret):
+        """把一个事件按 Stripe 的方式签名后发给 /api/stripe/webhook，返回 HTTP 状态码。"""
+        payload = json.dumps(event).encode()
+        timestamp = str(int(time.time()))
+        signature = hmac.new(secret.encode(), timestamp.encode() + b"." + payload, hashlib.sha256).hexdigest()
+        request = urllib.request.Request(self.base + "/api/stripe/webhook", data=payload, method="POST", headers={
+            "Content-Type": "application/json", "Stripe-Signature": "t=%s,v1=%s" % (timestamp, signature)})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status
+        except urllib.error.HTTPError as error:
+            return error.code
 
     def login(self, username, password):
         result = self.call("POST", "/api/user/login", body={"username": username, "password": password})

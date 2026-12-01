@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strings"
 
 	"github.com/songquanpeng/one-api/common/config"
@@ -87,10 +88,12 @@ func GetAffCommissionSummary(inviterId int) (totalQuota int64, count int64, err 
 		return 0, 0, err
 	}
 
-	// SUM 在无匹配行时返回 NULL，用 COALESCE 兜成 0，否则 Scan 到 int64 会失败
+	// SUM 在无匹配行时返回 NULL，用 COALESCE 兜成 0，否则 Scan 到 int64 会失败。
+	// 减去 reversed_quota：部分退款的充值，返现按比例冲正了一部分，记录仍然是“已发放”，
+	// 邀请人实际留下的是剩下的那部分。没有冲正过的记录这一列是 0。
 	if err = DB.Model(&AffCommissionRecord{}).
 		Where("inviter_id = ? AND status = ?", inviterId, AffCommissionStatusGranted).
-		Select("COALESCE(SUM(commission_quota), 0)").
+		Select("COALESCE(SUM(commission_quota - COALESCE(reversed_quota, 0)), 0)").
 		Scan(&totalQuota).Error; err != nil {
 		return 0, count, err
 	}
@@ -277,64 +280,21 @@ func reverseCommission(tx *gorm.DB, sourceNo string, includeSubUsers bool) (comm
 		return commissionReversal{}, nil
 	}
 
-	inviterQuery := tx
-	if includeSubUsers {
-		// 先锁邀请人这一行，再去动它的子用户，与划拨、回收的加锁顺序相同。
-		inviterQuery = forUpdate(tx)
-	}
-	var inviter User
-	if err := inviterQuery.Where("id = ?", record.InviterId).First(&inviter).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			// 邀请人已注销：只标记记录，无处可扣
-			if markErr := markCommissionReversed(tx, &record, 0); markErr != nil {
-				return commissionReversal{}, markErr
-			}
-			logger.SysError(fmt.Sprintf(
-				"commission reversal for %s: inviter %d no longer exists, %d quota unrecoverable",
-				sourceNo, record.InviterId, record.CommissionQuota))
-			return commissionReversal{InviterId: record.InviterId}, nil
-		}
+	found, reversed, fromSubUsers, err := takeBackCommission(tx, record.InviterId, record.CommissionQuota,
+		includeSubUsers, "commission reversal of order "+sourceNo)
+	if err != nil {
 		return commissionReversal{}, err
 	}
-
-	actualReverse := record.CommissionQuota
-	if inviter.Quota < actualReverse {
-		actualReverse = inviter.Quota
-	}
-	if actualReverse < 0 {
-		actualReverse = 0
-	}
-
-	if actualReverse > 0 {
-		// gift_quota 与 quota 同步递减。gift_quota 平时只增，
-		// 退款冲正是唯一的例外 —— 那笔钱事实上没有发生。
-		if err := tx.Model(&User{}).Where("id = ?", record.InviterId).
-			Updates(map[string]interface{}{
-				"quota":      gorm.Expr("quota - ?", actualReverse),
-				"gift_quota": gorm.Expr("gift_quota - ?", actualReverse),
-			}).Error; err != nil {
-			return commissionReversal{}, err
+	if !found {
+		// 邀请人已注销：只标记记录，无处可扣
+		if markErr := markCommissionReversed(tx, &record, 0); markErr != nil {
+			return commissionReversal{}, markErr
 		}
+		logger.SysError(fmt.Sprintf(
+			"commission reversal for %s: inviter %d no longer exists, %d quota unrecoverable",
+			sourceNo, record.InviterId, record.CommissionQuota))
+		return commissionReversal{InviterId: record.InviterId}, nil
 	}
-
-	// 邀请人自己的余额不够扣：剩下的从它名下子用户的余额里扣。
-	var fromSubUsers []subUserClawback
-	var clawed int64
-	if shortfall := record.CommissionQuota - actualReverse; includeSubUsers && shortfall > 0 && inviter.ParentId == 0 {
-		var err error
-		fromSubUsers, clawed, err = clawBackFromSubUsers(tx, inviter.Id, shortfall, "commission reversal of order "+sourceNo)
-		if err != nil {
-			return commissionReversal{}, err
-		}
-		if clawed > 0 {
-			// 这部分返现同样“没有发生过”，累计获赠额跟着减。
-			if err := tx.Model(&User{}).Where("id = ?", inviter.Id).
-				Update("gift_quota", gorm.Expr("gift_quota - ?", clawed)).Error; err != nil {
-				return commissionReversal{}, err
-			}
-		}
-	}
-	reversed := actualReverse + clawed
 
 	if err := markCommissionReversed(tx, &record, reversed); err != nil {
 		return commissionReversal{}, err
@@ -347,6 +307,151 @@ func reverseCommission(tx *gorm.DB, sourceNo string, includeSubUsers bool) (comm
 	}
 
 	return commissionReversal{InviterId: record.InviterId, Reversed: reversed, FromSubUsers: fromSubUsers}, nil
+}
+
+// takeBackCommission 从邀请人那里扣回最多 amount 的返现额度，返回实际扣回的数（自己余额里扣的，
+// 加上从它名下子用户扣的）。整笔冲正（reverseCommission）和按比例冲正（reverseCommissionUpTo）共用。
+//
+// 邀请人自己的余额不够时扣到 0 为止，绝不产生负余额。includeSubUsers 为 true 并且邀请人是主用户时，
+// 剩下的继续从它名下子用户的余额里扣。扣回的部分“没有发生过”，累计获赠额（gift_quota）跟着减。
+// 邀请人的行不存在时 found 为 false，什么都没有扣。
+func takeBackCommission(tx *gorm.DB, inviterId int, amount int64, includeSubUsers bool, remark string) (found bool, taken int64, fromSubUsers []subUserClawback, err error) {
+	inviterQuery := tx
+	if includeSubUsers {
+		// 先锁邀请人这一行，再去动它的子用户，与划拨、回收的加锁顺序相同。
+		inviterQuery = forUpdate(tx)
+	}
+	var inviter User
+	if err := inviterQuery.Where("id = ?", inviterId).First(&inviter).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, 0, nil, nil
+		}
+		return false, 0, nil, err
+	}
+
+	actualReverse := amount
+	if inviter.Quota < actualReverse {
+		actualReverse = inviter.Quota
+	}
+	if actualReverse < 0 {
+		actualReverse = 0
+	}
+
+	if actualReverse > 0 {
+		// gift_quota 与 quota 同步递减。gift_quota 平时只增，
+		// 退款冲正是唯一的例外 —— 那笔钱事实上没有发生。
+		if err := tx.Model(&User{}).Where("id = ?", inviterId).
+			Updates(map[string]interface{}{
+				"quota":      gorm.Expr("quota - ?", actualReverse),
+				"gift_quota": gorm.Expr("gift_quota - ?", actualReverse),
+			}).Error; err != nil {
+			return false, 0, nil, err
+		}
+	}
+
+	// 邀请人自己的余额不够扣：剩下的从它名下子用户的余额里扣。
+	var clawed int64
+	if shortfall := amount - actualReverse; includeSubUsers && shortfall > 0 && inviter.ParentId == 0 {
+		fromSubUsers, clawed, err = clawBackFromSubUsers(tx, inviter.Id, shortfall, remark)
+		if err != nil {
+			return false, 0, nil, err
+		}
+		if clawed > 0 {
+			// 这部分返现同样“没有发生过”，累计获赠额跟着减。
+			if err := tx.Model(&User{}).Where("id = ?", inviter.Id).
+				Update("gift_quota", gorm.Expr("gift_quota - ?", clawed)).Error; err != nil {
+				return false, 0, nil, err
+			}
+		}
+	}
+	return true, actualReverse + clawed, fromSubUsers, nil
+}
+
+// reverseCommissionUpTo 把一笔充值的返现累计冲正到“返现总额 × refunded ÷ charged”，
+// 已经冲正过的部分不重复扣。Checkout 充值的退款用它：Stripe 可以分几次部分退款，
+// 每个事件带来的是累计已退的金额。
+//
+// alreadyDue 是之前的事件已经要求冲正到的数（调用方记在 top_up_refunds 里），这一次只处理
+// 新增的部分。返回这一次的冲正结果，和现在累计应冲正的数（没有返现记录时是 0）。
+// 全额退款（refunded 不小于 charged）时把记录标成已冲正；部分退款时记录仍然是“已发放”，
+// reversed_quota 里是累计扣回的数。
+func reverseCommissionUpTo(tx *gorm.DB, sourceNo string, refunded int64, charged int64, alreadyDue int64, includeSubUsers bool) (commissionReversal, int64, error) {
+	if sourceNo == "" {
+		return commissionReversal{}, alreadyDue, nil
+	}
+	var record AffCommissionRecord
+	if err := tx.Where("source_no = ?", sourceNo).First(&record).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// 那笔充值本来就没有返现（无邀请人、比例为 0、管理员补单等）
+			return commissionReversal{}, alreadyDue, nil
+		}
+		return commissionReversal{}, alreadyDue, err
+	}
+	if record.Status != AffCommissionStatusGranted {
+		// 已经整笔冲正过
+		return commissionReversal{}, alreadyDue, nil
+	}
+
+	due := proportionOf(record.CommissionQuota, refunded, charged)
+	full := refunded >= charged
+	// 这一次新增的要冲正的数。重发的事件是 0；乱序到达的旧事件算出来的 due 比已经处理到的小，
+	// 累计应冲正的数不能跟着变小，否则之后重发的新事件会被当成还没有处理而再扣一次。
+	amount := due - alreadyDue
+	if due < alreadyDue {
+		due = alreadyDue
+	}
+
+	reversal := commissionReversal{InviterId: record.InviterId}
+	if amount > 0 {
+		found, taken, fromSubUsers, err := takeBackCommission(tx, record.InviterId, amount,
+			includeSubUsers, "commission reversal of top-up "+sourceNo)
+		if err != nil {
+			return commissionReversal{}, alreadyDue, err
+		}
+		reversal.Reversed, reversal.FromSubUsers = taken, fromSubUsers
+		switch {
+		case !found:
+			logger.SysError(fmt.Sprintf(
+				"commission reversal for %s: inviter %d no longer exists, %d quota unrecoverable",
+				sourceNo, record.InviterId, amount))
+		case taken < amount:
+			logger.SysError(fmt.Sprintf(
+				"commission reversal for %s incomplete: reversed %d of %d from inviter %d (balance insufficient)",
+				sourceNo, taken, amount, record.InviterId))
+		}
+	}
+
+	updates := map[string]interface{}{}
+	if reversal.Reversed > 0 {
+		// 这一列有默认值 0，正常写入的记录不会是 NULL；COALESCE 防的是别的途径写进去的行
+		// （NULL 加上任何数还是 NULL，扣回的数就记不上了）。
+		updates["reversed_quota"] = gorm.Expr("COALESCE(reversed_quota, 0) + ?", reversal.Reversed)
+	}
+	if full {
+		updates["status"] = AffCommissionStatusReversed
+		updates["reversed_at"] = helper.GetTimestamp()
+	}
+	if len(updates) > 0 {
+		if err := tx.Model(&AffCommissionRecord{}).Where("id = ?", record.Id).Updates(updates).Error; err != nil {
+			return commissionReversal{}, alreadyDue, err
+		}
+	}
+	return reversal, due, nil
+}
+
+// proportionOf 返回 total × part ÷ whole，四舍五入，结果不小于 0、不大于 total。
+// part 不小于 whole 时正好是 total。用大整数算：额度乘以金额可以超出 int64。
+func proportionOf(total int64, part int64, whole int64) int64 {
+	if total <= 0 || part <= 0 || whole <= 0 {
+		return 0
+	}
+	if part >= whole {
+		return total
+	}
+	product := new(big.Int).Mul(big.NewInt(total), big.NewInt(part))
+	// 加上除数的一半再整除，等于四舍五入
+	product.Add(product, big.NewInt(whole/2))
+	return product.Quo(product, big.NewInt(whole)).Int64()
 }
 
 // markCommissionReversed 把记录标记为已冲正。

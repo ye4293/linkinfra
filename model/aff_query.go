@@ -154,21 +154,25 @@ func GetAffReport(topN int) (*AffReport, error) {
 	}
 	report := &AffReport{TopInviters: []TopInviter{}}
 
+	// “已发放”的记录里减去 reversed_quota：部分退款的充值，返现按比例冲正了一部分，
+	// 记录仍然是已发放，邀请人实际留下的是剩下的那部分。没有冲正过的记录这一列是 0。
 	if err := DB.Model(&AffCommissionRecord{}).
 		Where("status = ?", AffCommissionStatusGranted).
-		Select("COALESCE(SUM(commission_quota), 0)").
+		Select("COALESCE(SUM(commission_quota - COALESCE(reversed_quota, 0)), 0)").
 		Scan(&report.TotalCommission).Error; err != nil {
 		return nil, err
 	}
 
+	// 实际扣回的合计：整笔冲正的记录，加上部分冲正（仍然是已发放）的记录里已经扣回的部分。
 	if err := DB.Model(&AffCommissionRecord{}).
-		Where("status = ?", AffCommissionStatusReversed).
 		Select("COALESCE(SUM(reversed_quota), 0)").
 		Scan(&report.TotalReversed).Error; err != nil {
 		return nil, err
 	}
 
-	// 冲正时因邀请人余额不足而没扣回的差额，是运营的真实损失
+	// 冲正时因邀请人余额不足而没扣回的差额，是运营的真实损失。
+	// 只算整笔冲正的记录。部分退款时没扣回的差额不在这里：它记在 top_up_refunds
+	// （commission_due 减 commission_reversed）和错误日志里。
 	if err := DB.Model(&AffCommissionRecord{}).
 		Where("status = ?", AffCommissionStatusReversed).
 		Select("COALESCE(SUM(commission_quota - reversed_quota), 0)").
@@ -184,7 +188,7 @@ func GetAffReport(topN int) (*AffReport, error) {
 	}{}
 	err := DB.Model(&AffCommissionRecord{}).
 		Select("inviter_id, MAX(inviter_username) as inviter_username, " +
-			"SUM(commission_quota) as total_commission, COUNT(*) as record_count").
+			"SUM(commission_quota - COALESCE(reversed_quota, 0)) as total_commission, COUNT(*) as record_count").
 		Where("status = ?", AffCommissionStatusGranted).
 		Group("inviter_id").
 		Order("total_commission desc").

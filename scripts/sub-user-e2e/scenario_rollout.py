@@ -42,6 +42,7 @@ try:
 finally:
     old.stop()
 check("parent_id" not in columns(RUN, "users") and "sub_user_transfers" not in tables(RUN), "库是 v0.1.49 的表结构：没有新的列和表")
+check("top_up_refunds" not in tables(RUN), "也没有退款进度表")
 check("sub_user_seats" not in columns(RUN, "group_configs"), "等级配置表没有席位列")
 
 # ---------------------------------------------------------------- B
@@ -50,6 +51,8 @@ follower = Server(NEW, RUN, 39222, master=False, name="b-new-follower").start()
 leader = None
 try:
     check("parent_id" not in columns(RUN, "users"), "非主节点没有去改表结构")
+    check("top_up_refunds" not in tables(RUN), "非主节点没有建退款进度表")
+    top_up_columns = set(columns(RUN, "top_ups"))
     login = follower.login("root", "12345678")
     check(login.ok and login.data["sub_user_seats"] == -1 and login.data["parent_id"] == 0, "root 可以登录，席位读出来是 -1", login)
     root = login.data["access_token"]
@@ -92,6 +95,8 @@ try:
     leader = Server(NEW, RUN, 39223, master=True, name="c-new-master").start()
     migrated_at = time.time()
     check({"parent_id", "sub_user_seats"} <= set(columns(RUN, "users")) and "sub_user_transfers" in tables(RUN), "主节点加了列、建了流水表")
+    check("top_up_refunds" in tables(RUN), "主节点建了退款进度表")
+    check({c for c in columns(RUN, "top_ups")} == top_up_columns, "充值订单表的列没有变", columns(RUN, "top_ups"))
     seats = {row["group_key"]: row["sub_user_seats"] for row in query(RUN, "SELECT group_key, sub_user_seats FROM group_configs")}
     check(seats == {"Start": 2, "Build": 3, "Scale": 6, "Enterprise": 10}, "已有的四个等级写入了默认席位", seats)
     row = user_row(owner_id)

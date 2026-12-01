@@ -14,6 +14,7 @@ try:
     check({"parent_id", "sub_user_seats"} <= set(columns(RUN, "users")), "users 表有 parent_id 和 sub_user_seats")
     check("sub_user_seats" in columns(RUN, "group_configs"), "group_configs 表有 sub_user_seats")
     check("sub_user_transfers" in tables(RUN), "有 sub_user_transfers 表")
+    check("top_up_refunds" in tables(RUN), "有 top_up_refunds 表（Checkout 充值的退款进度）")
     seats = {row["group_key"]: row["sub_user_seats"] for row in query(RUN, "SELECT group_key, sub_user_seats FROM group_configs")}
     check(seats == {"Start": 2, "Build": 3, "Scale": 6, "Enterprise": 10}, "四个等级的默认席位是 2、3、6、10", seats)
     check(len(query(RUN, "SELECT * FROM options WHERE key = 'MigratedSubUserSeatsV1'")) == 1, "默认席位的迁移标记已写入")
@@ -192,6 +193,26 @@ try:
     check(recreated.ok and recreated.data["id"] != carol_id and recreated.data["quota"] == 0, "同一个用户名可以再建，是一个新的账号", recreated)
     check(not server.login("carol", "carol-pass-1").ok and server.login("carol", "carol-pass-2").ok, "旧密码登不上新账号")
     check(server.call("GET", "/api/user/self", owner).data["sub_user_seats_used"] == 2, "个人资料里已用的席位是 2")
+
+    print("== Stripe webhook：退款事件")
+    # 真实的 Stripe 退款要向 Stripe 查订单号，本地没有可用的密钥，所以这里只验证不需要查询的部分：
+    # 路由接上了、验签生效、不处理的事件不动数据。扣回的规则在单元测试里（model/topup_refund_test.go）。
+    SECRET = "whsec_e2e_local_only"
+    check(server.call("PUT", "/api/option/", root, {"key": "StripeWebhookSecret", "value": SECRET}).ok, "设置 webhook 的签名密钥（只在这个临时库里）")
+
+    def refund_event(charge):
+        base = {"id": "ch_e2e", "object": "charge", "status": "succeeded", "currency": "usd", "amount": 1000, "amount_refunded": 1000, "refunded": True}
+        base.update(charge)
+        return {"id": "evt_e2e", "object": "event", "api_version": "2024-04-10", "type": "charge.refunded", "data": {"object": base}}
+
+    before = query(RUN, "SELECT id, quota, topup_quota FROM users ORDER BY id")
+    check(server.stripe_webhook(refund_event({"payment_intent": None}), "whsec_wrong") == 400, "签名不对的退款事件被拒绝（400）")
+    check(server.stripe_webhook(refund_event({"payment_intent": None}), SECRET) == 200, "没有 payment_intent 的退款事件：200，不处理")
+    check(server.stripe_webhook(refund_event({"payment_intent": "pi_e2e", "amount_refunded": 0, "refunded": False}), SECRET) == 200, "退款金额是 0 的事件：200，不处理")
+    # 带 payment_intent、金额也正常的事件会去请求 Stripe 的接口查订单号。这个脚本不向外部服务发请求，
+    # 所以不发这样的事件；“查不了订单号时回 503”在 controller/topup_stripe_refund_test.go 里测。
+    check(query(RUN, "SELECT id, quota, topup_quota FROM users ORDER BY id") == before, "这几个事件都没有动任何余额")
+    check(query(RUN, "SELECT COUNT(*) AS n FROM top_up_refunds")[0]["n"] == 0, "没有留下退款进度")
 
     print("== 最后核对")
     family = query(RUN, "SELECT COALESCE(SUM(quota), 0) AS total FROM users WHERE id = ? OR parent_id = ?", (owner_id, owner_id))[0]["total"]
