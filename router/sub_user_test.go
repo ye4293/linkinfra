@@ -346,6 +346,7 @@ func TestSubUserRestrictedEndpoints(t *testing.T) {
 	owner := env.addOwner("owner", 5, func(u *model.User) { u.Quota = 1000 })
 	member := env.reload(env.newMember(owner, "member").Id)
 	sibling := env.newMember(owner, "sibling")
+	disposable := env.newMember(owner, "disposable")
 	require.NoError(t, env.db.Create(&model.Redemption{UserId: owner.Id, Key: "0123456789abcdef0123456789abcdef", Status: common.RedemptionCodeStatusEnabled, Name: "gift", Quota: 777}).Error)
 	before := env.userRows()
 
@@ -359,6 +360,8 @@ func TestSubUserRestrictedEndpoints(t *testing.T) {
 		{"成员详情", "GET", fmt.Sprintf("/api/sub-user/%d", sibling.Id), nil},
 		{"修改成员", "PUT", "/api/sub-user/", map[string]interface{}{"id": sibling.Id, "display_name": "x"}},
 		{"禁用成员", "POST", "/api/sub-user/manage", map[string]interface{}{"id": sibling.Id, "action": "disable"}},
+		// 下面主用户也会把这张表里的请求发一遍，所以删除的对象是一个专门建出来的成员。
+		{"删除成员", "POST", "/api/sub-user/manage", map[string]interface{}{"id": disposable.Id, "action": "delete"}},
 		{"兑换码", "POST", "/api/user/topup", map[string]string{"key": "0123456789abcdef0123456789abcdef"}},
 		{"Stripe 充值", "POST", "/api/user/stripe/pay", map[string]interface{}{"amount": 10, "payment_method": "stripe"}},
 		{"充值下单", "POST", "/api/charge/create_order", map[string]int{"charge_id": 1}},
@@ -532,15 +535,127 @@ func TestManageSubUser(t *testing.T) {
 	after := env.reload(member.Id)
 	require.Equal(t, row, after)
 
-	// 不支持的操作。删除还没有开放。
+	// 不支持的操作。
 	before := env.userRows()
-	for _, action := range []string{"delete", "promote", "demote", "", "Disable"} {
+	for _, action := range []string{"promote", "demote", "", "Disable", "Delete", "remove"} {
 		result := manage(member.Id, action)
 		require.False(t, result.Success, "%q: %s", action, result.Raw)
 		require.Equal(t, "Unsupported action.", result.Message)
 	}
 	require.False(t, client.call("POST", "/api/sub-user/manage", `{"id":"1","action":"disable"}`).Success)
 	require.Equal(t, before, env.userRows())
+}
+
+// 删除成员：余额回到主用户，席位空出，它的登录、控制台和 API key 立即失效，行上不留登录信息。
+func TestDeleteSubUserAPI(t *testing.T) {
+	env := newConsoleEnv(t)
+	owner := env.addOwner("owner", 2, func(u *model.User) { u.Quota = 1000 })
+	stranger := env.addOwner("stranger", 2, func(u *model.User) { u.Quota = 500 })
+	member := env.newMember(owner, "member")
+	keeper := env.newMember(owner, "keeper")
+	theirs := env.newMember(stranger, "theirs")
+	client := env.as(owner)
+	manage := func(as *consoleClient, id int) apiResult {
+		t.Helper()
+		return as.call("POST", "/api/sub-user/manage", map[string]interface{}{"id": id, "action": "delete"})
+	}
+	moved := client.call("POST", "/api/sub-user/quota", map[string]interface{}{"id": member.Id, "action": "allocate", "quota": 300})
+	require.True(t, moved.Success, moved.Raw)
+	env.setUserColumns(member.Id, map[string]interface{}{"email": "member@example.com", "used_quota": 70, "request_count": 4})
+	row := env.reload(member.Id)
+	apiKey := env.addToken(row, "memberkey0009")
+	keeperKey := env.addToken(env.reload(keeper.Id), "keeperkey0009")
+	require.True(t, env.as(row).get("/api/user/self").Success)
+	require.Equal(t, http.StatusOK, env.withToken(apiKey).get("/test/relay").Status)
+
+	// 不是自己名下的、主用户、自己、不存在的 id：找不到，什么都不改。成员自己不能调用。
+	before := env.userRows()
+	for _, id := range []int{theirs.Id, stranger.Id, owner.Id, 99999, 0, -1} {
+		result := manage(client, id)
+		require.False(t, result.Success, "id %d: %s", id, result.Raw)
+		require.Equal(t, memberNotFound, result.Message)
+	}
+	require.Equal(t, http.StatusForbidden, manage(env.as(row), keeper.Id).Status)
+	require.Equal(t, http.StatusUnauthorized, manage(env.browser(), member.Id).Status)
+	require.Equal(t, before, env.userRows())
+
+	deleted := manage(client, member.Id)
+	require.True(t, deleted.Success, deleted.Raw)
+	var result struct {
+		Member     memberView `json:"member"`
+		OwnerQuota int64      `json:"owner_quota"`
+		Returned   int64      `json:"returned"`
+	}
+	deleted.decode(t, &result)
+	// 响应里是删除之前的成员、收回的额度和主用户之后的余额。
+	require.Equal(t, memberView{
+		Id: member.Id, Username: "member", DisplayName: "member", Email: "member@example.com",
+		Status: common.UserStatusEnabled, Quota: 300, UsedQuota: 70, RequestCount: 4,
+	}, result.Member)
+	require.EqualValues(t, 300, result.Returned)
+	require.EqualValues(t, 1000, result.OwnerQuota)
+	require.NotContains(t, deleted.Raw, row.AccessToken)
+	require.NotContains(t, deleted.Raw, "password")
+
+	// 库里：行还在，余额回到了主用户，登录信息清掉了，记账用的字段不动。
+	after := env.reload(member.Id)
+	require.Equal(t, common.UserStatusDeleted, after.Status)
+	require.True(t, strings.HasPrefix(after.Username, "deleted_"), after.Username)
+	require.Empty(t, after.Password)
+	require.Empty(t, after.Email)
+	require.Len(t, after.AccessToken, 32)
+	require.NotEqual(t, row.AccessToken, after.AccessToken)
+	require.Zero(t, after.Quota)
+	require.Equal(t, owner.Id, after.ParentId)
+	require.EqualValues(t, 70, after.UsedQuota)
+	require.Equal(t, 4, after.RequestCount)
+	require.EqualValues(t, 1000, env.reload(owner.Id).Quota)
+
+	// 立即失效：登录、控制台、API key。另一个成员和主用户不受影响。
+	require.False(t, env.browser().login("member").Success)
+	require.False(t, env.as(row).get("/api/user/self").Success)
+	require.Equal(t, http.StatusForbidden, env.withToken(apiKey).get("/test/relay").Status)
+	require.Equal(t, http.StatusOK, env.withToken(keeperKey).get("/test/relay").Status)
+	require.True(t, env.browser().login("keeper").Success)
+	require.True(t, client.get("/api/user/self").Success)
+
+	// 列表里没有它了，席位空出一个；流水里有一条“删除后退回”，记的是它原来的用户名。
+	page := env.listMembers(owner, "")
+	require.Equal(t, []string{"keeper"}, usernamesOf(page.List))
+	require.Equal(t, memberSummary{SeatLimit: 2, SeatsUsed: 1, QuotaTotal: 0}, page.Summary)
+	var transfers []model.SubUserTransfer
+	require.NoError(t, env.db.Where("parent_id = ?", owner.Id).Order("id").Find(&transfers).Error)
+	require.Len(t, transfers, 2)
+	require.Equal(t, model.SubUserTransferReclaimDeleted, transfers[1].Type)
+	require.Equal(t, "member", transfers[1].Username)
+	require.EqualValues(t, 300, transfers[1].Quota)
+	require.Equal(t, member.Id, transfers[1].SubUserId)
+
+	// 已经删除的不能再删，不能再操作；主用户仍然可以按 id 查它的流水。
+	again := manage(client, member.Id)
+	require.False(t, again.Success)
+	require.Equal(t, memberNotFound, again.Message)
+	for _, request := range []apiResult{
+		client.call("POST", "/api/sub-user/manage", map[string]interface{}{"id": member.Id, "action": "enable"}),
+		client.call("POST", "/api/sub-user/quota", map[string]interface{}{"id": member.Id, "action": "allocate", "quota": 10}),
+		client.call("PUT", "/api/sub-user/", map[string]interface{}{"id": member.Id, "password": consolePassword}),
+	} {
+		require.False(t, request.Success, request.Raw)
+		require.Equal(t, memberNotFound, request.Message)
+	}
+	require.EqualValues(t, 1000, env.reload(owner.Id).Quota)
+	history := client.get(fmt.Sprintf("/api/sub-user/transfers?user_id=%d", member.Id))
+	require.True(t, history.Success, history.Raw)
+
+	// 空出来的席位可以再用，原来的用户名也可以再用：是一个新的账号。
+	replacement := env.newMember(owner, "member")
+	require.NotEqual(t, member.Id, replacement.Id)
+	require.Zero(t, replacement.Quota)
+	require.True(t, env.browser().login("member").Success)
+	// 席位又满了。
+	full := client.call("POST", "/api/sub-user/", map[string]string{"username": "third", "password": consolePassword})
+	require.False(t, full.Success)
+	require.Equal(t, "All seats are in use.", full.Message)
 }
 
 // 列表：分页、搜索、按状态筛选，以及席位和余额的合计。
@@ -666,6 +781,7 @@ func TestSubUserAPIBeforeColumnsExist(t *testing.T) {
 		"详情": client.get("/api/sub-user/5"),
 		"修改": client.call("PUT", "/api/sub-user/", `{"id":5,"display_name":"x"}`),
 		"禁用": client.call("POST", "/api/sub-user/manage", `{"id":5,"action":"disable"}`),
+		"删除": client.call("POST", "/api/sub-user/manage", `{"id":5,"action":"delete"}`),
 		"划拨": client.call("POST", "/api/sub-user/quota", `{"id":5,"action":"allocate","quota":10}`),
 		"回收": client.call("POST", "/api/sub-user/quota", `{"id":5,"action":"reclaim","quota":10}`),
 		"流水": client.get("/api/sub-user/transfers"),

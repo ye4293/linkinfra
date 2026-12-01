@@ -8,6 +8,19 @@
 
 ## 2026-12-01
 
+### feat(sub-user): 主用户删除子用户
+- **分支**: `sub-user`
+- **类型**: feat / test / docs
+- **涉及文件**: `model/sub_user_transfer.go`、`model/user.go`、`controller/sub_user.go`；测试 `model/sub_user_delete_test.go`（新增）、`model/sub_user_existing_test.go`、`router/sub_user_test.go`；`scripts/sub-user-e2e/scenario_fresh.py`、`docs/plans/2026-11-30-sub-user-management.md`
+- **说明**: 删除方式定下来了（计划文档第 6 节第 9 项，2026-12-01 确认）：状态层面删除，不删行。
+  - `POST /api/sub-user/manage` 支持 `delete`。在一个事务里：锁主用户行和子用户行；剩下的余额归到主用户并写流水（正的收回，负的记为主用户的欠款）；再改这一行：用户名改成 `deleted_<uuid>`、状态改成已删除、密码清空、邮箱和第三方登录的账号 id 清空、access token 换成一个新的随机值（这一列有唯一索引，不能都清成空的）。只留 id、余额、归属、累计消费这些记账用的字段。
+  - 效果：它的登录、控制台和 API key 立即失效；席位空出；原来的用户名和邮箱可以再用；历史日志和流水保留，主用户仍然可以按 id 查。接口返回删除之前的成员、随删除归到主用户的额度（替它补欠款时是负数）和主用户之后的余额。
+  - 只能删自己名下、还没有删除的子用户；别的一律返回 `Member not found.`，不改任何数据。成员账号调用返回 403。
+  - 管理员从通用接口（`POST /api/user/manage`、`DELETE /api/user/:id`）删除子用户时，现在也同样清掉登录信息和邮箱。删除主用户的行为没有变，仍然只改用户名和状态。
+- **验证**: 新增 5 个模型层测试、1 个接口层测试，扩充 5 个原有测试。变异检查 29 处，对应的测试全部失败（第一遍有 1 处测试缺口：管理员删除余额为 0 的子用户时没有断言登录信息被清掉，补了；1 处变异本身编译不过，修正后重跑）。归属有两层保护（锁子用户行时按归属找，最后的 UPDATE 也带归属条件），两层一起去掉会被测试抓住；只去掉最后那一层时测试仍然通过，说明前一层单独拦得住。`go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过，`model`、`controller`、`middleware`、`router` 另外带 `-race` 跑过。联调脚本 `scenario_fresh.py` 加了这一段，91 项全部通过；滚动发布演练 63 项通过。
+- **没有验证的部分**: 真实的 PostgreSQL / MySQL 上的行锁。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`
+
 ### docs(sub-user): 记录前端的实现、界面走查结果和教训
 - **分支**: `sub-user`
 - **类型**: docs

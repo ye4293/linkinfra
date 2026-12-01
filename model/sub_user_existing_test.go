@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/songquanpeng/one-api/common"
@@ -11,18 +12,43 @@ import (
 // 有了子用户之后，删除用户、改分组、设置席位这几个模型层函数的行为。
 // 接口层的测试在 router/sub_user_existing_api_test.go。
 
+// withLoginIdentity 给测试账号填上能用来登录的东西：密码、邮箱、第三方登录的账号 id。
+func withLoginIdentity(user *User) {
+	user.Password = "hash-of-" + user.Username
+	user.Email = user.Username + "@example.com"
+	user.GitHubId = "gh-" + user.Username
+	user.GoogleId = "google-" + user.Username
+}
+
+// requireLoginIdentityCleared 确认一个被删除的子用户的行上没有留下能用来登录的东西，
+// 而记账用的字段（归属）还在。oldAccessToken 是删除之前的 access token。
+func requireLoginIdentityCleared(t *testing.T, row User, oldAccessToken string) {
+	t.Helper()
+	require.Equal(t, common.UserStatusDeleted, row.Status)
+	require.True(t, strings.HasPrefix(row.Username, "deleted_"), row.Username)
+	require.Empty(t, row.Password, "密码")
+	require.Empty(t, row.Email, "邮箱")
+	require.Empty(t, row.GitHubId, "GitHub 账号")
+	require.Empty(t, row.GoogleId, "谷歌账号")
+	// access token 换成了一个新的随机值：这一列有唯一索引，不能都清成空的。
+	require.Len(t, row.AccessToken, 32)
+	require.NotEqual(t, oldAccessToken, row.AccessToken)
+	require.NotZero(t, row.ParentId, "归属还在")
+}
+
 // 删除子用户：剩下的余额在同一个事务里归到主用户，流水里记的是删除之前的用户名。
 func TestDeleteSubUserReturnsBalanceToOwner(t *testing.T) {
 	db := newTransferTestDB(t)
 	fake := redistest.Use(t)
 	owner := addTestUser(t, db, 1, "owner", withQuota(1000))
-	rich := addTestUser(t, db, 2, "rich", childOf(owner.Id), withQuota(300))
+	rich := addTestUser(t, db, 2, "rich", childOf(owner.Id), withQuota(300), withLoginIdentity)
 	debtor := addTestUser(t, db, 3, "debtor", childOf(owner.Id), withQuota(-80))
-	empty := addTestUser(t, db, 4, "empty", childOf(owner.Id))
-	bystander := addTestUser(t, db, 5, "bystander", childOf(owner.Id), withQuota(40))
+	empty := addTestUser(t, db, 4, "empty", childOf(owner.Id), withLoginIdentity)
+	bystander := addTestUser(t, db, 5, "bystander", childOf(owner.Id), withQuota(40), withLoginIdentity)
 	fake.Set("user_quota:1", "1000")
 	fake.Set("user_quota:2", "300")
 	total := familyTotal(t, db, owner.Id)
+	bystanderBefore := reloadTestUser(t, db, bystander.Id)
 
 	// 余额为正：收回主用户。
 	require.NoError(t, DeleteUserById(rich.Id))
@@ -31,6 +57,8 @@ func TestDeleteSubUserReturnsBalanceToOwner(t *testing.T) {
 	require.Contains(t, row.Username, "deleted_")
 	require.Zero(t, row.Quota)
 	require.Equal(t, owner.Id, row.ParentId, "归属不变，主用户仍然能查它的日志")
+	// 子用户不管是谁删的，登录信息都清掉（管理员从这里删，主用户从 DeleteSubUser 删）。
+	requireLoginIdentityCleared(t, row, rich.AccessToken)
 	require.EqualValues(t, 1300, quotaOf(t, db, owner.Id))
 	// 余额缓存立即是新的值。
 	cached, _ := fake.Get("user_quota:1")
@@ -43,8 +71,9 @@ func TestDeleteSubUserReturnsBalanceToOwner(t *testing.T) {
 	require.Zero(t, quotaOf(t, db, debtor.Id))
 	require.EqualValues(t, 1220, quotaOf(t, db, owner.Id))
 
-	// 余额为 0：不写流水。
+	// 余额为 0：不写流水。没有余额可动，登录信息照样清掉。
 	require.NoError(t, DeleteUserById(empty.Id))
+	requireLoginIdentityCleared(t, reloadTestUser(t, db, empty.Id), empty.AccessToken)
 
 	transfers := transfersOf(t, db, owner.Id)
 	require.Equal(t, [][4]int64{
@@ -55,8 +84,7 @@ func TestDeleteSubUserReturnsBalanceToOwner(t *testing.T) {
 	require.Equal(t, "debtor", transfers[1].Username)
 	require.Equal(t, total, familyTotal(t, db, owner.Id), "删除不改变一家的余额总和")
 	// 没有被删除的子用户不受影响。
-	require.EqualValues(t, 40, quotaOf(t, db, bystander.Id))
-	require.Equal(t, common.UserStatusEnabled, reloadTestUser(t, db, bystander.Id).Status)
+	require.Equal(t, bystanderBefore, reloadTestUser(t, db, bystander.Id))
 
 	// 删除之后才到账的扣费（进行中的请求结算）：由清算记到主用户头上。
 	require.NoError(t, db.Model(&User{}).Where("id = ?", rich.Id).Update("quota", -25).Error)
@@ -73,12 +101,12 @@ func TestDeleteSubUserReturnsBalanceToOwner(t *testing.T) {
 func TestDeleteSubUserWhileBalanceChanges(t *testing.T) {
 	db := newTransferTestDB(t)
 	owner := addTestUser(t, db, 1, "owner", withQuota(1000))
-	member := addTestUser(t, db, 2, "member", childOf(owner.Id), withQuota(300))
+	member := addTestUser(t, db, 2, "member", childOf(owner.Id), withQuota(300), withLoginIdentity)
 	// 读到 300 之后又有一笔 50 的扣费落库。
 	beforeNextUserUpdate(t, db, "UPDATE users SET quota = quota - 50 WHERE id = ?", member.Id)
 
 	require.NoError(t, DeleteUserById(member.Id))
-	require.Equal(t, common.UserStatusDeleted, reloadTestUser(t, db, member.Id).Status)
+	requireLoginIdentityCleared(t, reloadTestUser(t, db, member.Id), member.AccessToken)
 	require.EqualValues(t, 250, quotaOf(t, db, member.Id))
 	require.EqualValues(t, 1000, quotaOf(t, db, owner.Id))
 	// 之后的清算把剩下的 250 归到主用户，一分不多一分不少。
@@ -94,7 +122,7 @@ func TestDeleteOwnerRequiresNoSubUsersLeft(t *testing.T) {
 	active := addTestUser(t, db, 2, "active", childOf(owner.Id))
 	paused := addTestUser(t, db, 3, "paused", childOf(owner.Id), func(u *User) { u.Status = common.UserStatusDisabled })
 	addTestUser(t, db, 4, "gone", childOf(owner.Id), func(u *User) { u.Status = common.UserStatusDeleted })
-	solo := addTestUser(t, db, 10, "solo")
+	solo := addTestUser(t, db, 10, "solo", withLoginIdentity)
 	before := allUserRows(t, db)
 
 	require.ErrorIs(t, DeleteUserById(owner.Id), ErrUserHasSubUsers)
@@ -110,8 +138,13 @@ func TestDeleteOwnerRequiresNoSubUsersLeft(t *testing.T) {
 	require.Equal(t, common.UserStatusDeleted, reloadTestUser(t, db, owner.Id).Status)
 
 	// 没有子用户的账号照常删除；不存在的账号不报错（与原来一样，UPDATE 改不到行）。
+	// 主用户的删除与原来一样只改用户名和状态，邮箱、密码这些不动。
 	require.NoError(t, DeleteUserById(solo.Id))
-	require.Equal(t, common.UserStatusDeleted, reloadTestUser(t, db, solo.Id).Status)
+	deleted := reloadTestUser(t, db, solo.Id)
+	require.Equal(t, common.UserStatusDeleted, deleted.Status)
+	require.Contains(t, deleted.Username, "deleted_")
+	deleted.Username, deleted.Status = solo.Username, solo.Status
+	require.Equal(t, *solo, deleted)
 	require.NoError(t, DeleteUserById(999))
 	require.Error(t, DeleteUserById(0))
 }
@@ -119,11 +152,12 @@ func TestDeleteOwnerRequiresNoSubUsersLeft(t *testing.T) {
 // 主用户的行不存在的子用户（只可能来自直接改库）：可以删除，余额没有地方可退，留在原处。
 func TestDeleteOrphanSubUser(t *testing.T) {
 	db := newTransferTestDB(t)
-	orphan := addTestUser(t, db, 2, "orphan", childOf(999), withQuota(70))
+	orphan := addTestUser(t, db, 2, "orphan", childOf(999), withQuota(70), withLoginIdentity)
 	require.NoError(t, DeleteUserById(orphan.Id))
 	row := reloadTestUser(t, db, orphan.Id)
 	require.Equal(t, common.UserStatusDeleted, row.Status)
 	require.EqualValues(t, 70, row.Quota)
+	requireLoginIdentityCleared(t, row, orphan.AccessToken)
 	var count int64
 	require.NoError(t, db.Model(&SubUserTransfer{}).Count(&count).Error)
 	require.Zero(t, count)

@@ -331,16 +331,23 @@ func (user *User) Delete() error {
 	username := fmt.Sprintf("deleted_%s", helper.GetUUID())
 	var balancesMoved []int
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		if guardSubUsers {
-			var err error
-			if balancesMoved, err = prepareUserDeletion(tx, user.Id); err != nil {
-				return err
-			}
-		}
-		return tx.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]interface{}{
+		updates := map[string]interface{}{
 			"username": username,
 			"status":   common.UserStatusDeleted,
-		}).Error
+		}
+		if guardSubUsers {
+			moved, subUser, err := prepareUserDeletion(tx, user.Id)
+			if err != nil {
+				return err
+			}
+			balancesMoved = moved
+			if subUser {
+				// 子用户不管是谁删的（管理员从这里，主用户从 DeleteSubUser），都同样清掉登录信息。
+				updates = deletedSubUserColumns()
+				username = updates["username"].(string)
+			}
+		}
+		return tx.Model(&User{}).Where("id = ?", user.Id).Updates(updates).Error
 	})
 	// 写库报错时也清缓存：报错不一定代表没有写进去。
 	InvalidateUserEnabledCache(user.Id)

@@ -344,39 +344,140 @@ func settleOneSubUser(tx *gorm.DB, parentId int, id int, closing bool) (bool, er
 	return true, nil
 }
 
-// prepareUserDeletion 在删除一个账号的事务里、改掉它的用户名和状态之前调用。返回余额被动过的账号 id。
+// prepareUserDeletion 在删除一个账号的事务里、改掉它的用户名和状态之前调用。
+// 返回余额被动过的账号 id，以及这个账号是不是子用户（子用户删除时要另外清掉登录信息，
+// 见 deletedSubUserColumns）。
 //
 //   - 主用户：名下还有没有删除的子用户时拒绝（ErrUserHasSubUsers）。
 //   - 子用户：把它剩下的余额归到主用户（正的收回，负的记为主用户的欠款）。放在改名之前做，
 //     流水里记下的才是它原来的用户名；和删除在同一个事务里，不会出现删掉了而余额没有回去的情况。
 //     删除之后才到账的结算和退款由定时清算处理。
-func prepareUserDeletion(tx *gorm.DB, userId int) ([]int, error) {
+func prepareUserDeletion(tx *gorm.DB, userId int) (moved []int, subUser bool, err error) {
 	var target User
 	if err := tx.Where("id = ?", userId).Limit(1).Find(&target).Error; err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if target.Id == 0 {
 		// 没有这个账号：后面的 UPDATE 改不到任何行。
-		return nil, nil
+		return nil, false, nil
 	}
 	if target.ParentId == 0 {
-		return nil, ensureNoSubUsersLeft(tx, userId)
+		return nil, false, ensureNoSubUsersLeft(tx, userId)
 	}
 	// 先锁主用户行，再锁子用户行，与划拨、回收的加锁顺序相同。
 	var owner User
 	if err := forUpdate(tx).Where("id = ?", target.ParentId).Limit(1).Find(&owner).Error; err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	if owner.Id == 0 {
 		// 主用户的行不存在（只可能来自直接改库）：余额没有地方可退，留在原处；删除照常进行。
 		// 不提前返回的话，下面的清算会因为找不到主用户而报错，这个账号就删不掉了。
-		return nil, nil
+		return nil, true, nil
 	}
-	moved, err := settleOneSubUser(tx, target.ParentId, userId, true)
-	if err != nil || !moved {
+	settled, err := settleOneSubUser(tx, target.ParentId, userId, true)
+	if err != nil || !settled {
+		return nil, true, err
+	}
+	return []int{target.ParentId, userId}, true, nil
+}
+
+// deletedSubUserColumns 是删除一个子用户时写进它那一行的内容。
+//
+// 和现有的删除一样是状态层面的：行留在库里，用户名改掉、状态改成已删除。行不能直接删：
+// 删除时还没有结算的扣费（进行中的请求、批量更新里还没落库的部分）、日志和流水的归属、
+// 异步任务失败后的退款都是按用户 id 找这一行的。
+//
+// 另外清掉能用来登录的东西，只留 id、余额、归属这些记账用的字段：
+//   - 密码清空（空的哈希对不上任何密码）；
+//   - access token 换成一个新的随机值而不是清空：这一列有唯一索引，新的值谁也不知道；
+//   - 邮箱和第三方登录的账号 id 清空，被删成员的邮箱可以重新注册。
+func deletedSubUserColumns() map[string]interface{} {
+	return map[string]interface{}{
+		"username":     fmt.Sprintf("deleted_%s", helper.GetUUID()),
+		"status":       common.UserStatusDeleted,
+		"password":     "",
+		"access_token": helper.GetUUID(),
+		"email":        "",
+		"github_id":    "",
+		"google_id":    "",
+	}
+}
+
+// SubUserDeleteResult 是主用户删除一个子用户的结果。
+type SubUserDeleteResult struct {
+	// Member 是删除之前的子用户：用户名和余额都是删除之前的。
+	Member *SubUserView `json:"member"`
+	// OwnerQuota 是主用户在删除之后的余额。
+	OwnerQuota int64 `json:"owner_quota"`
+	// Returned 是随删除归到主用户的额度：正数是收回的余额，负数是替它补上的欠款，0 是没有动余额。
+	Returned int64 `json:"returned"`
+}
+
+// DeleteSubUser 删除主用户名下的一个子用户。
+//
+// 在一个事务里：剩下的余额归到主用户（正的收回，负的记为主用户的欠款，写流水），
+// 再改名、改状态、清掉登录信息（deletedSubUserColumns）。席位随之空出。
+// 它的 API key、控制台和登录立即失效；历史日志和流水保留，主用户仍然可以查。
+func DeleteSubUser(parentId int, id int) (*SubUserDeleteResult, error) {
+	if !subUserSchemaReady() {
+		return nil, ErrSubUserNotReady
+	}
+	result := &SubUserDeleteResult{}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		// 锁的顺序与创建、划拨、回收相同：先主用户，再子用户。
+		owner, err := lockSubUserOwner(tx, parentId)
+		if err != nil {
+			return err
+		}
+		// 不是自己名下的、已经删除的，到这里就是“找不到”。
+		child, err := lockOwnedSubUser(tx, parentId, id)
+		if err != nil {
+			return err
+		}
+		result.Member = &SubUserView{
+			Id: child.Id, Username: child.Username, DisplayName: child.DisplayName, Email: child.Email,
+			Status: child.Status, Quota: child.Quota, UsedQuota: child.UsedQuota, RequestCount: child.RequestCount,
+		}
+		// 余额先归到主用户，再改名：流水里记下的是它原来的用户名。
+		// 余额在读出之后被别的请求改了的话这一步不动它（见 settleOneSubUser），删除照常进行，
+		// 留在行上的余额由之后的清算归到主用户。
+		if _, err := settleOneSubUser(tx, parentId, id, true); err != nil {
+			return err
+		}
+		// 主用户的行一直被这个事务锁着：前后的差就是这次归过来的额度。
+		var ownerQuota int64
+		if err := tx.Model(&User{}).Where("id = ?", parentId).Select("quota").Scan(&ownerQuota).Error; err != nil {
+			return err
+		}
+		result.OwnerQuota = ownerQuota
+		result.Returned = ownerQuota - owner.Quota
+		// 归属条件在 UPDATE 自己的 WHERE 里。
+		updated := ownedSubUsers(tx, parentId).Where("id = ?", id).Updates(deletedSubUserColumns())
+		if updated.Error != nil {
+			return updated.Error
+		}
+		if updated.RowsAffected != 1 {
+			return ErrSubUserNotFound
+		}
+		return nil
+	})
+	// 写库报错时也清缓存：报错不一定代表没有写进去。
+	InvalidateUserEnabledCache(id)
+	if err != nil {
 		return nil, err
 	}
-	return []int{target.ParentId, userId}, nil
+	refreshQuotaCaches(parentId, id)
+	member := result.Member
+	switch {
+	case result.Returned > 0:
+		RecordLog(parentId, LogTypeManage, fmt.Sprintf("Removed member %s (id %d), %s returned to balance", member.Username, member.Id, common.LogQuota(result.Returned)))
+	case result.Returned < 0:
+		RecordLog(parentId, LogTypeManage, fmt.Sprintf("Removed member %s (id %d), %s charged for its overdraft", member.Username, member.Id, common.LogQuota(-result.Returned)))
+	default:
+		RecordLog(parentId, LogTypeManage, fmt.Sprintf("Removed member %s (id %d)", member.Username, member.Id))
+	}
+	RecordLog(member.Id, LogTypeSystem, "Account removed by the team owner")
+	return result, nil
 }
 
 // subUserClawback 是退款时从一个子用户的余额里扣回的额度。

@@ -173,7 +173,10 @@ type manageSubUserRequest struct {
 	Action string `json:"action"`
 }
 
-// ManageSubUser 启用或禁用子用户。
+// ManageSubUser 启用、禁用或删除子用户。
+//
+// 启用和禁用返回操作之后的子用户；删除返回删除之前的子用户、随删除归到主用户的额度
+// 和主用户之后的余额（model.SubUserDeleteResult）。
 func ManageSubUser(c *gin.Context) {
 	var request manageSubUserRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
@@ -186,6 +189,14 @@ func ManageSubUser(c *gin.Context) {
 		status = common.UserStatusEnabled
 	case "disable":
 		status = common.UserStatusDisabled
+	case "delete":
+		result, err := model.DeleteSubUser(c.GetInt("id"), request.Id)
+		if err != nil {
+			subUserFail(c, err)
+			return
+		}
+		subUserSuccess(c, result)
+		return
 	default:
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,

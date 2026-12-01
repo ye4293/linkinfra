@@ -106,7 +106,9 @@ try:
     reset = server.call("PUT", "/api/sub-user/", owner, {"id": alice_id, "password": "alice-new-pass"})
     check(reset.ok, "重置 alice 的密码", reset)
     check(not server.call("GET", "/api/user/self", alice_token).ok, "重置密码后旧的控制台登录失效")
-    check(not server.login("alice", "alice-pass-1").ok and server.login("alice", "alice-new-pass").ok, "只有新密码能登录")
+    alice_new_login = server.login("alice", "alice-new-pass")
+    check(not server.login("alice", "alice-pass-1").ok and alice_new_login.ok, "只有新密码能登录")
+    alice_new_token = alice_new_login.data["access_token"]
     check(server.call("GET", "/v1/models", api_key).status == 200, "重置密码不影响 API key")
 
     print("== 主用户被禁用")
@@ -160,12 +162,43 @@ try:
     check(query(RUN, "SELECT quota FROM users WHERE id = ?", (carol_id,))[0]["quota"] == 0, "打开成员列表后 carol 的欠款被清算")
     check(query(RUN, "SELECT quota FROM users WHERE id = ?", (owner_id,))[0]["quota"] == 7 * DOLLAR, "欠款记到 owner 头上")
 
+    print("== 主用户删除成员")
+    HALF = DOLLAR // 2
+    check(server.call("POST", "/api/sub-user/quota", owner, {"id": carol_id, "action": "allocate", "quota": 3 * HALF}).ok, "给 carol 划拨 1.5 美元")
+    carol_login = server.login("carol", "carol-pass-1").data
+    carol_token = carol_login["access_token"]
+    carol_key = "sk-" + server.call("POST", "/api/token/", carol_token, {"name": "carol-key", "expired_time": -1, "unlimited_quota": True}).data["key"]
+    check(server.call("GET", "/v1/models", carol_key).status == 200, "carol 的 API key 可用")
+    check(server.call("POST", "/api/sub-user/manage", alice_new_token, {"id": carol_id, "action": "delete"}).status == 403, "成员不能删除别的成员")
+    removed = server.call("POST", "/api/sub-user/manage", owner, {"id": carol_id, "action": "delete"})
+    check(removed.ok and removed.data["returned"] == 3 * HALF and removed.data["owner_quota"] == 7 * DOLLAR
+          and removed.data["member"]["username"] == "carol", "主用户删除 carol：1.5 美元回到主用户", removed)
+    row = query(RUN, "SELECT username, status, quota, password, email, access_token, parent_id FROM users WHERE id = ?", (carol_id,))[0]
+    check(row["status"] == 3 and row["username"].startswith("deleted_") and row["quota"] == 0 and row["parent_id"] == owner_id,
+          "库里：行还在，状态是已删除，余额为 0，归属不变", {k: row[k] for k in ("username", "status", "quota", "parent_id")})
+    check(row["password"] == "" and row["email"] == "" and len(row["access_token"]) == 32 and row["access_token"] != carol_token,
+          "库里：密码和邮箱清掉了，access token 换成了新的")
+    check(not server.login("carol", "carol-pass-1").ok, "删除后 carol 不能登录")
+    check(not server.call("GET", "/api/user/self", carol_token).ok, "删除后 carol 的控制台登录失效")
+    check(server.call("GET", "/v1/models", carol_key).status == 403, "删除后 carol 的 API key 立即被拒")
+    listed = server.call("GET", "/api/sub-user/", owner).data
+    check([m["username"] for m in listed["list"]] == ["alice"] and listed["summary"]["seats_used"] == 1, "列表里只剩 alice，席位空出", listed["summary"])
+    newest = server.call("GET", "/api/sub-user/transfers", owner).data["list"][0]
+    check((newest["username"], newest["type"], newest["quota"]) == ("carol", 3, 3 * HALF), "流水里记着从已删除的 carol 收回 1.5 美元", newest)
+    again = server.call("POST", "/api/sub-user/manage", owner, {"id": carol_id, "action": "delete"})
+    check(not again.ok and again.message == "Member not found.", "已经删除的不能再删", again)
+    check(server.call("GET", "/api/sub-user/logs?user_id=%d" % carol_id, owner).ok, "主用户仍然可以查已删除成员的日志")
+    recreated = server.call("POST", "/api/sub-user/", owner, {"username": "carol", "password": "carol-pass-2"})
+    check(recreated.ok and recreated.data["id"] != carol_id and recreated.data["quota"] == 0, "同一个用户名可以再建，是一个新的账号", recreated)
+    check(not server.login("carol", "carol-pass-1").ok and server.login("carol", "carol-pass-2").ok, "旧密码登不上新账号")
+    check(server.call("GET", "/api/user/self", owner).data["sub_user_seats_used"] == 2, "个人资料里已用的席位是 2")
+
     print("== 最后核对")
     family = query(RUN, "SELECT COALESCE(SUM(quota), 0) AS total FROM users WHERE id = ? OR parent_id = ?", (owner_id, owner_id))[0]["total"]
     check(family == 7 * DOLLAR, "一家的余额合计是 10 - 3 = 7 美元", family)
     ledger = query(RUN, "SELECT type, COUNT(*) AS n, SUM(quota) AS total FROM sub_user_transfers WHERE parent_id = ? GROUP BY type ORDER BY type", (owner_id,))
-    check(ledger == [{"type": 1, "n": 2, "total": 3 * DOLLAR}, {"type": 2, "n": 1, "total": 2 * DOLLAR},
-                     {"type": 3, "n": 1, "total": DOLLAR}, {"type": 4, "n": 1, "total": 3 * DOLLAR}], "流水按类型的合计正确", ledger)
+    check(ledger == [{"type": 1, "n": 3, "total": 9 * HALF}, {"type": 2, "n": 1, "total": 2 * DOLLAR},
+                     {"type": 3, "n": 2, "total": 5 * HALF}, {"type": 4, "n": 1, "total": 3 * DOLLAR}], "流水按类型的合计正确", ledger)
 finally:
     server.stop()
 
