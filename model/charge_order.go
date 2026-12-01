@@ -49,20 +49,39 @@ var StatusMap = map[string]int{
 	"fraud":   7, //欺诈
 }
 
+// chargeOrderPageSizeMax 是套餐订单列表每页最多返回的条数。
+const chargeOrderPageSizeMax = 100
+
+// ChargeOrderPage 返回套餐订单列表实际生效的页码和每页条数：页码至少是 1；每页条数没有给（或者不是正数）
+// 时是 10，最多 chargeOrderPageSizeMax。接口把它们放进响应里，调用方按响应里的每页条数翻页才不会漏。
+func ChargeOrderPage(page int, pageSize int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 10
+	}
+	if pageSize > chargeOrderPageSizeMax {
+		pageSize = chargeOrderPageSizeMax
+	}
+	return page, pageSize
+}
+
+// GetUserChargeOrdersAndCount 按条件分页返回套餐订单，新的在前。conditions 认三个键：
+// user_id、app_order_id、status，没有给的不作为条件。
+//
+// 条件必须累积在同一个查询上。原来的写法是对每个条件调一次 DB.Where(...) 而没有接住返回值，
+// 找的键名（userId、appOrderId）和调用方给的（user_id、app_order_id）也对不上，条件一个都没有进查询：
+// 任何登录的账号都能列出全站所有用户的订单。每页的条数原来也没有上限，传负数就是不分页。
 func GetUserChargeOrdersAndCount(conditions map[string]interface{}, page int, pageSize int) (chargeOrders []*ChargeOrder, total int64, err error) {
-	var chargeOrder ChargeOrder
-	for k, v := range conditions {
-		if k == "userId" {
-			DB.Where("user_id = ?", v)
-		}
-		if k == "appOrderId" {
-			DB.Where("app_order_id = ?", v)
-		}
-		if k == "status" {
-			DB.Where("status = ?", v)
+	page, pageSize = ChargeOrderPage(page, pageSize)
+	query := DB.Model(&ChargeOrder{})
+	for _, column := range []string{"user_id", "app_order_id", "status"} {
+		if value, ok := conditions[column]; ok {
+			query = query.Where(column+" = ?", value)
 		}
 	}
-	err = DB.Model(&chargeOrder).Count(&total).Error
+	err = query.Session(&gorm.Session{}).Count(&total).Error
 	if err != nil {
 		return nil, 0, err
 	}
@@ -70,7 +89,7 @@ func GetUserChargeOrdersAndCount(conditions map[string]interface{}, page int, pa
 	offset := (page - 1) * pageSize
 
 	// 然后获取满足条件的订单数据
-	err = DB.Model(&chargeOrder).Limit(pageSize).Offset(offset).Find(&chargeOrders).Error
+	err = query.Session(&gorm.Session{}).Order("id desc").Limit(pageSize).Offset(offset).Find(&chargeOrders).Error
 	if err != nil {
 		return nil, total, err
 	}

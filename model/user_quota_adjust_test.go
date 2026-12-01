@@ -1,6 +1,7 @@
 package model
 
 import (
+	"math"
 	"testing"
 
 	"github.com/songquanpeng/one-api/common/redistest"
@@ -32,6 +33,10 @@ func TestAdjustUserQuota(t *testing.T) {
 		{"余额是负的：可以加", -80, 100, -80, 20},
 		{"余额是负的：加得比欠的少也可以", -80, 50, -80, -30},
 		{"差额是 0：不动", 1000, 0, 1000, 1000},
+		// int64 的最小值取负会溢出：照样是“扣到 0 为止”，不会把余额扣成一个很大的负数。
+		{"扣减的数是 int64 的最小值", 1000, math.MinInt64, 1000, 0},
+		{"扣减的数是 int64 的最小值，余额是负的", -80, math.MinInt64, -80, -80},
+		{"扣减的数接近 int64 的最小值", 1000, -math.MaxInt64, 1000, 0},
 	}
 	for _, tc := range cases {
 		require.NoError(t, db.Model(&User{}).Where("id = ?", user.Id).Update("quota", tc.start).Error, tc.name)

@@ -409,14 +409,23 @@ func OnUserGroupChanged(userId int, group string) {
 	syncSubUserGroupColumn(userId, group)
 }
 
-// SetUserSubUserSeats 设置管理员给一个主用户单独指定的席位数，SubUserSeatsFollowTier（-1）表示改回按等级取。
-// 只写这一列。0 也能写进去：GORM 按结构体更新时会跳过零值，所以不能和用户的其他字段一起写。
-func SetUserSubUserSeats(userId int, seats int) error {
+// ValidateUserSubUserSeats 检查一个席位数能不能写给账号：范围对不对，表结构是否就绪。不写库。
+// 管理员保存用户时先用它检查，其他字段保存成功之后再写席位（SetUserSubUserSeats）。
+func ValidateUserSubUserSeats(seats int) error {
 	if seats < SubUserSeatsFollowTier || seats > SubUserSeatsMax {
 		return newSubUserError("sub_user_seats must be between %d and %d.", SubUserSeatsFollowTier, SubUserSeatsMax)
 	}
 	if !subUserSchemaReady() {
 		return ErrSubUserNotReady
+	}
+	return nil
+}
+
+// SetUserSubUserSeats 设置管理员给一个主用户单独指定的席位数，SubUserSeatsFollowTier（-1）表示改回按等级取。
+// 只写这一列。0 也能写进去：GORM 按结构体更新时会跳过零值，所以不能和用户的其他字段一起写。
+func SetUserSubUserSeats(userId int, seats int) error {
+	if err := ValidateUserSubUserSeats(seats); err != nil {
+		return err
 	}
 	var user User
 	if err := DB.Where("id = ?", userId).First(&user).Error; err != nil {
@@ -564,6 +573,12 @@ func lockSubUserOwner(tx *gorm.DB, parentId int) (*User, error) {
 		return nil, ErrSubUserOwnerUnavailable
 	}
 	return &owner, nil
+}
+
+// NormalizeSubUserUsername 检查一个用户名能不能给子用户用，返回去掉首尾空白之后的用户名（规则见下）。
+// 创建子用户、子用户自己改用户名时都用它。
+func NormalizeSubUserUsername(raw string) (string, error) {
+	return normalizeSubUserUsername(raw)
 }
 
 func normalizeSubUserUsername(raw string) (string, error) {

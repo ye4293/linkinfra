@@ -607,8 +607,9 @@ func UpdateUser(c *gin.Context) {
 		updatedUser.AccessToken = ""
 	}
 	if seatsChanged {
-		// 先写席位：它校验不过或者写不进去时，这次保存的其他字段也不生效。
-		if err := model.SetUserSubUserSeats(originUser.Id, submittedSeats); err != nil {
+		// 先检查席位：检查不过时，这次保存的其他字段也不生效。写入放在其他字段保存成功之后（见下）：
+		// 先写席位的话，后面的保存失败时（例如用户名重复）接口报的是失败，席位却已经改掉了。
+		if err := model.ValidateUserSubUserSeats(submittedSeats); err != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"message": err.Error(),
@@ -645,6 +646,21 @@ func UpdateUser(c *gin.Context) {
 	// （原来提交 0 时余额没有变，日志却写着“改成了 $0”）。
 	if updatedUser.Quota != 0 && originUser.Quota != updatedUser.Quota {
 		model.RecordLog(originUser.Id, model.LogTypeManage, fmt.Sprintf("Admin changed user quota from %s to %s", common.LogQuota(originUser.Quota), common.LogQuota(updatedUser.Quota)))
+	}
+	if seatsChanged {
+		if err := model.SetUserSubUserSeats(originUser.Id, submittedSeats); err != nil {
+			logger.Error(c.Request.Context(), "failed to update sub-user seats: "+err.Error())
+			message := "The other changes were saved, but the team seats could not be updated. Please reload and try again."
+			if deltaSubmitted {
+				// 余额的差额排在席位之后，这时还没有动：说清楚，免得重新加载之后以为它已经加过了。
+				message = "The other changes were saved, but the team seats could not be updated and the balance was not adjusted. Please reload and try again."
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": message,
+			})
+			return
+		}
 	}
 	if deltaSubmitted {
 		// 按差额改余额：不覆盖这期间发生的充值、扣费和划拨；扣减最多扣到 0。
@@ -717,7 +733,26 @@ func UpdateSelf(c *gin.Context) {
 		cleanUser.Password = ""
 	}
 	updatePassword := user.Password != ""
-	if err := cleanUser.Update(updatePassword); err != nil {
+	update := cleanUser.Update
+	// 子用户（鉴权中间件把所属主用户的 id 放在上下文的 parent_id 里，主用户是 0）。
+	if c.GetInt("parent_id") != 0 {
+		if user.Username != "" && user.Username != c.GetString("username") {
+			// 改用户名时，新的用户名要符合创建子用户时的规则，主要是不能带 @：登录时用户名和邮箱填在
+			// 同一个输入框里，先按用户名查，用户名长得像别人的邮箱的话，那个人就不能用邮箱登录了。
+			username, err := model.NormalizeSubUserUsername(user.Username)
+			if err != nil {
+				c.JSON(http.StatusOK, gin.H{
+					"success": false,
+					"message": err.Error(),
+				})
+				return
+			}
+			cleanUser.Username = username
+		}
+		// 只在它还没有被主用户删除时才写（删除可能正好发生在鉴权之后）。
+		update = cleanUser.UpdateUnlessRemoved
+	}
+	if err := update(updatePassword); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),

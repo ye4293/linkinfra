@@ -366,6 +366,27 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	return quota
 }
 
+// SumUserUsedQuota 返回一个用户在筛选条件下消费的额度合计（只算消费日志）。用户查自己的合计时用它。
+//
+// 按 user_id 统计。SumUsedQuota 按用户名统计，是给管理员按名字筛选用的：日志里的用户名是写日志时的快照，
+// 用户名被别的账号再用之后，按它统计出来的是两个账号的合计。
+func SumUserUsedQuota(userId int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, channel int) (quota int64) {
+	tx := LOG_DB.Table("logs").Select("COALESCE(SUM(quota),0)").Where("user_id = ?", userId)
+	// 时间范围转 id 范围
+	tx = applyLogIdRange(tx, startTimestamp, endTimestamp)
+	if tokenName != "" {
+		tx = tx.Where("token_name = ?", tokenName)
+	}
+	if modelName != "" {
+		tx = tx.Where("model_name = ?", modelName)
+	}
+	if channel != 0 {
+		tx = tx.Where("channel_id = ?", channel)
+	}
+	tx.Where("type = ?", LogTypeConsume).Scan(&quota)
+	return quota
+}
+
 func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {
 	tx := LOG_DB.Table("logs").Select("COALESCE(SUM(prompt_tokens),0) + COALESCE(SUM(completion_tokens),0)")
 	// 时间范围转 id 范围

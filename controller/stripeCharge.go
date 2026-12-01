@@ -84,6 +84,8 @@ func GetUserChargeOrders(c *gin.Context) {
 	}
 	pagesize, _ := strconv.Atoi(c.Query("pagesize"))
 	status, _ := strconv.Atoi(c.Query("status"))
+	// 响应里带的是实际生效的页码和每页条数（每页最多 100 条），不是请求里的原值。
+	page, pagesize = model.ChargeOrderPage(page, pagesize)
 	currentPage := page
 	userId := c.GetInt("id")
 	myRole := c.GetInt("role")

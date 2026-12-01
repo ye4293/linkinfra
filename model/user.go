@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/songquanpeng/one-api/common"
@@ -324,6 +325,11 @@ func (user *User) Update(updatePassword bool) error {
 // 清算时再归主用户一次（凭空多出一笔）。条件放在 UPDATE 自己的 WHERE 里，这个窗口就不存在了：
 // 删除先提交，这条 UPDATE 一行也改不到；这条 UPDATE 先执行，删除照常在它之后进行。
 func (user *User) UpdateUnlessRemoved(updatePassword bool) error {
+	if user.Id == 0 {
+		// 主键是零值时 GORM 不把它放进条件里，而下面那个“没有删除”的条件又让“没有条件的 UPDATE”
+		// 的保护不起作用：这条语句会改到所有没有删除的用户。现在的调用方都带着 id，这里是兜底。
+		return errors.New("id is required")
+	}
 	var err error
 	if updatePassword {
 		user.Password, err = common.Password2Hash(user.Password)
@@ -368,6 +374,10 @@ var ErrUserQuotaBusy = errors.New("the balance kept changing while it was being 
 // 扣减（delta 为负）最多扣到 0，余额本来就不大于 0 时不扣：与后台“余额不能低于 0”的约定、
 // 退款扣回的规则一致。实际改动的数额是 after - before，可能比 delta 小。
 func AdjustUserQuota(userId int, delta int64) (before int64, after int64, err error) {
+	if delta == math.MinInt64 {
+		// 这个数取负会溢出（结果仍然是它自己），下面“最多扣到 0”的比较就不成立了。
+		delta = -math.MaxInt64
+	}
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		// 有行锁的数据库上第一次就成功。SQLite 没有行锁，余额可能在读出之后被别的请求扣掉一部分，
 		// 这时带条件的 UPDATE 改不到行，按新的余额重算一次。

@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
@@ -195,19 +194,13 @@ func GetModelMetricsTimeSeries(c *gin.Context) {
 	})
 }
 
-// isRequestFromAdmin 检查请求是否来自管理员（非中间件强制，而是可选检测）
-// 同时检查 gin context（API token 认证）和 session（Web 登录认证）
+// isRequestFromAdmin 检查请求是否来自管理员（非中间件强制，而是可选检测）。
+//
+// 只认可选认证中间件（TryUserAuth）写进上下文的角色：它是按库里当前的状态和角色得出的，access token 和
+// cookie 会话两种登录都认。原来在上下文里没有角色时还会去读会话里登录时存下的角色：被禁用、被删除或者
+// 被降级的前管理员带着旧的 cookie，仍然拿得到只给管理员看的渠道明细。
 func isRequestFromAdmin(c *gin.Context) bool {
-	// 1. 先检查 gin context（通过 API token 认证的请求）
 	if role, exists := c.Get("role"); exists {
-		if roleInt, ok := role.(int); ok {
-			return roleInt >= common.RoleAdminUser
-		}
-	}
-	// 2. 再检查 session（通过 Web 登录的请求）
-	session := sessions.Default(c)
-	role := session.Get("role")
-	if role != nil {
 		if roleInt, ok := role.(int); ok {
 			return roleInt >= common.RoleAdminUser
 		}
