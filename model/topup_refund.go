@@ -78,14 +78,26 @@ type TopUpRefundResult struct {
 }
 
 // topUpGrantedQuota 返回一笔已完成的充值订单入账时加的额度，以及它是不是真实支付。
-// 与 completeTopUpOrder 的算法对应：
-//   - Stripe 回调入账的订单：money 是扣手续费后的净额，额度按它折算，计入累计充值、发返现；
-//   - 管理员补单的订单（other 不为空）：额度按 amount 折算，不计入累计充值、没有返现。
+// 订单上没有存入账的额度，要按入账时的算法重新算。入账的算法变过（见 completeTopUpOrder 的历史）：
+//
+//   - 管理员补单的订单（other 不为空）：按 amount 折算，不计入累计充值、没有返现；
+//   - 2026-08-20 起 Stripe 回调入账的订单：money 是扣手续费后的净额（结算货币），按它折算；
+//   - 更早的 Stripe 订单：按 amount 折算，money 里是 Checkout 的实付总额。它用的是展示币种，
+//     不一定是美元（日元的订单 money 是一千多），用了优惠码时又比 amount 小。
+//
+// 后两种靠收据链接区分：这一列是改成按净额入账之后才有的，只有净额入账的路径会写它。
+// 没有收据链接的订单分不清是哪一种（净额入账时 Stripe 也可能没给收据），取两种算法里小的那个：
+// 算多了会把这笔订单之外的余额扣走，算少了只是少扣，可以人工补。
 func topUpGrantedQuota(topUp *TopUp) (quota int64, realPayment bool) {
+	byAmount := AmountToQuota(float64(topUp.Amount))
 	if topUp.Other != "" {
-		return AmountToQuota(float64(topUp.Amount)), false
+		return byAmount, false
 	}
-	return AmountToQuota(topUp.Money), true
+	byMoney := AmountToQuota(topUp.Money)
+	if topUp.ReceiptUrl != "" || byMoney < byAmount {
+		return byMoney, true
+	}
+	return byAmount, true
 }
 
 // RefundTopUpOrder 处理一笔 Checkout 充值的退款：chargeAmount 是 Stripe 这笔扣款的总额，

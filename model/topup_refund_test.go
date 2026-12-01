@@ -717,6 +717,105 @@ func TestRefundTopUpOrderManualCompletion(t *testing.T) {
 	require.NotEmpty(t, order.Other, "补单的记录还在")
 }
 
+// 入账的额度是按订单上的字段重新算的，而入账的算法变过：2026-08-20 之前的 Stripe 订单按订单金额入账，
+// money 里是 Checkout 的实付总额（展示币种，不一定是美元）；之后按净额入账，money 是净额。
+// 重算出来的数不能比当初实际加的多：多出来的会从这笔订单之外的余额里扣走。
+func TestRefundTopUpOrderCompletedByOlderVersions(t *testing.T) {
+	db := newTopUpRefundTestDB(t)
+	const other = 20000000
+	payer := addTestUser(t, db, 1, "payer", withQuota(other))
+	// oldOrder 造一笔旧版本入账的订单：走现在还留着的“按订单金额入账”的路径，再把 money 和币种
+	// 改成旧版本的回调会写的值（Checkout 的实付总额）。返回入账的额度（从余额的变化里量出来的）。
+	oldOrder := func(tradeNo string, money float64, currency string) int64 {
+		t.Helper()
+		before := quotaOf(t, db, payer.Id)
+		require.NoError(t, CreateStripeTopUp(payer.Id, 10, tradeNo))
+		require.NoError(t, CompleteStripeTopUp(tradeNo))
+		require.NoError(t, db.Model(&TopUp{}).Where("trade_no = ?", tradeNo).
+			Updates(map[string]interface{}{"money": money, "currency": currency}).Error)
+		require.Empty(t, topUpOf(t, db, tradeNo).ReceiptUrl, "旧订单没有收据链接")
+		return quotaOf(t, db, payer.Id) - before
+	}
+
+	// 日元付的旧订单：money 是 1500（日元），入账的是 10 美元的额度。全额退款只扣回这 10 美元的额度，
+	// 账上别的余额一分不动（按 money 重算的话是 1500 美元的额度，会把余额扣光）。
+	granted := oldOrder("ref_old_jpy", 1500, "JPY")
+	require.EqualValues(t, 5000000, granted)
+	result, err := RefundTopUpOrder("ref_old_jpy", 1500, 1500)
+	require.NoError(t, err)
+	require.Equal(t, TopUpRefundResult{
+		TradeNo: "ref_old_jpy", UserId: payer.Id, Applied: true, Full: true, QuotaDue: granted, QuotaRevoked: granted,
+	}, *result)
+	user := reloadTestUser(t, db, payer.Id)
+	require.EqualValues(t, other, user.Quota, "这笔订单之外的余额没有动")
+	require.Zero(t, user.TopupQuota)
+	require.EqualValues(t, granted, refundProgress(t, db, "ref_old_jpy").QuotaGranted)
+
+	// 用了优惠码的旧订单：实付 8 美元，入账的是 10 美元的额度。分不清它是不是净额入账的，
+	// 按小的算：退一半时扣回 4 美元的一半。比当初加的少，不会多。
+	granted = oldOrder("ref_old_promo", 8, "USD")
+	require.EqualValues(t, 5000000, granted)
+	result, err = RefundTopUpOrder("ref_old_promo", 800, 400)
+	require.NoError(t, err)
+	require.EqualValues(t, 2000000, result.QuotaRevoked)
+	require.LessOrEqual(t, result.QuotaRevoked, granted/2)
+	require.EqualValues(t, other+granted-2000000, quotaOf(t, db, payer.Id))
+	require.NoError(t, db.Model(&User{}).Where("id = ?", payer.Id).Updates(map[string]interface{}{"quota": other, "topup_quota": 0}).Error)
+
+	// 净额入账、带收据链接的订单：money 就是入账的依据，比订单金额大（加了税）也照它算，分毫不差。
+	granted = payByCheckout(t, db, payer.Id, "ref_net_tax", 10, 1162)
+	require.EqualValues(t, 5810000, granted)
+	result, err = RefundTopUpOrder("ref_net_tax", 1200, 1200)
+	require.NoError(t, err)
+	require.EqualValues(t, granted, result.QuotaRevoked)
+	require.EqualValues(t, other, quotaOf(t, db, payer.Id))
+
+	// 净额入账、Stripe 没有给收据链接：净额比订单金额小（通常的情况）时照净额算，分毫不差……
+	require.NoError(t, CreateStripeTopUp(payer.Id, 10, "ref_net_no_receipt"))
+	require.NoError(t, CompleteStripeTopUpFromCheckout("ref_net_no_receipt", 970, "usd", ""))
+	require.EqualValues(t, other+4850000, quotaOf(t, db, payer.Id))
+	result, err = RefundTopUpOrder("ref_net_no_receipt", 1000, 1000)
+	require.NoError(t, err)
+	require.EqualValues(t, 4850000, result.QuotaRevoked)
+	require.EqualValues(t, other, quotaOf(t, db, payer.Id))
+	// ……净额比订单金额大时和旧订单分不清，按小的算：少扣 0.81 美元的额度，不会多扣。
+	require.NoError(t, CreateStripeTopUp(payer.Id, 10, "ref_net_no_receipt_tax"))
+	require.NoError(t, CompleteStripeTopUpFromCheckout("ref_net_no_receipt_tax", 1162, "usd", ""))
+	result, err = RefundTopUpOrder("ref_net_no_receipt_tax", 1200, 1200)
+	require.NoError(t, err)
+	require.EqualValues(t, 5000000, result.QuotaRevoked)
+	require.EqualValues(t, other+810000, quotaOf(t, db, payer.Id))
+}
+
+// 按订单上的字段重算入账的额度：每一种入账方式各自的算法。
+func TestTopUpGrantedQuota(t *testing.T) {
+	newTopUpRefundTestDB(t)
+	const receipt = "https://pay.example/receipt"
+	const manual = `{"source":"manual_complete","operator_user_id":99}`
+	cases := []struct {
+		name        string
+		order       TopUp
+		quota       int64
+		realPayment bool
+	}{
+		{"补单：按订单金额", TopUp{Amount: 10, Money: 10, Other: manual}, 5000000, false},
+		{"补单：money 比订单金额大也按订单金额", TopUp{Amount: 10, Money: 1500, Other: manual}, 5000000, false},
+		{"补单：money 比订单金额小也按订单金额", TopUp{Amount: 10, Money: 8, Other: manual}, 5000000, false},
+		{"补单：带着收据链接也按订单金额", TopUp{Amount: 10, Money: 9.7, Other: manual, ReceiptUrl: receipt}, 5000000, false},
+		{"净额入账，有收据链接", TopUp{Amount: 10, Money: 9.7, ReceiptUrl: receipt}, 4850000, true},
+		{"净额入账，有收据链接，净额比订单金额大", TopUp{Amount: 10, Money: 11.62, ReceiptUrl: receipt}, 5810000, true},
+		{"没有收据链接，money 等于订单金额", TopUp{Amount: 10, Money: 10}, 5000000, true},
+		{"没有收据链接，money 比订单金额大（旧订单，别的币种）", TopUp{Amount: 10, Money: 1500}, 5000000, true},
+		{"没有收据链接，money 比订单金额小（净额，或者旧订单用了优惠码）", TopUp{Amount: 10, Money: 9.7}, 4850000, true},
+		{"没有收据链接，money 是 0", TopUp{Amount: 10, Money: 0}, 0, true},
+	}
+	for _, tc := range cases {
+		quota, realPayment := topUpGrantedQuota(&tc.order)
+		require.EqualValues(t, tc.quota, quota, tc.name)
+		require.Equal(t, tc.realPayment, realPayment, tc.name)
+	}
+}
+
 // 各种不处理的情况：找不到订单、订单还没有入账、订单没有入过账、金额不合法、账号的行不在了。
 func TestRefundTopUpOrderStates(t *testing.T) {
 	db := newTopUpRefundTestDB(t)
