@@ -71,6 +71,8 @@ func setLoginSession(user *model.User, c *gin.Context) {
 	session.Set("username", user.Username)
 	session.Set("role", user.Role)
 	session.Set("status", user.Status)
+	// access token 的指纹：主用户重置子用户的密码（会换掉 access token）之后，这个会话不再有效。
+	session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(user.AccessToken))
 	err := session.Save()
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -88,6 +90,8 @@ func setupLogin(user *model.User, c *gin.Context) {
 	session.Set("username", user.Username)
 	session.Set("role", user.Role)
 	session.Set("status", user.Status)
+	// access token 的指纹：主用户重置子用户的密码（会换掉 access token）之后，这个会话不再有效。
+	session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(user.AccessToken))
 	err := session.Save()
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -352,6 +356,12 @@ func GenerateAccessToken(c *gin.Context) {
 		})
 		return
 	}
+	// 用 cookie 会话登录的用户自己换了 access token：会话里的指纹跟着换，否则子用户的这个会话
+	// 下一次请求就会被当成“密码被重置过”而失效。
+	if session := sessions.Default(c); session.Get("username") != nil {
+		session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(accessToken))
+		_ = session.Save()
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -607,7 +617,12 @@ func UpdateUser(c *gin.Context) {
 		}
 	}
 	updatePassword := updatedUser.Password != ""
-	if err := updatedUser.Update(updatePassword); err != nil {
+	// 子用户：只在它还没有被删除时才写（上面的判断看的是刚才读到的那一行，主用户的删除可能正好落在这之间）。
+	update := updatedUser.Update
+	if originUser.ParentId != 0 {
+		update = updatedUser.UpdateUnlessRemoved
+	}
+	if err := update(updatePassword); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),
@@ -927,7 +942,7 @@ func ManageUser(c *gin.Context) {
 		return
 	}
 	if user.ParentId != 0 && user.Status == common.UserStatusDeleted {
-		// 已经删除的子用户不能再启用、禁用或者升降级：删除不能撤销。
+		// 已经删除的子用户不能再启用、禁用、升降级，也不用再删一次：删除不能撤销。
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": model.ErrSubUserRemoved.Error(),
@@ -1010,7 +1025,12 @@ func ManageUser(c *gin.Context) {
 	}
 
 	// 删除已经在上面写过库；不认识的操作两项都是 0，什么也不写。
-	if err := model.UpdateUserStatusAndRole(user.Id, statusToWrite, roleToWrite); err != nil {
+	// 子用户：只在它还没有被删除时才写（主用户的删除可能正好落在上面读出它之后）。
+	write := model.UpdateUserStatusAndRole
+	if user.ParentId != 0 {
+		write = model.UpdateUserStatusAndRoleUnlessRemoved
+	}
+	if err := write(user.Id, statusToWrite, roleToWrite); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),

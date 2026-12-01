@@ -97,6 +97,24 @@ func newConsoleEnv(t *testing.T, extraModels ...interface{}) *consoleEnv {
 			"id": c.GetInt("id"), "role": c.GetInt("role"), "username": c.GetString("username"),
 		}})
 	})
+	// 只在测试里有的入口：建一个上一个版本那样的 cookie 会话（里面没有 access token 的指纹）。
+	r.GET("/test/legacy-login/:id", func(c *gin.Context) {
+		var user model.User
+		if err := db.First(&user, "id = ?", c.Param("id")).Error; err != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		session := sessions.Default(c)
+		session.Set("id", user.Id)
+		session.Set("username", user.Username)
+		session.Set("role", user.Role)
+		session.Set("status", user.Status)
+		if err := session.Save(); err != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true})
+	})
 	// 只在测试里有的入口：经过令牌鉴权（转发接口用的那一个），返回计价用的分组。不请求上游。
 	r.GET("/test/relay", middleware.TokenAuth(), func(c *gin.Context) {
 		group, err := model.CacheGetUserGroup(c.GetInt("id"))

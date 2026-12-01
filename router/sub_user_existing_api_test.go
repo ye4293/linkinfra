@@ -457,7 +457,7 @@ func TestStaleAdminFormCannotUndoOwnerActions(t *testing.T) {
 	goneForm["display_name"] = "Edited after removal"
 	saved = env.putUser(root, goneForm)
 	require.False(t, saved.Success, saved.Raw)
-	for _, action := range []string{"enable", "disable", "promote", "demote"} {
+	for _, action := range []string{"enable", "disable", "promote", "demote", "delete"} {
 		result := env.as(root).call("POST", "/api/user/manage", map[string]string{"username": deleted.Username, "action": action})
 		require.False(t, result.Success, "%s: %s", action, result.Raw)
 		require.Equal(t, removed, result.Message, action)
@@ -492,6 +492,12 @@ func TestStaleAdminFormCannotUndoOwnerActions(t *testing.T) {
 	require.Equal(t, before.AccessToken, after.AccessToken)
 	require.Equal(t, common.UserStatusEnabled, after.Status)
 
+	// 请求里除了 id 什么都没有：没有要写的字段，一行也不会改到。这不是“已经被删除”，照常返回成功。
+	untouched := env.reload(plain.Id)
+	saved = env.putUser(root, map[string]interface{}{"id": plain.Id})
+	require.True(t, saved.Success, saved.Raw)
+	require.Equal(t, untouched, env.reload(plain.Id))
+
 	// 主用户的操作正好落在“比较带回来的值”和“写库”之间：带回来的值比较时还和库里的一样，
 	// 所以保存照常进行，但这两项不参与写入，主用户刚做的事不会被盖掉。
 	form := env.getUserAsAdmin(root, plain.Id)
@@ -507,6 +513,45 @@ func TestStaleAdminFormCannotUndoOwnerActions(t *testing.T) {
 	require.Equal(t, "Saved meanwhile", after.DisplayName)
 	require.Equal(t, common.UserStatusDisabled, after.Status, "主用户刚做的禁用没有被盖掉")
 	require.Equal(t, "rotated-in-between", after.AccessToken, "刚换的 access token 没有被盖掉")
+
+	// 主用户的删除正好落在管理员保存的“读出这一行”和“写库”之间。读到的时候它还没有被删除，所以前面的
+	// 判断都通过；写的时候它已经是删除的了，这时一个字段都不能写上去。表单里带着用户名和余额：
+	// 写上去的话，已删除的行上会重新出现用户名（主用户不能再用这个名字建成员），余额还会在下一次清算时
+	// 再归主用户一次，凭空多出一笔。
+	racing := env.newMember(owner, "m-racing")
+	allocated := env.as(owner).call("POST", "/api/sub-user/quota", map[string]interface{}{"id": racing.Id, "action": "allocate", "quota": 300})
+	require.True(t, allocated.Success, allocated.Raw)
+	totalBefore := env.reload(owner.Id).Quota + 300
+	form = env.getUserAsAdmin(root, racing.Id)
+	require.EqualValues(t, 300, form["quota"], "表单里带着读到的余额")
+	form["display_name"] = "Saved too late"
+	env.beforeNextUserUpdate(func(*gorm.DB) { manage(racing.Id, "delete") })
+	saved = env.putUser(root, form)
+	require.False(t, saved.Success, saved.Raw)
+	require.Equal(t, removed, saved.Message)
+	racingRow := env.reload(racing.Id)
+	require.Equal(t, common.UserStatusDeleted, racingRow.Status)
+	require.True(t, strings.HasPrefix(racingRow.Username, "deleted_"), "用户名没有被写回去：%s", racingRow.Username)
+	require.Zero(t, racingRow.Quota, "余额没有被写回去")
+	require.NotEqual(t, "Saved too late", racingRow.DisplayName)
+	require.NoError(t, model.SettleSubUserDebts(owner.Id))
+	require.Equal(t, totalBefore, env.reload(owner.Id).Quota, "删除时收回的 300 只归了主用户一次")
+	// 这个用户名可以再用。
+	again := env.as(owner).call("POST", "/api/sub-user/", map[string]string{"username": "m-racing", "password": consolePassword})
+	require.True(t, again.Success, again.Raw)
+
+	// 同样的时序发生在管理员的启用和禁用上：已删除的成员不会被改回来。
+	for _, action := range []string{"disable", "enable"} {
+		target := env.newMember(owner, "m-"+action)
+		env.beforeNextUserUpdate(func(*gorm.DB) { manage(target.Id, "delete") })
+		result = env.as(root).call("POST", "/api/user/manage", map[string]string{"username": "m-" + action, "action": action})
+		require.False(t, result.Success, "%s: %s", action, result.Raw)
+		require.Equal(t, removed, result.Message, action)
+		targetRow := env.reload(target.Id)
+		require.Equal(t, common.UserStatusDeleted, targetRow.Status, action)
+		require.True(t, strings.HasPrefix(targetRow.Username, "deleted_"), action)
+	}
+	require.Len(t, env.listMembers(owner, "").List, 4, "列表里只有没有删除的成员")
 
 	// 6. 主用户（不是成员）的保存行为不变：状态仍然可以从这里改。
 	solo := env.addUser("solo", common.RoleCommonUser)

@@ -459,6 +459,18 @@ func TestUpdateSubUser(t *testing.T) {
 	require.False(t, env.as(row).get("/api/user/self").Success, "旧的 access token 应当失效")
 	require.True(t, env.as(after).get("/api/user/self").Success)
 	require.Equal(t, http.StatusOK, env.withToken(apiKey).get("/test/relay").Status)
+	// 重置之前登录的 cookie 会话也失效：否则它可以用这个会话把密码再改回去。
+	stale := browser.get("/api/user/self")
+	require.False(t, stale.Success, stale.Raw)
+	require.Equal(t, http.StatusUnauthorized, stale.Status)
+	changed := browser.call("PUT", "/api/user/self", map[string]string{"password": "taken-back-1"})
+	require.False(t, changed.Success, changed.Raw)
+	require.False(t, browser.get("/api/user/token").Success)
+	require.True(t, common.ValidatePasswordAndHash("new-secret-9", env.reload(member.Id).Password), "密码没有被改回去")
+	// 用新密码登录的会话照常可用。
+	fresh := env.browser()
+	require.True(t, fresh.call("POST", "/api/user/login", map[string]string{"username": "member", "password": "new-secret-9"}).Success)
+	require.True(t, fresh.get("/api/user/self").Success)
 
 	// 两项一起改。
 	both := update(`{"id":%d,"display_name":"Both","password":"both-secret-1"}`)
@@ -483,6 +495,41 @@ func TestUpdateSubUser(t *testing.T) {
 		require.False(t, result.Success, "%s: %s", name, result.Raw)
 		require.Equal(t, before, env.userRows(), name)
 	}
+}
+
+// cookie 会话与 access token 的指纹：只对成员生效，自己换 access token 不会把自己踢出去，
+// 没有指纹的会话（滚动发布期间在旧版本的实例上登录的）照旧放行。
+func TestSubUserSessionFollowsAccessToken(t *testing.T) {
+	env := newConsoleEnv(t)
+	owner := env.addOwner("owner", 3)
+	member := env.newMember(owner, "member")
+
+	// 成员用 cookie 会话自己重新生成 access token：这个会话继续可用（指纹跟着换了）。
+	browser := env.browser()
+	require.True(t, browser.login("member").Success)
+	regenerated := browser.get("/api/user/token")
+	require.True(t, regenerated.Success, regenerated.Raw)
+	require.NotEqual(t, member.Id, 0)
+	require.True(t, browser.get("/api/user/self").Success, "自己换 access token 之后会话还在")
+	// 之后 access token 被别人换掉（主用户重置密码就是这样）：会话失效。
+	env.setUserColumns(member.Id, map[string]interface{}{"access_token": "rotated-by-the-owner"})
+	require.False(t, browser.get("/api/user/self").Success)
+
+	// 没有指纹的会话：照旧放行，即使 access token 换过。
+	legacy := env.browser()
+	require.True(t, legacy.get(fmt.Sprintf("/test/legacy-login/%d", member.Id)).Success)
+	require.True(t, legacy.get("/api/user/self").Success)
+	env.setUserColumns(member.Id, map[string]interface{}{"access_token": "rotated-again"})
+	require.True(t, legacy.get("/api/user/self").Success, "没有指纹的会话不受影响")
+	// 但状态照样每次读库：禁用之后这个会话也不能用。
+	env.setUserColumns(member.Id, map[string]interface{}{"status": common.UserStatusDisabled})
+	require.False(t, legacy.get("/api/user/self").Success)
+
+	// 主用户的会话不看指纹：access token 换了，会话照旧（原有的行为）。
+	ownerBrowser := env.browser()
+	require.True(t, ownerBrowser.login("owner").Success)
+	env.setUserColumns(owner.Id, map[string]interface{}{"access_token": "owner-token-rotated"})
+	require.True(t, ownerBrowser.get("/api/user/self").Success)
 }
 
 // 禁用子用户立即生效：API key、控制台和登录都不能用；启用后恢复。

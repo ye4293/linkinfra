@@ -43,6 +43,14 @@ func resolveConsoleUser(c *gin.Context) (user *model.User, credential consoleCre
 		if err != nil {
 			return nil, consoleCredentialSession, err
 		}
+		// 子用户：会话是在它现在的 access token 之下登录的才算数。主用户重置它的密码时会换掉 access token，
+		// 这之前登录的会话随之失效（否则它可以用旧会话把密码再改回来）。会话里没有指纹的
+		// （滚动发布期间在旧版本的实例上登录的）照旧放行。
+		if user.ParentId != 0 {
+			if tag, ok := session.Get(model.SessionKeyTokenTag).(string); ok && tag != model.SessionTokenTag(user.AccessToken) {
+				return nil, consoleCredentialSession, nil
+			}
+		}
 		return user, consoleCredentialSession, nil
 	}
 	accessToken := c.Request.Header.Get("Authorization")

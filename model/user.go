@@ -1,6 +1,8 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -315,6 +317,47 @@ func (user *User) Update(updatePassword bool) error {
 	return err
 }
 
+// UpdateUnlessRemoved 与 Update 相同，但只在这一行还没有被删除时才写；已经删除时返回 ErrSubUserRemoved，
+// 什么都不写。管理员保存子用户时用它。
+//
+// 调用方读出这一行、确认它没有被删除之后，主用户的删除可能正好落在写入之前。那时再把表单带回来的字段
+// 写上去：已删除的行上会重新出现用户名和邮箱（主用户不能再用这个名字建成员），带回来的余额还会在下一次
+// 清算时再归主用户一次（凭空多出一笔）。条件放在 UPDATE 自己的 WHERE 里，这个窗口就不存在了：
+// 删除先提交，这条 UPDATE 一行也改不到；这条 UPDATE 先执行，删除照常在它之后进行。
+func (user *User) UpdateUnlessRemoved(updatePassword bool) error {
+	var err error
+	if updatePassword {
+		user.Password, err = common.Password2Hash(user.Password)
+		if err != nil {
+			return err
+		}
+	}
+	result := DB.Model(user).Where("status <> ?", common.UserStatusDeleted).Updates(user)
+	if user.Status != 0 {
+		InvalidateUserEnabledCache(user.Id)
+	}
+	if result.Error != nil {
+		return result.Error
+	}
+	return removedIfUntouched(user.Id, result.RowsAffected)
+}
+
+// removedIfUntouched 在一条“只改没有删除的行”的 UPDATE 一行都没有改到时，判断是不是因为这一行已经被删除了：
+// 是就返回 ErrSubUserRemoved。一行都没有改到还有别的原因（没有要写的字段；MySQL 上值没有变），那时返回 nil。
+func removedIfUntouched(userId int, rowsAffected int64) error {
+	if rowsAffected > 0 {
+		return nil
+	}
+	var current User
+	if err := DB.Select("status").Where("id = ?", userId).Limit(1).Find(&current).Error; err != nil {
+		return err
+	}
+	if current.Status == common.UserStatusDeleted {
+		return ErrSubUserRemoved
+	}
+	return nil
+}
+
 // ErrUserQuotaBusy 表示按差额调整余额时，余额一直在被别的请求改动，没能调整。
 var ErrUserQuotaBusy = errors.New("the balance kept changing while it was being adjusted, please try again")
 
@@ -428,6 +471,17 @@ func (user *User) Delete() error {
 // UpdateUserStatusAndRole 只写状态和角色两列，传 0 的那一项不写。
 // 管理员启用、禁用、升降级用户时使用：这些操作不应该动到用户的其他字段。
 func UpdateUserStatusAndRole(id int, status int, role int) error {
+	return updateUserStatusAndRole(id, status, role, false)
+}
+
+// UpdateUserStatusAndRoleUnlessRemoved 与 UpdateUserStatusAndRole 相同，但只在这一行还没有被删除时才写，
+// 已经删除时返回 ErrSubUserRemoved。管理员启用、禁用子用户时用它：主用户的删除可能正好落在
+// “读出这个子用户”和“写状态”之间，无条件地写会把已删除的子用户改回启用或禁用（见 UpdateUnlessRemoved）。
+func UpdateUserStatusAndRoleUnlessRemoved(id int, status int, role int) error {
+	return updateUserStatusAndRole(id, status, role, true)
+}
+
+func updateUserStatusAndRole(id int, status int, role int, unlessRemoved bool) error {
 	if id == 0 {
 		return errors.New("id is required")
 	}
@@ -441,11 +495,29 @@ func UpdateUserStatusAndRole(id int, status int, role int) error {
 	if len(updates) == 0 {
 		return nil
 	}
-	err := DB.Model(&User{}).Where("id = ?", id).Updates(updates).Error
+	update := DB.Model(&User{}).Where("id = ?", id)
+	if unlessRemoved {
+		update = update.Where("status <> ?", common.UserStatusDeleted)
+	}
+	result := update.Updates(updates)
 	if status != 0 {
 		InvalidateUserEnabledCache(id)
 	}
-	return err
+	if result.Error != nil || !unlessRemoved {
+		return result.Error
+	}
+	return removedIfUntouched(id, result.RowsAffected)
+}
+
+// SessionKeyTokenTag 是 cookie 会话里存 access token 指纹的 key（见 SessionTokenTag）。
+const SessionKeyTokenTag = "token_tag"
+
+// SessionTokenTag 返回 access token 的一个指纹。登录时存进 cookie 会话，之后每次用会话鉴权时与库里的
+// access token 比对（见 middleware 的 resolveConsoleUser）：主用户重置子用户的密码时会换掉它的 access token，
+// 这个子用户之前登录的会话随之失效。存指纹而不是 access token 本身：cookie 只签名、不加密。
+func SessionTokenTag(accessToken string) string {
+	sum := sha256.Sum256([]byte(accessToken))
+	return hex.EncodeToString(sum[:8])
 }
 
 // RegenerateUserAccessToken 给用户换一个新的 access token 并返回它，旧的立即失效。只写这一列。
