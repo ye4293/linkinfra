@@ -466,7 +466,10 @@ func UpdateUser(c *gin.Context) {
 	// 请求里没有 channel_ratios 字段（或它的值是 null）时不动已有折扣，例如只改额度的局部更新；
 	// 显式提交空串才表示清空。字段名和解析请求体时一样不区分大小写。
 	// sub_user_seats（子用户席位）同样处理：没有提交或者是 null 时不动。
+	// quota_delta（按差额改余额）不在 model.User 里，从请求体里单独取；提交了它就不再用 quota。
 	ratiosSubmitted, seatsSubmitted := false, false
+	deltaSubmitted, deltaValid := false, true
+	var quotaDelta int64
 	var submitted map[string]json.RawMessage
 	if json.NewDecoder(bytes.NewReader(body)).Decode(&submitted) == nil {
 		for key, value := range submitted {
@@ -478,8 +481,26 @@ func UpdateUser(c *gin.Context) {
 				ratiosSubmitted = true
 			case strings.EqualFold(key, "sub_user_seats"):
 				seatsSubmitted = true
+			case strings.EqualFold(key, "quota_delta"):
+				deltaSubmitted = true
+				if json.Unmarshal(value, &quotaDelta) != nil {
+					deltaValid = false
+				}
 			}
 		}
+	}
+	if !deltaValid {
+		// 不是整数的差额：整个请求不处理，不能当成 0 悄悄放过。
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "Invalid parameter",
+		})
+		return
+	}
+	if deltaSubmitted {
+		// 余额只按差额改（在其他字段保存之后，见下面）。结构体里的 quota 清掉，
+		// 下面按非零字段更新时就不会再把它整个覆盖进去。
+		updatedUser.Quota = 0
 	}
 	// 下面的 Update 按结构体里的非零字段更新。这两个字段永远不随它写：
 	//   - parent_id（所属主用户）只在创建子用户时确定，任何接口都不能改；
@@ -595,8 +616,38 @@ func UpdateUser(c *gin.Context) {
 		// 新的分组立即用于计价（原来要等分组缓存过期）；名下的子用户跟着主用户走。
 		model.OnUserGroupChanged(updatedUser.Id, updatedUser.Group)
 	}
-	if originUser.Quota != updatedUser.Quota {
+	// 整个覆盖的旧写法：按非零字段更新，0 写不进去。没有写进去的时候不记这条日志
+	// （原来提交 0 时余额没有变，日志却写着“改成了 $0”）。
+	if updatedUser.Quota != 0 && originUser.Quota != updatedUser.Quota {
 		model.RecordLog(originUser.Id, model.LogTypeManage, fmt.Sprintf("Admin changed user quota from %s to %s", common.LogQuota(originUser.Quota), common.LogQuota(updatedUser.Quota)))
+	}
+	if deltaSubmitted {
+		// 按差额改余额：不覆盖这期间发生的充值、扣费和划拨；扣减最多扣到 0。
+		before, after, err := model.AdjustUserQuota(originUser.Id, quotaDelta)
+		if err != nil {
+			logger.Error(c.Request.Context(), "failed to adjust user quota: "+err.Error())
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "The other changes were saved, but the balance could not be adjusted. Please reload and try again.",
+			})
+			return
+		}
+		if after != before {
+			sign := "+"
+			applied := after - before
+			if applied < 0 {
+				sign, applied = "-", -applied
+			}
+			model.RecordLog(originUser.Id, model.LogTypeManage, fmt.Sprintf("Admin adjusted user quota by %s%s (from %s to %s)",
+				sign, common.LogQuota(applied), common.LogQuota(before), common.LogQuota(after)))
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			// quota 是调整之后的余额，quota_delta 是实际改动的差额（扣减被截到 0 时比提交的小）。
+			"data": gin.H{"quota": after, "quota_delta": after - before},
+		})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

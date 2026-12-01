@@ -315,6 +315,71 @@ func (user *User) Update(updatePassword bool) error {
 	return err
 }
 
+// ErrUserQuotaBusy 表示按差额调整余额时，余额一直在被别的请求改动，没能调整。
+var ErrUserQuotaBusy = errors.New("the balance kept changing while it was being adjusted, please try again")
+
+// AdjustUserQuota 按差额调整一个用户的余额，返回调整前后的余额。管理员在后台改余额时使用。
+//
+// 用差额而不是“改成多少”：后台表单里的余额是打开表单时读到的，按它整个覆盖会把这期间
+// 发生的充值、扣费和划拨盖掉。
+//
+// 扣减（delta 为负）最多扣到 0，余额本来就不大于 0 时不扣：与后台“余额不能低于 0”的约定、
+// 退款扣回的规则一致。实际改动的数额是 after - before，可能比 delta 小。
+func AdjustUserQuota(userId int, delta int64) (before int64, after int64, err error) {
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		// 有行锁的数据库上第一次就成功。SQLite 没有行锁，余额可能在读出之后被别的请求扣掉一部分，
+		// 这时带条件的 UPDATE 改不到行，按新的余额重算一次。
+		for attempt := 0; attempt < 3; attempt++ {
+			var user User
+			if err := forUpdate(tx).Where("id = ?", userId).First(&user).Error; err != nil {
+				return err
+			}
+			before, after = user.Quota, user.Quota
+			applied := delta
+			if delta < 0 {
+				available := user.Quota
+				if available < 0 {
+					available = 0
+				}
+				if -applied > available {
+					applied = -available
+				}
+			}
+			if applied == 0 {
+				return nil
+			}
+			// 写的是差额，不是算出来的结果：余额在读出之后增加了也不会被盖掉。
+			// 扣减带着条件（余额至少还有这么多），保证不会把余额扣成负数。
+			update := tx.Model(&User{}).Where("id = ?", userId)
+			if applied < 0 {
+				update = update.Where("quota >= ?", -applied)
+			}
+			result := update.Update("quota", gorm.Expr("quota + ?", applied))
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				continue
+			}
+			if err := tx.Model(&User{}).Where("id = ?", userId).Select("quota").Scan(&after).Error; err != nil {
+				return err
+			}
+			// 调整前的余额按写进去的差额倒推：返回的两个数之差一定是这次实际改动的数额，
+			// 即使余额在读出之后又被别的请求改过。
+			before = after - applied
+			return nil
+		}
+		return ErrUserQuotaBusy
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	if after != before {
+		refreshQuotaCaches(userId)
+	}
+	return before, after, nil
+}
+
 // Delete 把用户标记为已删除：用户名换成 deleted_<uuid>，状态改为已删除，行留在库里。
 //
 // 只写这两列。调用方手里的 user 可能是之前读出来的整行，把整行写回去会用读到的旧值
