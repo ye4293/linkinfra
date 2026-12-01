@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -290,6 +291,116 @@ func TestChargeRefundReversesCommissionFromSubUsers(t *testing.T) {
 	}
 	require.Equal(t, 1, reversalLogs)
 	require.Equal(t, 1, memberLogs)
+}
+
+// 没有带着我们的订单号和用户 id 的扣款不是这条链路的（Checkout 充值的扣款被退款时，同一个事件也会发到
+// 这个端点）：不处理，也不去查库。拿空的用户 id 去查的话，PostgreSQL 上会因为类型对不上而报错
+// （TestPGChargeRefundWithoutOurMetadata），回调回 400，Stripe 就一直重试这个与这条链路无关的事件。
+func TestChargeRefundIgnoresChargesWithoutOurMetadata(t *testing.T) {
+	db := newRefundTestDB(t)
+	buyer := addTestUser(t, db, 1, "buyer", withQuota(unit(t, 30)))
+	seedPaidOrder(t, db, buyer.Id, "order-1", 10)
+	require.True(t, subUserSchemaReady())
+	before := allUserRows(t, db)
+
+	statements := 0
+	count := func(tx *gorm.DB) { statements++ }
+	callbacks := db.Callback()
+	require.NoError(t, callbacks.Query().Before("gorm:query").Register("test:count", count))
+	require.NoError(t, callbacks.Update().Before("gorm:update").Register("test:count", count))
+	require.NoError(t, callbacks.Create().Before("gorm:create").Register("test:count", count))
+	require.NoError(t, callbacks.Row().Before("gorm:row").Register("test:count", count))
+	require.NoError(t, callbacks.Raw().Before("gorm:raw").Register("test:count", count))
+	for name, metadata := range map[string]map[string]string{
+		"没有 metadata":    nil,
+		"只有订单号":          {"appOrderId": "order-1"},
+		"只有用户 id":        {"userId": "1"},
+		"用户 id 是空串":      {"appOrderId": "order-1", "userId": ""},
+		"用户 id 不是数字":     {"appOrderId": "order-1", "userId": "abc"},
+		"订单号是空串":         {"appOrderId": "", "userId": "1"},
+		"别的系统的 metadata": {"order": "order-1", "user": "1"},
+	} {
+		require.NoError(t, stripeChargeRefund(&stripe.Charge{Status: "succeeded", Metadata: metadata}), name)
+		require.Zero(t, statements, "%s：不去查库", name)
+	}
+	require.Equal(t, before, allUserRows(t, db))
+	require.Equal(t, StatusMap["success"], orderStatus(t, db, "order-1"))
+	statements = 0
+
+	// 带着我们的订单号和用户 id 的照常处理。
+	require.NoError(t, refundOrder("order-1", buyer.Id))
+	require.Positive(t, statements)
+	require.Equal(t, StatusMap["refund"], orderStatus(t, db, "order-1"))
+	require.Equal(t, unit(t, 20), quotaOf(t, db, buyer.Id))
+}
+
+// 买家的行已经不在了（管理员的批量删除是从库里删行）：订单照常标成已退款，邀请人因为这笔充值拿到的返现照常冲正。
+// 原来读不到买家就报错：整个处理回滚，回调回 400，Stripe 重试多少次都处理不了，返现也一直留在邀请人那里。
+func TestChargeRefundAfterBuyerRowIsGone(t *testing.T) {
+	db := newRefundTestDB(t)
+	fake := redistest.Use(t)
+	require.NoError(t, db.Create(&[]GroupConfig{
+		{GroupKey: "Start", DisplayName: "Start", Discount: 1},
+		{GroupKey: "Scale", DisplayName: "Scale", Discount: 1, SortOrder: 1, CommissionRate: 0.1},
+	}).Error)
+	inviter := addTestUser(t, db, 1, "inviter", func(u *User) { u.Group, u.AffCode = "Scale", "inv1" })
+	buyer := addTestUser(t, db, 2, "buyer", func(u *User) { u.InviterId, u.AffCode = inviter.Id, "inv2" })
+	bystander := addTestUser(t, db, 3, "bystander", withQuota(unit(t, 9)))
+	seedPaidOrder(t, db, buyer.Id, "order-gone", 100)
+	seedPaidOrder(t, db, buyer.Id, "order-plain", 20)
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		_, _, err := GrantCommission(tx, buyer.Id, 100, unit(t, 100), SourceTypeStripeCharge, "order-gone")
+		return err
+	}))
+	require.Equal(t, unit(t, 10), quotaOf(t, db, inviter.Id))
+	// 买家被批量删除。
+	require.NoError(t, DeleteUsersByIds([]int{buyer.Id}))
+	var left int64
+	require.NoError(t, db.Model(&User{}).Where("id = ?", buyer.Id).Count(&left).Error)
+	require.Zero(t, left)
+
+	require.NoError(t, refundOrder("order-gone", buyer.Id))
+	require.Equal(t, StatusMap["refund"], orderStatus(t, db, "order-gone"))
+	row := reloadTestUser(t, db, inviter.Id)
+	require.Zero(t, row.Quota, "返现冲正了")
+	require.Zero(t, row.GiftQuota)
+	record, err := GetAffCommissionRecordBySourceNo("order-gone")
+	require.NoError(t, err)
+	require.Equal(t, AffCommissionStatusReversed, record.Status)
+	require.Equal(t, unit(t, 10), record.ReversedQuota)
+	require.Equal(t, unit(t, 9), quotaOf(t, db, bystander.Id))
+	// 不给已经不存在的账号写余额缓存，也没有凭空多出这一行。
+	_, cached := fake.Get(fmt.Sprintf("user_quota:%d", buyer.Id))
+	require.False(t, cached)
+	require.NoError(t, db.Model(&User{}).Where("id = ?", buyer.Id).Count(&left).Error)
+	require.Zero(t, left)
+
+	// 没有返现的订单同样处理；重发的事件什么也不做。
+	require.NoError(t, refundOrder("order-plain", buyer.Id))
+	require.Equal(t, StatusMap["refund"], orderStatus(t, db, "order-plain"))
+	before := allUserRows(t, db)
+	require.NoError(t, refundOrder("order-gone", buyer.Id))
+	require.NoError(t, refundOrder("order-plain", buyer.Id))
+	require.Equal(t, before, allUserRows(t, db))
+
+	// 读买家时出的是别的错（不是“没有这一行”）：照旧报错、整个处理回滚，等重试。
+	seedPaidOrder(t, db, bystander.Id, "order-error", 5)
+	require.True(t, subUserSchemaReady())
+	armed := true
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_buyer_read", func(tx *gorm.DB) {
+		if armed && tx.Statement.Table == "users" {
+			armed = false
+			_ = tx.AddError(errors.New("connection lost"))
+		}
+	}))
+	require.Error(t, refundOrder("order-error", bystander.Id))
+	require.Equal(t, StatusMap["success"], orderStatus(t, db, "order-error"), "订单的状态随事务回滚")
+	require.False(t, armed, "测试的前提：读买家的那一条查询失败了")
+	require.Equal(t, unit(t, 9), quotaOf(t, db, bystander.Id))
+	// 之后重试就能处理。
+	require.NoError(t, refundOrder("order-error", bystander.Id))
+	require.Equal(t, StatusMap["refund"], orderStatus(t, db, "order-error"))
+	require.Equal(t, unit(t, 4), quotaOf(t, db, bystander.Id))
 }
 
 // 直接调用冲正返现（不带子用户扣回）的行为不变：只扣邀请人自己的余额。

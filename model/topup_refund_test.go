@@ -22,7 +22,15 @@ const checkoutTrade = "ref_checkout_1"
 
 func newTopUpRefundTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db := setupTestDB(t, &User{}, &GroupConfig{}, &SubUserTransfer{}, &Log{}, &Option{}, &TopUp{}, &TopUpRefund{}, &AffCommissionRecord{})
+	return newTopUpRefundTestDBWith(t, &TopUpRefund{})
+}
+
+// newTopUpRefundTestDBWith 建退款测试用的库。progressTable 不给时不建记录退款进度的表：
+// 发布期间新版本的实例先于主节点启动时，看到的库就是这样。
+func newTopUpRefundTestDBWith(t *testing.T, progressTable ...interface{}) *gorm.DB {
+	t.Helper()
+	models := append([]interface{}{&User{}, &GroupConfig{}, &SubUserTransfer{}, &Log{}, &Option{}, &TopUp{}, &AffCommissionRecord{}}, progressTable...)
+	db := setupTestDB(t, models...)
 	orig := config.QuotaPerUnit
 	config.QuotaPerUnit = 500000
 	t.Cleanup(func() { config.QuotaPerUnit = orig })
@@ -891,10 +899,10 @@ func TestRefundTopUpOrderStates(t *testing.T) {
 
 // 记录进度的表还不存在时（发布期间新版本的实例先于主节点启动）：报错，什么都不改，等重试。
 func TestRefundTopUpOrderBeforeProgressTableExists(t *testing.T) {
-	db := newTopUpRefundTestDB(t)
+	db := newTopUpRefundTestDBWith(t)
+	require.False(t, db.Migrator().HasTable(&TopUpRefund{}))
 	payer := addTestUser(t, db, 1, "payer")
 	payByCheckout(t, db, payer.Id, checkoutTrade, 10, 970)
-	require.NoError(t, db.Migrator().DropTable(&TopUpRefund{}))
 	before := snapshotRefundState(t, db)
 
 	result, err := RefundTopUpOrder(checkoutTrade, 1000, 1000)

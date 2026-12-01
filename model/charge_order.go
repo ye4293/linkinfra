@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
@@ -163,6 +164,12 @@ func stripeChargeRefund(charge *stripe.Charge) error {
 	//获取meta数据里的订单id
 	orderId := charge.Metadata["appOrderId"]
 	userId := charge.Metadata["userId"]
+	if _, err := strconv.Atoi(userId); orderId == "" || err != nil {
+		// 没有带着我们的订单号和用户 id 的扣款不是这条链路的（Checkout 充值的扣款被退款时，同一个事件也会
+		// 发到这个端点）：不处理，也不去查库。拿空的用户 id 去查的话，PostgreSQL 上会因为类型对不上而报错，
+		// 回调回 400，Stripe 就一直重试这个与这条链路无关的事件。
+		return nil
+	}
 
 	// 子用户的表结构是否就绪要在事务外面问（见 subUserSchemaReady）。没有就绪时不可能有子用户。
 	subUsersReady := subUserSchemaReady()
@@ -192,7 +199,20 @@ func stripeChargeRefund(charge *stripe.Charge) error {
 		// 锁住这一行：它向子用户划拨时也要先拿这把锁，所以划拨不会落在下面的“读余额”和“扣余额”之间。
 		var u User
 		if err := forUpdate(tx).Where("id = ?", order.UserId).First(&u).Error; err != nil {
-			return err
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			// 买家的行已经不在了（批量删除是从库里删行）：没有地方可扣，记为损失。订单照常标成已退款，
+			// 这笔充值产生的邀请返现照常冲正，规则与 Checkout 充值的退款（RefundTopUpOrder）相同。
+			// 原来这里直接报错：整个处理回滚，回调回 400，Stripe 重试多少次都处理不了，
+			// 邀请人因为这笔充值拿到的返现也就一直留着。
+			logger.SysError(fmt.Sprintf(
+				"refund for order %s: user %d no longer exists, %d quota could not be revoked",
+				orderId, order.UserId, quotaToRevoke))
+			refundedUserId = 0
+			var reverseErr error
+			reversal, reverseErr = reverseCommission(tx, orderId, subUsersReady)
+			return reverseErr
 		}
 		actualQuota := quotaToRevoke
 		if u.Quota < actualQuota {

@@ -39,10 +39,17 @@ type refundWebhookEnv struct {
 
 func newRefundWebhookEnv(t *testing.T) *refundWebhookEnv {
 	t.Helper()
+	return newRefundWebhookEnvWith(t, &model.TopUpRefund{})
+}
+
+// newRefundWebhookEnvWith 建退款 webhook 的测试环境。progressTable 不给时不建记录退款进度的表：
+// 发布期间新版本的实例先于主节点启动时，看到的库就是这样。
+func newRefundWebhookEnvWith(t *testing.T, progressTable ...interface{}) *refundWebhookEnv {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	db := setupTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.TopUpRefund{}, &model.GroupConfig{},
-		&model.SubUserTransfer{}, &model.AffCommissionRecord{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(append([]interface{}{&model.TopUp{}, &model.GroupConfig{},
+		&model.SubUserTransfer{}, &model.AffCommissionRecord{}, &model.Option{}}, progressTable...)...))
 	require.NoError(t, db.Create(&model.GroupConfig{GroupKey: "Start", DisplayName: "Start", Discount: 1}).Error)
 
 	env := &refundWebhookEnv{t: t, db: db, sessions: map[string]string{}}
@@ -172,7 +179,7 @@ func TestStripeWebhookChargeRefundedIgnoresOtherCharges(t *testing.T) {
 		{"扣款没有成功", chargeRefunded("pi_1", 1000, 1000, map[string]interface{}{"status": "failed"}), false},
 		{"退款金额是 0", chargeRefunded("pi_1", 1000, 0, nil), false},
 		{"扣款金额是 0", chargeRefunded("pi_1", 0, 500, nil), false},
-		{"事件内容解析不了", chargeRefunded("pi_1", 1000, 1000, map[string]interface{}{"amount": "not a number"}), false},
+		{"payment_intent 是展开的对象但没有 id", chargeRefunded(map[string]interface{}{"object": "payment_intent"}, 1000, 1000, nil), false},
 	}
 	for _, tc := range cases {
 		env.lookups = nil
@@ -211,16 +218,73 @@ func TestStripeWebhookChargeRefundedRetries(t *testing.T) {
 	require.Equal(t, http.StatusOK, env.post(pending, refundWebhookSecret))
 	require.EqualValues(t, granted, env.quota(userId))
 	require.Equal(t, model.TopUpStatusRefunded, env.orderStatus("ref_trade_pending"))
+}
 
-	// 记录进度的表不存在（发布期间新版本的实例先于主节点启动）：503，不动数据。
-	require.NoError(t, env.db.Migrator().DropTable(&model.TopUpRefund{}))
-	require.Equal(t, http.StatusServiceUnavailable, env.post(event, refundWebhookSecret))
-	require.EqualValues(t, granted, env.quota(userId))
-	require.Equal(t, "success", env.orderStatus("ref_trade_1"))
-	// 表建好之后重试。
+// 记录进度的表还不存在（发布期间新版本的实例先于主节点启动）：503，不动数据；表建好之后重试就能处理。
+func TestStripeWebhookChargeRefundedBeforeProgressTableExists(t *testing.T) {
+	env := newRefundWebhookEnvWith(t)
+	require.False(t, env.db.Migrator().HasTable(&model.TopUpRefund{}))
+	userId, granted := env.addPayer("payer", "ref_trade_1")
+	env.sessions["pi_1"] = "ref_trade_1"
+	event := chargeRefunded("pi_1", 1000, 1000, nil)
+
+	for i := 0; i < 2; i++ {
+		require.Equal(t, http.StatusServiceUnavailable, env.post(event, refundWebhookSecret))
+		require.EqualValues(t, granted, env.quota(userId))
+		require.Equal(t, "success", env.orderStatus("ref_trade_1"))
+	}
+	// 主节点建好表之后，重试的事件就能处理了。
 	require.NoError(t, env.db.AutoMigrate(&model.TopUpRefund{}))
 	require.Equal(t, http.StatusOK, env.post(event, refundWebhookSecret))
 	require.Zero(t, env.quota(userId))
+	require.Equal(t, model.TopUpStatusRefunded, env.orderStatus("ref_trade_1"))
+	require.EqualValues(t, 1, env.refundRows())
+}
+
+// 事件里只取用得到的几项。别的字段长什么样不影响处理；用得到的字段解不出来时回 503，
+// 让 Stripe 重试、它的后台也看得到，而不是回 200 把这笔退款悄悄丢掉。
+func TestStripeWebhookChargeRefundedDecoding(t *testing.T) {
+	env := newRefundWebhookEnv(t)
+	userId, granted := env.addPayer("payer", "ref_trade_1")
+	env.sessions["pi_1"] = "ref_trade_1"
+
+	// 用得到的字段解不出来：503，不查订单，不动数据。
+	for name, payload := range map[string][]byte{
+		"扣款金额不是数字":           chargeRefunded("pi_1", 1000, 1000, map[string]interface{}{"amount": "not a number"}),
+		"已退金额不是数字":           chargeRefunded("pi_1", 1000, 1000, map[string]interface{}{"amount_refunded": []int{1}}),
+		"状态不是字符串":            chargeRefunded("pi_1", 1000, 1000, map[string]interface{}{"status": 1}),
+		"payment_intent 是数字": chargeRefunded(12345, 1000, 1000, nil),
+	} {
+		env.lookups = nil
+		require.Equal(t, http.StatusServiceUnavailable, env.post(payload, refundWebhookSecret), name)
+		require.Empty(t, env.lookups, name)
+		require.EqualValues(t, granted, env.quota(userId), name)
+		require.Equal(t, "success", env.orderStatus("ref_trade_1"), name)
+		require.Zero(t, env.refundRows(), name)
+	}
+
+	// 用不到的字段和 stripe-go 的结构体对不上（事件的 API 版本可以和 stripe-go 的不一样）：照常处理。
+	// 整个事件解到 stripe-go 的 Charge 里的话，这样的事件一个都解不出来。
+	odd := chargeRefunded("pi_1", 1000, 500, map[string]interface{}{
+		"payment_method_details": map[string]interface{}{"card": map[string]interface{}{"exp_month": "12", "exp_year": "2030"}},
+		"a_field_added_later":    map[string]interface{}{"anything": []int{1, 2, 3}},
+	})
+	require.Error(t, json.Unmarshal(chargeObjectOf(t, odd), new(stripe.Charge)), "测试的前提：stripe-go 的结构体解不了这个事件")
+	require.Equal(t, http.StatusOK, env.post(odd, refundWebhookSecret))
+	require.EqualValues(t, granted-granted/2, env.quota(userId))
+	require.EqualValues(t, 1, env.refundRows())
+}
+
+// chargeObjectOf 取出事件里的 data.object。
+func chargeObjectOf(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var event struct {
+		Data struct {
+			Object json.RawMessage `json:"object"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(payload, &event))
+	return event.Data.Object
 }
 
 // 按 PaymentIntent 查订单号：运行项目里安装的 stripe-go 的代码，把它的接口地址指向本地的
@@ -242,6 +306,13 @@ func TestLookupStripeTradeNoRequest(t *testing.T) {
 		case "pi_no_reference":
 			_, _ = w.Write([]byte(`{"object":"list","url":"/v1/checkout/sessions","has_more":false,"data":[
 				{"id":"cs_test_2","object":"checkout.session","client_reference_id":null,"payment_intent":"pi_no_reference"}]}`))
+		case "pi_payment_link", "pi_payment_link_expanded":
+			link := `"plink_1"`
+			if query.Get("payment_intent") == "pi_payment_link_expanded" {
+				link = `{"id":"plink_1","object":"payment_link","active":true}`
+			}
+			_, _ = w.Write([]byte(`{"object":"list","url":"/v1/checkout/sessions","has_more":false,"data":[
+				{"id":"cs_test_3","object":"checkout.session","client_reference_id":"ref_typed_by_the_payer","payment_link":` + link + `}]}`))
 		case "pi_error":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":{"type":"api_error","message":"boom"}}`))
@@ -275,11 +346,102 @@ func TestLookupStripeTradeNoRequest(t *testing.T) {
 		require.NoError(t, err, id)
 		require.Empty(t, tradeNo, id)
 	}
+	// 套餐订单的 Payment Link 建出来的会话：上面的订单号是付款人自己填的，不算这条链路的订单。
+	for _, id := range []string{"pi_payment_link", "pi_payment_link_expanded"} {
+		tradeNo, err = lookupStripeTradeNo(id)
+		require.NoError(t, err, id)
+		require.Empty(t, tradeNo, id)
+	}
 	// Stripe 报错：返回错误（调用方据此回 503 让 Stripe 重试），不能当成“没有这个会话”。
 	tradeNo, err = lookupStripeTradeNo("pi_error")
 	require.Error(t, err)
 	require.Empty(t, tradeNo)
-	require.Len(t, requests, 4)
+	require.Len(t, requests, 6)
+}
+
+// checkoutSessionEvent 是一个 Checkout 会话的事件（完成或过期）。paymentLink 是会话上的 payment_link：
+// 用 API 建的会话是 nil，由 Payment Link 建出来的会话是它的 id（也可能是展开的对象）。
+func checkoutSessionEvent(eventType string, tradeNo string, paymentIntent string, paymentLink interface{}) []byte {
+	status := "complete"
+	if eventType == "checkout.session.expired" {
+		status = "expired"
+	}
+	payload, _ := json.Marshal(map[string]interface{}{
+		"id": "evt_session", "object": "event", "api_version": "2024-04-10", "type": eventType,
+		"data": map[string]interface{}{"object": map[string]interface{}{
+			"id": "cs_test", "object": "checkout.session", "mode": "payment", "status": status,
+			"client_reference_id": tradeNo, "payment_intent": paymentIntent, "payment_link": paymentLink,
+		}},
+	})
+	return payload
+}
+
+// 套餐订单用的 Payment Link 允许付款人在地址后面自己加 client_reference_id。这样建出来的会话完成时，
+// Checkout 充值的 webhook 不能按上面的订单号入账：否则付一次套餐的钱，另一笔没有付款的充值订单也入账了。
+// 取净额那一步运行的是项目里安装的 stripe-go 的代码，请求发到本机的假服务器上。
+func TestStripeWebhookIgnoresSessionsCreatedByPaymentLinks(t *testing.T) {
+	env := newRefundWebhookEnv(t)
+	var fetched []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetched = append(fetched, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		// 扣款 100 美元，净额 97 美元。
+		_, _ = w.Write([]byte(`{"id":"pi_any","object":"payment_intent","latest_charge":{"id":"ch_any","object":"charge",
+			"receipt_url":"https://pay.example/receipt","balance_transaction":{"id":"txn_any","object":"balance_transaction","net":9700,"currency":"usd"}}}`))
+	}))
+	t.Cleanup(server.Close)
+	oldKey, oldConfigKey := stripe.Key, config.StripeApiSecret
+	config.StripeApiSecret = "sk_test_session"
+	stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
+		URL:               stripe.String(server.URL),
+		MaxNetworkRetries: stripe.Int64(0),
+		LeveledLogger:     &stripe.LeveledLogger{Level: stripe.LevelNull},
+	}))
+	t.Cleanup(func() {
+		stripe.SetBackend(stripe.APIBackend, nil)
+		stripe.Key, config.StripeApiSecret = oldKey, oldConfigKey
+	})
+
+	user := model.User{
+		Username: "payer", Password: "x", DisplayName: "payer", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, AccessToken: "at-payer", AffCode: "aff-payer", Group: "Start",
+	}
+	require.NoError(t, env.db.Create(&user).Error)
+	// 三笔没有付款的充值订单，各 10 美元。
+	for _, tradeNo := range []string{"ref_unpaid_1", "ref_unpaid_2", "ref_unpaid_3"} {
+		require.NoError(t, model.CreateStripeTopUp(user.Id, 10, tradeNo))
+	}
+
+	// 付款人打开套餐的 Payment Link 时加上了 ?client_reference_id=ref_unpaid_1，付了套餐的钱。
+	for name, link := range map[string]interface{}{
+		"payment_link 是 id":   "plink_plan",
+		"payment_link 是展开的对象": map[string]interface{}{"id": "plink_plan", "object": "payment_link"},
+	} {
+		completed := checkoutSessionEvent("checkout.session.completed", "ref_unpaid_1", "pi_plan", link)
+		require.Equal(t, http.StatusOK, env.post(completed, refundWebhookSecret), name)
+		require.Zero(t, env.quota(user.Id), "%s：没有入账", name)
+		require.Equal(t, "pending", env.orderStatus("ref_unpaid_1"), name)
+		require.Empty(t, fetched, "%s：不去取这笔付款的净额", name)
+		// 这样的会话过期时，也不把订单标成过期。
+		expired := checkoutSessionEvent("checkout.session.expired", "ref_unpaid_1", "", link)
+		require.Equal(t, http.StatusOK, env.post(expired, refundWebhookSecret), name)
+		require.Equal(t, "pending", env.orderStatus("ref_unpaid_1"), name)
+	}
+
+	// 这条链路自己建的会话（payment_link 是 null，或者事件里根本没有这一项）照常入账。
+	own := checkoutSessionEvent("checkout.session.completed", "ref_unpaid_1", "pi_own", nil)
+	require.Equal(t, http.StatusOK, env.post(own, refundWebhookSecret))
+	require.Equal(t, []string{"GET /v1/payment_intents/pi_own"}, fetched)
+	require.EqualValues(t, 97*500000, env.quota(user.Id))
+	require.Equal(t, "success", env.orderStatus("ref_unpaid_1"))
+	legacy := []byte(`{"id":"evt_legacy","object":"event","api_version":"2024-04-10","type":"checkout.session.completed","data":{"object":{
+		"id":"cs_legacy","object":"checkout.session","status":"complete","client_reference_id":"ref_unpaid_2","payment_intent":"pi_legacy"}}}`)
+	require.Equal(t, http.StatusOK, env.post(legacy, refundWebhookSecret))
+	require.EqualValues(t, 2*97*500000, env.quota(user.Id))
+	require.Equal(t, "success", env.orderStatus("ref_unpaid_2"))
+	// 自己的会话过期：订单标成过期。
+	require.Equal(t, http.StatusOK, env.post(checkoutSessionEvent("checkout.session.expired", "ref_unpaid_3", "", nil), refundWebhookSecret))
+	require.Equal(t, "expired", env.orderStatus("ref_unpaid_3"))
 }
 
 // 签名不对的退款事件：400，不查订单，不动数据。

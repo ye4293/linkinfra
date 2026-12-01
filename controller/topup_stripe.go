@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -212,9 +213,57 @@ var lookupStripeTradeNo = func(paymentIntentId string) (string, error) {
 	params.Limit = stripe.Int64(1)
 	iter := session.List(params)
 	if iter.Next() {
-		return iter.CheckoutSession().ClientReferenceID, nil
+		found := iter.CheckoutSession()
+		if found.PaymentLink != nil && found.PaymentLink.ID != "" {
+			// 套餐订单的 Payment Link 建出来的会话，不是这条链路的充值（见 fromPaymentLink）。
+			return "", nil
+		}
+		return found.ClientReferenceID, nil
 	}
 	return "", iter.Err()
+}
+
+// fromPaymentLink 判断一个 Checkout 会话的事件是不是由 Payment Link 建出来的会话发的，是的话返回它的 id。
+//
+// 这条链路的会话是下单时用 API 建的（genStripeCheckoutLink），订单号由我们写在 client_reference_id 里。
+// 套餐订单（/api/charge）用的是 Payment Link：它的会话同样会触发 checkout.session.completed，
+// 而 Payment Link 的地址允许付款人自己在后面加上 client_reference_id。不排除这种会话的话，付一次套餐的钱，
+// 套餐那条链路入账一次，这里又按这笔付款的净额给付款人指定的充值订单入账一次（连同累计充值、等级和邀请返现）。
+// 由 Payment Link 建出来的会话带着 payment_link，用 API 建的会话这一项是 null，付款人改不了它。
+func fromPaymentLink(event stripe.Event) string {
+	return event.GetObjectValue("payment_link")
+}
+
+// refundedCharge 是 charge.refunded 事件里的扣款（Charge），只取这里要用的几项。
+//
+// 不解到 stripe-go 的 Charge 结构体里：那个结构体有上百个字段，而这个 webhook 不要求事件的 API 版本
+// 与 stripe-go 的一致（IgnoreAPIVersionMismatch）。任何一个用不到的字段类型对不上，整个事件就解不出来。
+type refundedCharge struct {
+	ID             string          `json:"id"`
+	Status         string          `json:"status"`
+	Amount         int64           `json:"amount"`
+	AmountRefunded int64           `json:"amount_refunded"`
+	PaymentIntent  json.RawMessage `json:"payment_intent"`
+}
+
+// paymentIntentId 取出 payment_intent 的 id：事件里它可能是一个 id，也可能是展开的对象；没有时返回空串。
+func (charge *refundedCharge) paymentIntentId() (string, error) {
+	raw := bytes.TrimSpace(charge.PaymentIntent)
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	if raw[0] == '"' {
+		var id string
+		err := json.Unmarshal(raw, &id)
+		return id, err
+	}
+	var expanded struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &expanded); err != nil {
+		return "", err
+	}
+	return expanded.ID, nil
 }
 
 // stripeChargeRefunded 处理 charge.refunded：Checkout 充值被退款之后扣回额度、冲正返现。
@@ -222,20 +271,23 @@ var lookupStripeTradeNo = func(paymentIntentId string) (string, error) {
 //
 // 不是这条链路的扣款（套餐订单的扣款也会触发同一个事件）不处理，返回 nil。
 func stripeChargeRefunded(event stripe.Event) error {
-	var charge stripe.Charge
+	var charge refundedCharge
 	if err := json.Unmarshal(event.Data.Raw, &charge); err != nil {
-		// 解析不了的事件重试也没有用。
-		log.Printf("Stripe 退款事件解析失败: %v\n", err)
+		// 只取了几项基本的字段还解不出来：不知道这是不是一笔要扣回的退款。回非 2xx，Stripe 会重试，
+		// 它的后台也看得到这个事件一直失败；回 200 的话这笔退款就再也没有人处理了。
+		return fmt.Errorf("decode the charge of event %s: %w", event.ID, err)
+	}
+	if charge.Status != string(stripe.ChargeStatusSucceeded) || charge.Amount <= 0 || charge.AmountRefunded <= 0 {
 		return nil
 	}
-	if charge.Status != stripe.ChargeStatusSucceeded || charge.Amount <= 0 || charge.AmountRefunded <= 0 {
-		return nil
+	piId, err := charge.paymentIntentId()
+	if err != nil {
+		return fmt.Errorf("decode payment_intent of event %s: %w", event.ID, err)
 	}
-	if charge.PaymentIntent == nil || charge.PaymentIntent.ID == "" {
+	if piId == "" {
 		log.Printf("Stripe 退款事件没有 payment_intent，不是 Checkout 充值: charge=%s\n", charge.ID)
 		return nil
 	}
-	piId := charge.PaymentIntent.ID
 
 	tradeNo, err := lookupStripeTradeNo(piId)
 	if err != nil {
@@ -269,6 +321,10 @@ func stripeChargeRefunded(event stripe.Event) error {
 
 func stripeSessionCompleted(event stripe.Event) error {
 	referenceId := event.GetObjectValue("client_reference_id")
+	if link := fromPaymentLink(event); link != "" {
+		log.Printf("Stripe Checkout 会话来自 Payment Link，不是这条链路的充值，不处理: payment_link=%s, client_reference_id=%s\n", link, referenceId)
+		return nil
+	}
 	status := event.GetObjectValue("status")
 	if status != "complete" {
 		log.Printf("Stripe Checkout 状态异常: %s, 订单: %s\n", status, referenceId)
@@ -337,6 +393,10 @@ func fetchStripeNetAmount(paymentIntentId string) (netTotal int64, currency stri
 
 func stripeSessionExpired(event stripe.Event) {
 	referenceId := event.GetObjectValue("client_reference_id")
+	if fromPaymentLink(event) != "" {
+		// 同 stripeSessionCompleted：这个会话上的订单号是付款人自己填的，不能据此把一笔充值订单标成过期。
+		return
+	}
 	if referenceId == "" {
 		log.Println("Stripe Webhook 过期事件未提供订单号")
 		return
