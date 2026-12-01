@@ -67,6 +67,14 @@ var (
 	ErrSubUserInheritsBilling = &SubUserError{"The tier and channel discounts of a team member follow the owner account and cannot be changed here."}
 	// ErrSubUserHasNoSeats 表示试图给子用户设置席位：子用户不能再有子用户。
 	ErrSubUserHasNoSeats = &SubUserError{"Team member accounts cannot have seats."}
+	// ErrSubUserRemoved 表示这个子用户已经被删除。删除不能撤销：登录信息已经清掉，余额已经归到主用户，
+	// 管理员的接口也不能再改它（否则可以把它的状态改回启用）。
+	ErrSubUserRemoved = &SubUserError{"This team member has been removed and can no longer be changed."}
+	// ErrSubUserChangedSinceLoaded 表示管理员保存子用户时带回来的状态或 access token 与库里的不一样。
+	// 这两项不通过管理员的保存接口改（状态用启用和禁用，access token 只在重置密码时换）。后台的表单会把
+	// 读到的整个对象带回来：表单打开之后主用户禁用了这个成员、重置了它的密码，带回来的就是旧值，
+	// 照着写会把主用户做的事撤销掉。
+	ErrSubUserChangedSinceLoaded = &SubUserError{"This team member was changed after this page was loaded. Reload the page and try again."}
 )
 
 // SubUserSchemaProbeInterval 是确认“表结构还没有就绪”之后，隔多久再查一次。

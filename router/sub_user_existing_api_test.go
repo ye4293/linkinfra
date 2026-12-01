@@ -10,6 +10,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // 有了子用户之后，现有接口（登录、读自己的资料、管理员改用户、删除用户）的行为。
@@ -258,15 +259,16 @@ func TestAdminUpdateSubUserRestrictions(t *testing.T) {
 		require.Equal(t, before, env.reload(member.Id), name)
 	}
 
-	// 带回来的分组、折扣和角色与已保存的相同时不算修改；余额、显示名、状态可以改。
+	// 带回来的分组、折扣和角色与已保存的相同时不算修改；余额、显示名可以改。
 	saved := put(`{"id":%d,"display_name":"Member One","group":"Scale","channel_ratios":"","role":1,"quota":250}`, member.Id)
 	require.True(t, saved.Success, saved.Raw)
 	after := env.reload(member.Id)
 	require.Equal(t, "Member One", after.DisplayName)
 	require.EqualValues(t, 250, after.Quota)
 	require.Equal(t, owner.Id, after.ParentId)
-	saved = put(`{"id":%d,"status":2}`, member.Id)
-	require.True(t, saved.Success, saved.Raw)
+	// 状态用启用和禁用的接口改（不从保存接口改，见 TestStaleAdminFormCannotUndoOwnerActions）。
+	managed := env.as(root).call("POST", "/api/user/manage", map[string]string{"username": "member", "action": "disable"})
+	require.True(t, managed.Success, managed.Raw)
 	require.False(t, env.browser().login("member").Success, "被管理员禁用的子用户不能登录")
 
 	// 管理员改了主用户的分组：子用户行上的分组跟着改（包括已删除的），别的用户不动。
@@ -384,6 +386,141 @@ func TestBatchDeleteRejectsTeamAccounts(t *testing.T) {
 	require.Zero(t, remaining)
 	require.True(t, env.as(env.reload(member.Id)).get("/api/user/self").Success, "子用户不受影响")
 	require.Equal(t, http.StatusOK, env.as(owner).get("/api/sub-user/").Status)
+}
+
+// 管理员的用户表单把读到的整个对象带回来保存，其中有状态和 access token；后端按非零字段写库。
+// 表单打开之后，主用户对这个成员做了禁用、重置密码或者删除，管理员再保存：这三件事都不能被
+// 带回来的旧值撤销（禁用被改回启用、作废的 access token 被写回去、删除的成员复活）。
+func TestStaleAdminFormCannotUndoOwnerActions(t *testing.T) {
+	env := newConsoleEnv(t, &model.SubUserTransfer{})
+	root := env.addUser("root", common.RoleRootUser)
+	owner := env.addOwner("owner", 6, func(u *model.User) { u.Quota = 1000 })
+	const changed = "This team member was changed after this page was loaded. Reload the page and try again."
+	const removed = "This team member has been removed and can no longer be changed."
+	// staleSave 打开表单、让 change 发生、再改显示名保存，返回保存的结果。
+	staleSave := func(memberId int, change func()) apiResult {
+		t.Helper()
+		form := env.getUserAsAdmin(root, memberId)
+		change()
+		form["display_name"] = "Saved by admin"
+		return env.putUser(root, form)
+	}
+	manage := func(memberId int, action string) {
+		t.Helper()
+		result := env.as(owner).call("POST", "/api/sub-user/manage", map[string]interface{}{"id": memberId, "action": action})
+		require.True(t, result.Success, result.Raw)
+	}
+
+	// 1. 主用户禁用了成员。
+	disabled := env.newMember(owner, "m-disabled")
+	saved := staleSave(disabled.Id, func() { manage(disabled.Id, "disable") })
+	require.False(t, saved.Success, saved.Raw)
+	require.Equal(t, changed, saved.Message)
+	row := env.reload(disabled.Id)
+	require.Equal(t, common.UserStatusDisabled, row.Status, "禁用没有被撤销")
+	require.NotEqual(t, "Saved by admin", row.DisplayName, "被拒绝的保存什么都不写")
+	require.False(t, env.browser().login("m-disabled").Success)
+
+	// 2. 主用户重置了成员的密码：旧的 access token 作废。
+	reset := env.newMember(owner, "m-reset")
+	oldToken := env.reload(reset.Id).AccessToken
+	require.NotEmpty(t, oldToken)
+	saved = staleSave(reset.Id, func() {
+		result := env.as(owner).call("PUT", "/api/sub-user/", map[string]interface{}{"id": reset.Id, "password": "another-pass-9"})
+		require.True(t, result.Success, result.Raw)
+	})
+	require.False(t, saved.Success, saved.Raw)
+	require.Equal(t, changed, saved.Message)
+	newToken := env.reload(reset.Id).AccessToken
+	require.NotEqual(t, oldToken, newToken)
+	require.False(t, env.withToken(oldToken).get("/api/user/self").Success, "作废的 access token 没有被写回去")
+	require.True(t, env.withToken(newToken).get("/api/user/self").Success)
+
+	// 3. 主用户删除了成员。
+	gone := env.newMember(owner, "m-gone")
+	goneToken := env.reload(gone.Id).AccessToken
+	saved = staleSave(gone.Id, func() { manage(gone.Id, "delete") })
+	require.False(t, saved.Success, saved.Raw)
+	require.Equal(t, removed, saved.Message)
+	deleted := env.reload(gone.Id)
+	require.Equal(t, common.UserStatusDeleted, deleted.Status, "删除的成员没有复活")
+	require.True(t, strings.HasPrefix(deleted.Username, "deleted_"), deleted.Username)
+	require.NotEqual(t, goneToken, deleted.AccessToken)
+	require.False(t, env.withToken(goneToken).get("/api/user/self").Success)
+	// 已经删除的成员不能再编辑，也不能用启用、禁用把它放回来。
+	saved = env.putUser(root, map[string]interface{}{"id": gone.Id, "display_name": "Edited after removal", "status": common.UserStatusEnabled})
+	require.False(t, saved.Success, saved.Raw)
+	require.Equal(t, removed, saved.Message)
+	// 重新读出它的表单原样保存同样不行（它的用户名已经改成 deleted_ 开头的一长串，先被用户名的长度校验拦住，
+	// 已删除的主用户也是这样）。
+	goneForm := env.getUserAsAdmin(root, gone.Id)
+	goneForm["display_name"] = "Edited after removal"
+	saved = env.putUser(root, goneForm)
+	require.False(t, saved.Success, saved.Raw)
+	for _, action := range []string{"enable", "disable", "promote", "demote"} {
+		result := env.as(root).call("POST", "/api/user/manage", map[string]string{"username": deleted.Username, "action": action})
+		require.False(t, result.Success, "%s: %s", action, result.Raw)
+		require.Equal(t, removed, result.Message, action)
+	}
+	require.Equal(t, deleted, env.reload(gone.Id))
+	require.Len(t, env.listMembers(owner, "").List, 2, "列表里仍然只有两个成员")
+
+	// 4. 成员的状态不通过这个接口改（改状态用启用和禁用），access token 也不能从这里写。
+	plain := env.newMember(owner, "m-plain")
+	before := env.reload(plain.Id)
+	for name, body := range map[string]map[string]interface{}{
+		"改状态":            {"id": plain.Id, "status": common.UserStatusDisabled},
+		"写 access token": {"id": plain.Id, "access_token": "chosen-by-someone"},
+	} {
+		result := env.putUser(root, body)
+		require.False(t, result.Success, "%s: %s", name, result.Raw)
+		require.Equal(t, changed, result.Message, name)
+		require.Equal(t, before, env.reload(plain.Id), name)
+	}
+	// 管理员仍然可以禁用和启用成员。
+	result := env.as(root).call("POST", "/api/user/manage", map[string]string{"username": "m-plain", "action": "disable"})
+	require.True(t, result.Success, result.Raw)
+	require.Equal(t, common.UserStatusDisabled, env.reload(plain.Id).Status)
+	result = env.as(root).call("POST", "/api/user/manage", map[string]string{"username": "m-plain", "action": "enable"})
+	require.True(t, result.Success, result.Raw)
+
+	// 5. 没有人动过它的时候，表单原样带回的状态和 access token 不算修改，照常保存。
+	saved = staleSave(plain.Id, func() {})
+	require.True(t, saved.Success, saved.Raw)
+	after := env.reload(plain.Id)
+	require.Equal(t, "Saved by admin", after.DisplayName)
+	require.Equal(t, before.AccessToken, after.AccessToken)
+	require.Equal(t, common.UserStatusEnabled, after.Status)
+
+	// 主用户的操作正好落在“比较带回来的值”和“写库”之间：带回来的值比较时还和库里的一样，
+	// 所以保存照常进行，但这两项不参与写入，主用户刚做的事不会被盖掉。
+	form := env.getUserAsAdmin(root, plain.Id)
+	form["display_name"] = "Saved meanwhile"
+	env.beforeNextUserUpdate(func(conn *gorm.DB) {
+		require.NoError(t, conn.Model(&model.User{}).Where("id = ?", plain.Id).Updates(map[string]interface{}{
+			"status": common.UserStatusDisabled, "access_token": "rotated-in-between",
+		}).Error)
+	})
+	saved = env.putUser(root, form)
+	require.True(t, saved.Success, saved.Raw)
+	after = env.reload(plain.Id)
+	require.Equal(t, "Saved meanwhile", after.DisplayName)
+	require.Equal(t, common.UserStatusDisabled, after.Status, "主用户刚做的禁用没有被盖掉")
+	require.Equal(t, "rotated-in-between", after.AccessToken, "刚换的 access token 没有被盖掉")
+
+	// 6. 主用户（不是成员）的保存行为不变：状态仍然可以从这里改。
+	solo := env.addUser("solo", common.RoleCommonUser)
+	result = env.as(root).call("PUT", "/api/user/", map[string]interface{}{"id": solo.Id, "status": common.UserStatusDisabled})
+	require.True(t, result.Success, result.Raw)
+	require.Equal(t, common.UserStatusDisabled, env.reload(solo.Id).Status)
+	// 已经删除的主用户，管理员仍然可以用启用把状态改回来（原有的行为，这次的限制只针对成员）。
+	result = env.as(root).call("POST", "/api/user/manage", map[string]string{"username": "solo", "action": "delete"})
+	require.True(t, result.Success, result.Raw)
+	deletedSolo := env.reload(solo.Id)
+	require.Equal(t, common.UserStatusDeleted, deletedSolo.Status)
+	result = env.as(root).call("POST", "/api/user/manage", map[string]string{"username": deletedSolo.Username, "action": "enable"})
+	require.True(t, result.Success, result.Raw)
+	require.Equal(t, common.UserStatusEnabled, env.reload(solo.Id).Status)
 }
 
 // 发布期间的一个时序：后台的表单在主节点加列之前打开（由先启动的新版本实例提供数据），

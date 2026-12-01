@@ -569,8 +569,14 @@ func UpdateUser(c *gin.Context) {
 	groupChanged := updatedUser.Group != "" && updatedUser.Group != originUser.Group
 	if originUser.ParentId != 0 {
 		// 子用户：等级分组和渠道折扣跟随主用户，不能单独改；不能有席位；不能当管理员。
+		// 已经删除的不能再改；状态和 access token 不从这里写（见 ErrSubUserChangedSinceLoaded）。
 		var denied error
 		switch {
+		case originUser.Status == common.UserStatusDeleted:
+			denied = model.ErrSubUserRemoved
+		case updatedUser.Status != 0 && updatedUser.Status != originUser.Status,
+			updatedUser.AccessToken != "" && updatedUser.AccessToken != originUser.AccessToken:
+			denied = model.ErrSubUserChangedSinceLoaded
 		case updatedUser.Role > common.RoleCommonUser:
 			denied = model.ErrSubUserCannotBeAdmin
 		case groupChanged || ratiosChanged:
@@ -585,6 +591,10 @@ func UpdateUser(c *gin.Context) {
 			})
 			return
 		}
+		// 带回来的值与库里的相同，才会走到这里。仍然不让它们参与下面的写入：上面的比较和写入之间
+		// 主用户的操作可能正好落进来，那时再把读到的旧值写回去就又撤销了它。
+		updatedUser.Status = 0
+		updatedUser.AccessToken = ""
 	}
 	if seatsChanged {
 		// 先写席位：它校验不过或者写不进去时，这次保存的其他字段也不生效。
@@ -913,6 +923,14 @@ func ManageUser(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "Cannot update a user with equal or higher permissions.",
+		})
+		return
+	}
+	if user.ParentId != 0 && user.Status == common.UserStatusDeleted {
+		// 已经删除的子用户不能再启用、禁用或者升降级：删除不能撤销。
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": model.ErrSubUserRemoved.Error(),
 		})
 		return
 	}

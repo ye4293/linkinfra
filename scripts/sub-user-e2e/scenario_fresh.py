@@ -214,6 +214,41 @@ try:
     check(not server.login("carol", "carol-pass-1").ok and server.login("carol", "carol-pass-2").ok, "旧密码登不上新账号")
     check(server.call("GET", "/api/user/self", owner).data["sub_user_seats_used"] == 2, "个人资料里已用的席位是 2")
 
+    print("== 管理员的旧表单不能撤销主用户的操作")
+    # 后台的用户表单把读到的整个对象带回来保存，其中有状态和 access token。表单打开之后主用户对这个成员
+    # 做了禁用、重置密码或者删除，管理员再保存：带回来的旧值不能把这三件事撤销。
+    dora_id = server.call("POST", "/api/sub-user/", owner, {"username": "dora", "password": "dora-pass-1"}).data["id"]
+    CHANGED = "This team member was changed after this page was loaded. Reload the page and try again."
+    REMOVED = "This team member has been removed and can no longer be changed."
+
+    def stale_save(change):
+        form = server.call("GET", "/api/user/%d" % dora_id, root).data
+        change()
+        form["display_name"] = "Saved by admin"
+        return server.call("PUT", "/api/user/", root, form)
+
+    def dora_row():
+        return query(RUN, "SELECT username, status, access_token, display_name FROM users WHERE id = ?", (dora_id,))[0]
+
+    saved = stale_save(lambda: server.call("POST", "/api/sub-user/manage", owner, {"id": dora_id, "action": "disable"}))
+    check(not saved.ok and saved.message == CHANGED and dora_row()["status"] == 2, "主用户禁用成员之后，管理员保存旧表单被拒绝，成员仍然是禁用的", saved)
+    check(not server.login("dora", "dora-pass-1").ok, "被禁用的成员不能登录")
+    check(server.call("POST", "/api/sub-user/manage", owner, {"id": dora_id, "action": "enable"}).ok, "主用户重新启用它")
+    old_token = dora_row()["access_token"]
+    saved = stale_save(lambda: server.call("PUT", "/api/sub-user/", owner, {"id": dora_id, "password": "dora-pass-2"}))
+    check(not saved.ok and saved.message == CHANGED and dora_row()["access_token"] != old_token,
+          "主用户重置密码之后，管理员保存旧表单被拒绝，作废的 access token 没有被写回去", saved)
+    check(not server.call("GET", "/api/user/self", old_token).ok, "旧的 access token 不能用")
+    fine = stale_save(lambda: None)
+    check(fine.ok and dora_row()["display_name"] == "Saved by admin", "没有人动过它的时候，管理员照常保存", fine)
+    saved = stale_save(lambda: server.call("POST", "/api/sub-user/manage", owner, {"id": dora_id, "action": "delete"}))
+    row = dora_row()
+    check(not saved.ok and saved.message == REMOVED and row["status"] == 3 and row["username"].startswith("deleted_"),
+          "主用户删除成员之后，管理员保存旧表单被拒绝，成员没有复活", saved)
+    revived = server.call("POST", "/api/user/manage", root, {"username": row["username"], "action": "enable"})
+    check(not revived.ok and revived.message == REMOVED and dora_row()["status"] == 3, "已删除的成员不能用启用把它放回来", revived)
+    check(server.call("GET", "/api/user/self", owner).data["sub_user_seats_used"] == 2, "已用的席位还是 2")
+
     print("== Stripe webhook：退款事件")
     # 真实的 Stripe 退款要向 Stripe 查订单号，本地没有可用的密钥，所以这里只验证不需要查询的部分：
     # 路由接上了、验签生效、不处理的事件不动数据。扣回的规则在单元测试里（model/topup_refund_test.go）。
