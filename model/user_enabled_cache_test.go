@@ -28,7 +28,7 @@ func TestUserStatusChangeTakesEffectImmediatelyWithCache(t *testing.T) {
 	t.Run("禁用和重新启用", func(t *testing.T) {
 		user := newUser(1, "toggle")
 		require.True(t, enabled(user.Id))
-		cached, ok := fake.Get("user_enabled:1")
+		cached, ok := fake.Get("user_enabled:v2:1")
 		require.True(t, ok, "第一次读取之后应当写入缓存")
 		require.Equal(t, "1", cached)
 
@@ -53,7 +53,7 @@ func TestUserStatusChangeTakesEffectImmediatelyWithCache(t *testing.T) {
 
 		// 缓存里留着过期的“不可用”（例如别的实例写入的旧值）时，再点一次启用可以把它清掉，
 		// 即使库里的状态本来就是启用。
-		fake.Set("user_enabled:7", "0")
+		fake.Set("user_enabled:v2:7", "0")
 		require.False(t, enabled(user.Id))
 		require.NoError(t, UpdateUserStatusAndRole(user.Id, common.UserStatusEnabled, 0))
 		require.True(t, enabled(user.Id))
@@ -64,7 +64,7 @@ func TestUserStatusChangeTakesEffectImmediatelyWithCache(t *testing.T) {
 		require.NoError(t, db.First(&stored, user.Id).Error)
 		require.Equal(t, common.RoleAdminUser, stored.Role)
 		require.Equal(t, common.UserStatusEnabled, stored.Status)
-		_, ok := fake.Get("user_enabled:7")
+		_, ok := fake.Get("user_enabled:v2:7")
 		require.True(t, ok, "只改角色时不应该清状态缓存")
 	})
 
@@ -89,7 +89,7 @@ func TestUserStatusChangeTakesEffectImmediatelyWithCache(t *testing.T) {
 		require.True(t, enabled(user.Id))
 		require.True(t, enabled(other.Id))
 		require.NoError(t, (&User{Id: user.Id, DisplayName: "renamed"}).Update(false))
-		_, ok := fake.Get("user_enabled:6")
+		_, ok := fake.Get("user_enabled:v2:6")
 		require.True(t, ok)
 		require.True(t, enabled(user.Id))
 	})

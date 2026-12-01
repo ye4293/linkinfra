@@ -54,17 +54,6 @@ type User struct {
 	SubUserSeats int `json:"sub_user_seats" gorm:"type:int;default:-1;column:sub_user_seats"`
 }
 
-// userReadOmits 是把用户读出来返回给接口时不取的列。
-//
-// 密码不出库。parent_id 和 sub_user_seats 在发布期间可能还不存在（见 subUserSchemaReady），
-// 而 Omit 会让 GORM 把其余的列逐个点名，点到不存在的列整条查询就报错，所以这时一并不取。
-func userReadOmits() []string {
-	if subUserSchemaReady() {
-		return []string{"password"}
-	}
-	return []string{"password", "parent_id", "sub_user_seats"}
-}
-
 // ChannelRatios 的解析和取值见 channel_billing_tag.go：UserChannelRatios.Resolve 是取值顺序的唯一定义，
 // 这里不再保留只认渠道类型的读写方法（它们读不到计费标签折扣，回写还会把标签项抹掉）。
 
@@ -93,19 +82,21 @@ func GetCurrentPageUsersAndCount(page int, pageSize int) (users []*User, total i
 	offset := (page - 1) * pageSize
 
 	// 获取当前页面的用户列表，忽略密码字段
-	err = DB.Order("id desc").Limit(pageSize).Offset(offset).Omit(userReadOmits()...).Find(&users).Error
+	read := beginUserRead()
+	err = DB.Order("id desc").Limit(pageSize).Offset(offset).Omit(read.omits()...).Find(&users).Error
 	if err != nil {
 		return nil, total, err
 	}
-	fillSubUserDefaultsBeforeSchema(users...)
+	read.fill(users...)
 
 	// 返回用户列表、总数以及可能的错误信息
 	return users, total, nil
 }
 
 func GetAllUsers(startIdx int, num int) (users []*User, err error) {
-	err = DB.Order("id desc").Limit(num).Offset(startIdx).Omit(userReadOmits()...).Where("status != ?", common.UserStatusDeleted).Find(&users).Error
-	fillSubUserDefaultsBeforeSchema(users...)
+	read := beginUserRead()
+	err = DB.Order("id desc").Limit(num).Offset(startIdx).Omit(read.omits()...).Where("status != ?", common.UserStatusDeleted).Find(&users).Error
+	read.fill(users...)
 	return users, err
 }
 
@@ -117,7 +108,8 @@ func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (u
 	// 原实现是给 PG 单开一个分支、把 id 条件整个删掉 —— 那不是兼容而是
 	// 放弃功能：管理员在 PG 上输入用户 ID 会搜不到人，且不报错。
 	// 与 channel.go / redemption.go / log.go 的处理方式对齐。
-	query := DB.Omit(userReadOmits()...).
+	read := beginUserRead()
+	query := DB.Omit(read.omits()...).
 		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
 			helper.String2Int(keyword), likeKeyword, likeKeyword, likeKeyword)
 	if status != nil {
@@ -135,17 +127,18 @@ func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (u
 
 	// 分页查询
 	err = query.Order("id DESC").Offset(offset).Limit(pageSize).Find(&users).Error
-	fillSubUserDefaultsBeforeSchema(users...)
+	read.fill(users...)
 	return users, total, err
 }
 
 func SearchUsers(keyword string) (users []*User, err error) {
 	// 同上：统一用 String2Int，不再为 PG 砍掉 id 搜索
-	err = DB.Omit(userReadOmits()...).
+	read := beginUserRead()
+	err = DB.Omit(read.omits()...).
 		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
 			helper.String2Int(keyword), keyword+"%", keyword+"%", keyword+"%").
 		Find(&users).Error
-	fillSubUserDefaultsBeforeSchema(users...)
+	read.fill(users...)
 	return users, err
 }
 
@@ -155,12 +148,13 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	}
 	user := User{Id: id}
 	var err error = nil
+	read := beginUserRead()
 	if selectAll {
 		err = DB.First(&user, "id = ?", id).Error
 	} else {
-		err = DB.Omit(userReadOmits()...).First(&user, "id = ?", id).Error
+		err = DB.Omit(read.omits()...).First(&user, "id = ?", id).Error
 	}
-	fillSubUserDefaultsBeforeSchema(&user)
+	read.fill(&user)
 	return &user, err
 }
 
@@ -180,9 +174,14 @@ func GetUserIdByAffCode(affCode string) (int, error) {
 	if affCode == "" {
 		return 0, errors.New("affCode is required")
 	}
-	// 读整行：要看 parent_id，而这一列在发布期间可能还不存在，SELECT * 不依赖它。
+	// 只读 id 和归属，不读整行（理由见 readRelayUser）：读整行的语句在 users 加列之后会失败，
+	// 而注册的两个入口都把这里的错误当成“没有邀请人”，注册照常成功，邀请关系就悄悄丢了。
 	var user User
-	if err := DB.First(&user, "aff_code = ?", affCode).Error; err != nil {
+	err := readRelayUser([]string{"id"}, func(query *gorm.DB) error {
+		user = User{}
+		return query.First(&user, "aff_code = ?", affCode).Error
+	})
+	if err != nil {
 		return 0, err
 	}
 	// 子用户不能当邀请人。它们本来就没有邀请码，这里是防止库里的数据被直接改过。
@@ -741,9 +740,12 @@ func IsUserEnabled(userId int) (bool, error) {
 	if userId == 0 {
 		return false, errors.New("user id is empty")
 	}
-	// 只读要用的列，不读整行，理由见 relayUserColumns。
+	// 只读要用的列，不读整行，理由见 readRelayUser。
 	var user User
-	err := DB.Select(relayUserColumns("status")).Where("id = ?", userId).Limit(1).Find(&user).Error
+	err := readRelayUser([]string{"status"}, func(query *gorm.DB) error {
+		user = User{}
+		return query.Where("id = ?", userId).Limit(1).Find(&user).Error
+	})
 	if err != nil {
 		return false, err
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/songquanpeng/one-api/common/logger"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // 子用户：users.parent_id 指向所属的主用户，0 表示这个账号本身是主用户。
@@ -81,13 +82,23 @@ var (
 // 是变量而不是常量：测试里要调它来模拟“这个实例还不知道主节点已经完成迁移”的那几秒。
 var SubUserSchemaProbeInterval = 5 * time.Second
 
+// subUserSchemaRetryAfterError 是探测的查询出错（不知道有没有就绪）之后，隔多久再查一次。
+// 是变量而不是常量：测试里要把它调成 0。
+var subUserSchemaRetryAfterError = time.Second
+
 var (
 	// subUserSchemaReadyFor 记下已经确认过有这两列的数据库连接。按连接记而不是记一个布尔值：
 	// 测试会把全局 DB 换成别的库，换过之后要重新确认。
 	subUserSchemaReadyFor atomic.Pointer[gorm.DB]
 	subUserSchemaMu       sync.Mutex
+	// 下面几项由 subUserSchemaMu 保护，说的都是 subUserSchemaProbedDB 这一个连接。
 	subUserSchemaProbedDB *gorm.DB
+	// subUserSchemaProbedAt 是上一次得出“还没有就绪”的时间。
 	subUserSchemaProbedAt time.Time
+	// subUserSchemaSeenMissing 表示数据库曾经明确回答过“还没有就绪”。
+	subUserSchemaSeenMissing bool
+	// subUserSchemaErroredAt 是上一次探测出错、并且按“已经就绪”处理的时间。
+	subUserSchemaErroredAt time.Time
 )
 
 // subUserSchemaReady 报告子用户用到的表结构是否已经全部就绪：users 的 parent_id 和 sub_user_seats 两列、
@@ -99,29 +110,150 @@ var (
 //
 // 确认存在之后不再查询；不存在时最多每 SubUserSchemaProbeInterval 查一次。
 // 不要在事务里调用：查询用的是全局连接，连接池只有一个连接时（SQLite）会和事务互相等待。
+//
+// “还没有就绪”只在数据库明确这样回答时才成立（见 probeSubUserSchema）。探测的查询因为别的原因失败
+// （连接断了、超时）时不知道答案：
+//   - 之前明确查到过没有就绪：维持这个结论，过一个间隔再查；
+//   - 这个进程还没有得到过明确的答案：按已经就绪处理，不记住，很快再查。
+//
+// 后一种是有意的选择。功能上线之后表结构一直都在，这时猜“没有就绪”是错的，而且错得没有声音：
+// 所有“没有就绪”的分支都假定库里没有子用户，于是主用户已被禁用的子用户照常可用、子用户不按主用户的
+// 折扣计价（结果还会进缓存）、退款不从子用户扣回、删除子用户不退余额。
+//
+// 猜“已经就绪”而实际没有时（只可能是发布期间、新版本的实例先于主节点启动，而且它的第一次探测就出了错）：
+//   - 点名新列的查询会报“没有这一列”。大多数地方就是这次请求失败，下一次探测纠正；
+//   - 每个 API 请求都要跑的三条读用户的查询不能这样：其中计价那一条出错时折扣按 1.0 算，按邀请码找邀请人
+//     那一条出错时被当成没有邀请人，都没有声音。它们拿到“没有这一列”时自己纠正（见 readRelayUser）；
+//   - 读整行的查询不报错，读出来的是零值。所以把席位返回给后台表单的地方（等级配置的读取接口）
+//     只认确认过的就绪（SubUserSchemaConfirmed），不认猜的。
 func subUserSchemaReady() bool {
+	ready, _ := subUserSchemaState()
+	return ready
+}
+
+// subUserSchemaState 是 subUserSchemaReady 的实现，另外说明这个结论是不是确认过的：
+// confirmed 只在数据库明确回答过“都在”时为 true；ready 为 true 而 confirmed 为 false 是探测出了错、猜的。
+func subUserSchemaState() (ready bool, confirmed bool) {
 	db := DB
 	if db == nil {
-		return false
+		return false, false
 	}
 	if subUserSchemaReadyFor.Load() == db {
-		return true
+		return true, true
 	}
 	subUserSchemaMu.Lock()
 	defer subUserSchemaMu.Unlock()
 	if subUserSchemaReadyFor.Load() == db {
-		return true
+		return true, true
 	}
 	now := time.Now()
-	if subUserSchemaProbedDB == db && now.Sub(subUserSchemaProbedAt) < SubUserSchemaProbeInterval {
+	if subUserSchemaProbedDB != db {
+		// 换了连接（只在测试里发生）：之前的结论属于另一个库。
+		subUserSchemaProbedDB = db
+		subUserSchemaProbedAt, subUserSchemaErroredAt, subUserSchemaSeenMissing = time.Time{}, time.Time{}, false
+	}
+	if subUserSchemaSeenMissing && now.Sub(subUserSchemaProbedAt) < SubUserSchemaProbeInterval {
+		return false, false
+	}
+	if !subUserSchemaSeenMissing && !subUserSchemaErroredAt.IsZero() && now.Sub(subUserSchemaErroredAt) < subUserSchemaRetryAfterError {
+		return true, false
+	}
+	probed, err := probeSubUserSchema(db)
+	// 间隔从探测返回的时候算起，不从它开始的时候：数据库没有响应时探测本身就可能比间隔还久，
+	// 按开始的时间记的话，排在这把锁后面的每一个调用都会再探测一次、再等一次。
+	now = time.Now()
+	switch {
+	case err != nil && subUserSchemaSeenMissing:
+		subUserSchemaProbedAt = now
+		logger.SysError("failed to probe the sub-user schema, still treating it as not ready: " + err.Error())
+		return false, false
+	case err != nil:
+		subUserSchemaErroredAt = now
+		logger.SysError("failed to probe the sub-user schema, treating it as ready until the next probe: " + err.Error())
+		return true, false
+	case !probed:
+		subUserSchemaSeenMissing, subUserSchemaProbedAt = true, now
+		return false, false
+	default:
+		subUserSchemaReadyFor.Store(db)
+		return true, true
+	}
+}
+
+// noteSubUserSchemaMissing 在一条点名新列的查询得到“没有这一列”之后调用：这是数据库明确的回答，
+// 与探测得出“还没有就绪”等价，记下来，之后按没有就绪处理，过一个间隔再探测。
+// 已经确认过就绪的不动：列不会凭空消失，那种情况让错误照常报出去。
+func noteSubUserSchemaMissing(db *gorm.DB) {
+	if db == nil {
+		return
+	}
+	subUserSchemaMu.Lock()
+	defer subUserSchemaMu.Unlock()
+	if subUserSchemaReadyFor.Load() == db {
+		return
+	}
+	if subUserSchemaProbedDB != db {
+		subUserSchemaProbedDB = db
+		subUserSchemaErroredAt = time.Time{}
+	}
+	subUserSchemaSeenMissing, subUserSchemaProbedAt = true, time.Now()
+}
+
+// probeSubUserSchema 查子用户用到的表结构是不是都在：每一处读一行，点名要确认的列。
+// 数据库明确回答“没有这一列”或“没有这张表”时返回 (false, nil)；查询因为别的原因失败时返回 err。
+//
+// 不用 Migrator().HasColumn / HasTable：它们把查询的错误丢掉、直接返回 false，
+// 一次连接失败就会被当成“还没有就绪”。
+func probeSubUserSchema(db *gorm.DB) (ready bool, err error) {
+	// 没有就绪时这几条查询每隔几秒失败一次，是预期之中的，不让 GORM 把它们当成错误打出来。
+	quiet := db.Session(&gorm.Session{NewDB: true, Logger: gormlogger.Discard})
+	checks := []func() error{
+		func() error {
+			var users []User
+			return quiet.Select("parent_id", "sub_user_seats").Limit(1).Find(&users).Error
+		},
+		func() error {
+			var configs []GroupConfig
+			return quiet.Select(groupConfigSeatsColumn).Limit(1).Find(&configs).Error
+		},
+		func() error {
+			var transfers []SubUserTransfer
+			return quiet.Select("id").Limit(1).Find(&transfers).Error
+		},
+	}
+	for _, check := range checks {
+		if err := check(); err != nil {
+			if isMissingSchemaError(err) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// isMissingSchemaError 判断数据库的报错是不是“没有这一列”或“没有这张表”。
+//
+// 按报错的文本判断，理由同 isDuplicateKeyError。PostgreSQL 的文字会随服务端的语言设置变，
+// 认的是报错里带的 SQLSTATE；MySQL 认的是错误号。
+func isMissingSchemaError(err error) bool {
+	if err == nil {
 		return false
 	}
-	subUserSchemaProbedDB, subUserSchemaProbedAt = db, now
-	migrator := db.Migrator()
-	if migrator.HasColumn(&User{}, "parent_id") && migrator.HasColumn(&User{}, "sub_user_seats") &&
-		migrator.HasColumn(&GroupConfig{}, groupConfigSeatsColumn) && migrator.HasTable(&SubUserTransfer{}) {
-		subUserSchemaReadyFor.Store(db)
-		return true
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"sqlstate 42703", // postgres：undefined_column
+		"sqlstate 42p01", // postgres：undefined_table
+		"no such column", // sqlite
+		"no such table",  // sqlite
+		"error 1054 (",   // mysql：Unknown column
+		"error 1054:",    // mysql，旧版本驱动的写法
+		"error 1146 (",   // mysql：Table doesn't exist
+		"error 1146:",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
 	}
 	return false
 }
@@ -131,15 +263,42 @@ func SubUserSchemaReady() bool {
 	return subUserSchemaReady()
 }
 
-// fillSubUserDefaultsBeforeSchema 在表结构还没有就绪时，把读出来的用户的席位设置标成“按等级”（-1）。
+// SubUserSchemaConfirmed 只在数据库明确回答过“表结构都在”时返回 true；探测出了错、按已经就绪处理的
+// 那一小段时间里返回 false。
 //
-// 这时库里还没有 sub_user_seats 这一列，读出来的是 Go 的零值 0，而 0 的含义是“管理员把这个账号的席位
-// 设成了 0”。后台的用户表单会把读到的整个对象带回来保存：如果表单是在加列之前打开的、加列之后才保存，
-// 带回来的 0 就会被当成一次修改，把这个账号的席位写成 0。加列之后这一列的默认值是 -1，这里先按它返回。
+// 把读整行得到的新列的值返回给后台表单的地方用它：列还不存在时读整行不报错，读出来的是零值 0，
+// 表单把它带回来保存，就会把迁移之后的真实值盖成 0。这种地方宁可暂时不返回这个字段。
+func SubUserSchemaConfirmed() bool {
+	_, confirmed := subUserSchemaState()
+	return confirmed
+}
+
+// userRead 是“把用户读出来返回给接口”的一次读取对表结构的判断：读之前问一次（beginUserRead），
+// 不取哪些列（omits）和读完补什么默认值（fill）都按这一次的答案来。
+//
+// 两处各问各的话，两次之间表结构可能正好就绪（主节点刚迁移完，这个实例的探测间隔正好到期）：
+// 读的时候没有取 sub_user_seats，读完又不补默认值，返回的就是 Go 的零值 0。0 的含义是“管理员把这个账号的
+// 席位设成了 0”，后台的用户表单把读到的整个对象带回来保存，这个账号的席位就真的被写成 0。
 //
 // 只用在不在事务里的读取上（见 subUserSchemaReady 关于事务的说明）。
-func fillSubUserDefaultsBeforeSchema(users ...*User) {
-	if subUserSchemaReady() {
+type userRead struct{ schemaReady bool }
+
+func beginUserRead() userRead {
+	return userRead{schemaReady: subUserSchemaReady()}
+}
+
+// omits 是这次读取不取的列。密码不出库。parent_id 和 sub_user_seats 在发布期间可能还不存在，
+// 而 Omit 会让 GORM 把其余的列逐个点名，点到不存在的列整条查询就报错，所以这时一并不取。
+func (r userRead) omits() []string {
+	if r.schemaReady {
+		return []string{"password"}
+	}
+	return []string{"password", "parent_id", "sub_user_seats"}
+}
+
+// fill 在表结构还没有就绪时，把读出来的用户的席位设置标成“按等级”（-1），也就是加列之后这一列的默认值。
+func (r userRead) fill(users ...*User) {
+	if r.schemaReady {
 		return
 	}
 	for _, user := range users {
@@ -169,8 +328,9 @@ func IsAccountUsable(user *User) (bool, error) {
 	return parent.Status == common.UserStatusEnabled, nil
 }
 
-// relayUserColumns 返回“每个 API 请求都要读的用户查询”该点名的列：调用方要用的几列，
-// 表结构就绪之后再加上 parent_id。
+// readRelayUser 执行一条“每个 API 请求都要读的用户查询”：点名调用方要用的几列（columns），
+// 表结构就绪之后再加上 parent_id。find 在给它的查询上加条件、执行，并返回错误；它可能被调用两次（见下），
+// 每次都要从头填结果。注册时按邀请码找邀请人的查询也用它（出错会被当成没有邀请人）。
 //
 // 这些查询必须点名要读的列，不能读整行（SELECT *）。后端开着预编译语句，而 PostgreSQL 上
 // 表加了列之后，已经预编译的 SELECT * 再执行会报 "cached plan must not change result type"
@@ -184,20 +344,34 @@ func IsAccountUsable(user *User) (bool, error) {
 // parent_id 在发布期间可能还不存在（见 subUserSchemaReady），没有就绪时不读它：读到的 ParentId
 // 是 0，按主用户处理，这时库里也不可能有子用户。就绪前后是两条不同的语句，带 parent_id 的那一条
 // 只会在这一列存在之后才被预编译。
-func relayUserColumns(columns ...string) []string {
-	if subUserSchemaReady() {
-		columns = append(columns, "parent_id")
+//
+// “已经就绪”是猜的（探测出了错，见 subUserSchemaReady）而这一列实际还不存在时，带 parent_id 的那一条
+// 会得到“没有这一列”。这是数据库明确的回答：记下来（noteSubUserSchemaMissing），不带这一列再查一次。
+// 不这样做的话，这次读取以出错告终，而调用方对出错的处理是没有声音的（折扣按 1.0 算、当成没有邀请人）。
+func readRelayUser(columns []string, find func(query *gorm.DB) error) error {
+	db := DB
+	ready, confirmed := subUserSchemaState()
+	if !ready {
+		return find(db.Select(columns))
 	}
-	return columns
+	err := find(db.Select(append(append(make([]string, 0, len(columns)+1), columns...), "parent_id")))
+	if err != nil && !confirmed && isMissingSchemaError(err) {
+		noteSubUserSchemaMissing(db)
+		return find(db.Select(columns))
+	}
+	return err
 }
 
 // billingOwner 返回计价时要看的那个账号：子用户看主用户，主用户看自己。
-// 只读计价用到的几列（id、等级分组、渠道折扣），理由见 relayUserColumns。
+// 只读计价用到的几列（id、等级分组、渠道折扣），理由见 readRelayUser。
 // 用户不存在时返回一个零值的 User，不报错，与原来按列读取时的行为一致。
 func billingOwner(userId int) (*User, error) {
 	var user User
-	if err := DB.Select(relayUserColumns("id", "group", "channel_ratios")).
-		Where("id = ?", userId).Limit(1).Find(&user).Error; err != nil {
+	err := readRelayUser([]string{"id", "group", "channel_ratios"}, func(query *gorm.DB) error {
+		user = User{}
+		return query.Where("id = ?", userId).Limit(1).Find(&user).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	if user.ParentId <= 0 {

@@ -27,8 +27,11 @@ func RecalcUserLevel(userId int) (changed bool, err error) {
 		return false, nil
 	}
 
+	// 只读要用的两列，不读整行（等级配置那一条同样，见 GetGroupConfigsByThresholdDesc）。
+	// 读整行的语句在表加了列之后会失败一次（PostgreSQL 上预编译的语句，见 readRelayUser），
+	// 而这里失败的后果是没有声音的：充值已经入账，等级却没有升，只留下一条日志，要等下一次充值才补上。
 	var user User
-	if err = DB.Where("id = ?", userId).First(&user).Error; err != nil {
+	if err = DB.Select("group", "topup_quota").Where("id = ?", userId).First(&user).Error; err != nil {
 		return false, err
 	}
 

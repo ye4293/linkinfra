@@ -7,10 +7,13 @@
 每个连接上都留着一份）。SQLite 没有这个现象，scenario_rollout.py 在 SQLite 上测不出来。
 
 这个脚本确认的是：
-  - API 转发的请求一个都不失败（鉴权和计价读用户的查询点名了要读的列，见 model.relayUserColumns）；
+  - 一直运行的是新版本的实例时（follower-first，推荐的顺序），API 转发的请求一个都不失败：鉴权、计价、
+    预扣费读用户的查询都点名了要读的列（见 model.relayUserColumns、model.userRemindSettings）；
+  - 一直运行的是上一个版本的实例时（master-first），余额充足的账号的 API 请求不失败；余额不多的账号的请求
+    要走预扣费，上一个版本在那里读整行，会失败（脚本把它打印出来，不算失败项）。这就是推荐先升级非主节点的原因；
   - 控制台和管理后台里读整行的那几条查询（登录、会话校验等，上一个版本就是这样）会失败一两次，然后恢复；
   - 扣费的账目前后一致；
-  - 以后的发布再给 users 加列时，主用户和成员的 API 请求同样不失败。
+  - 以后的发布再给 users 加列时，主用户、成员和余额不多的账号的 API 请求同样不失败。
 
 两种升级顺序各跑一遍（每次要用新启动的 pg-server.mjs）：
 
@@ -91,6 +94,22 @@ def database_errors(log):
     return stale, [line[:220] for line in lines if CACHED_PLAN not in line]
 
 
+LOW_BALANCE = 6000
+LOW_LABEL = "余额不多的账号（走预扣费）"
+
+
+def low_balance_probe(server, key, label):
+    """余额不到预扣额 100 倍的账号：它的请求要走预扣费（model.PreConsumeTokenQuota），那里要读用户的提醒设置。"""
+    return ("转发  %s %s POST /v1/chat/completions" % (label, LOW_LABEL), lambda: server.call("POST", "/v1/chat/completions", key, {
+        "model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]}))
+
+
+def trusted_without_pre_consume(server, user_id):
+    """这个实例的日志里，这个用户有几次“余额充足，不预扣”。"""
+    log = open(server.log_path, encoding="utf-8", errors="replace").read()
+    return log.count("user %d has enough quota" % user_id)
+
+
 def relay_probes(server, key, label):
     def chat():
         return server.call("POST", "/v1/chat/completions", key, {
@@ -139,6 +158,12 @@ try:
         "models": "gpt-3.5-turbo", "group": group, "status": 1}).ok, "创建指向模拟上游的渠道")
     key = old_master.call("POST", "/api/token/", owner, {"name": "owner-key", "expired_time": -1, "unlimited_quota": True})
     owner_key = "sk-" + key.data["key"]
+    # 余额不多的账号：余额不到预扣额的 100 倍，每个请求都走预扣费。
+    check(old_master.call("POST", "/api/user/", root, {"username": "lowbal", "password": "lowbal-pass-1"}).ok, "创建用户 lowbal")
+    low_login = old_master.login("lowbal", "lowbal-pass-1").data
+    low, low_id = low_login["access_token"], low_login["id"]
+    check(old_master.call("PUT", "/api/user/", root, {"id": low_id, "quota": LOW_BALANCE}).ok, "给 lowbal %d 额度" % LOW_BALANCE)
+    low_key = "sk-" + old_master.call("POST", "/api/token/", low, {"name": "low-key", "expired_time": -1, "unlimited_quota": True}).data["key"]
 
     # ---------------------------------------------------------------- 一直运行的那个实例
     if ORDER == "master-first":
@@ -148,7 +173,9 @@ try:
         print("== 先把非主节点换成新版本（库还没有迁移），升级主节点时它一直在运行")
         survivor = start(NEW, 39242, False, "survivor-new-follower")
 
+    low_probe = low_balance_probe(survivor, low_key, "lowbal")
     probes = relay_probes(survivor, owner_key, "owner") + [
+        low_probe,
         ("控制台  登录（root）", lambda: survivor.login("root", "12345678")),
         ("控制台  登录（owner）", lambda: survivor.login("owner", "owner-pass-1")),
         ("控制台  GET /api/user/self", lambda: survivor.call("GET", "/api/user/self", owner)),
@@ -170,6 +197,8 @@ try:
     warm = [run_round(probes, "迁移之前第 %d 轮" % index) for index in (1, 2)]
     chats += 2
     check(not failed_in(warm), "迁移之前这个实例上的请求都正常（语句都预编译好了）", failed_in(warm))
+    check(trusted_without_pre_consume(survivor, owner_id) == 2 and trusted_without_pre_consume(survivor, low_id) == 0,
+          "owner 的请求不预扣，lowbal 的请求走了预扣费", (trusted_without_pre_consume(survivor, owner_id), trusted_without_pre_consume(survivor, low_id)))
     mark = log_size(survivor)
 
     # ---------------------------------------------------------------- 主节点换成新版本（迁移）
@@ -181,7 +210,14 @@ try:
 
     rounds = [run_round(probes, "迁移之后第 %d 轮" % index) for index in range(1, 6)]
     chats += 5
-    check(not failed_in(rounds, "转发"), "API 转发的请求一个都没有失败", failed_in(rounds, "转发"))
+    relay_failed = failed_in(rounds, "转发")
+    if ORDER == "follower-first":
+        check(not relay_failed, "API 转发的请求一个都没有失败（包括余额不多、走预扣费的账号）", relay_failed)
+    else:
+        # 一直运行的是上一个版本：它在预扣费里读整个用户，这条语句在加列之后会失败。
+        check(relay_failed in ([], [low_probe[0]]), "余额充足的账号的 API 请求一个都没有失败", relay_failed)
+        low_failures = sum(1 for outcomes in rounds if outcomes[low_probe[0]] != "ok")
+        print("     上一个版本的实例上，余额不多的账号的请求失败了 %d 次（它在预扣费里读整行）" % low_failures)
     check(not failed_in(rounds[-2:]), "失败过的请求都自己恢复了（最后两轮全部通过）", failed_in(rounds[-2:]))
     stale, other = database_errors(log_since(survivor, mark))
     console_failed = failed_in(rounds)
@@ -199,6 +235,11 @@ try:
     check(usage["quota"] + usage["used_quota"] == 10 * DOLLAR and usage["used_quota"] > 0, "余额加已用正好是 10 美元", usage)
     check(usage["request_count"] == chats and consumed["n"] == chats and consumed["quota"] == usage["used_quota"],
           "%d 次调用都记了账，消费日志的合计等于已用" % chats, (usage, consumed))
+    low_ok = sum(1 for outcomes in warm + rounds if outcomes[low_probe[0]] == "ok")
+    low_usage = query(RUN, "SELECT quota, used_quota, request_count FROM users WHERE id = ?", (low_id,))[0]
+    check(low_usage["quota"] + low_usage["used_quota"] == LOW_BALANCE and low_usage["request_count"] == low_ok and low_ok >= 4,
+          "lowbal 成功的 %d 次调用都记了账，余额加已用正好是 %d；失败的请求没有扣费" % (low_ok, LOW_BALANCE), low_usage)
+    check(trusted_without_pre_consume(survivor, low_id) == 0, "lowbal 的请求自始至终走的是预扣费")
 
     # ---------------------------------------------------------------- 以后的发布再给 users 加列
     print("== 两个实例都是新版本之后：以后的发布再给 users 加列")
@@ -225,12 +266,13 @@ try:
     later = []
     for server, name in ((new_master, "主节点"), (follower, "非主节点")):
         later += relay_probes(server, owner_key, name + " owner") + relay_probes(server, alice_key, name + " alice")
+        later.append(low_balance_probe(server, low_key, name + " lowbal"))
     warm = [run_round(later, "加列之前第 %d 轮" % index) for index in (1, 2, 3)]
     check(not failed_in(warm), "加列之前两个实例上主用户和成员的 API 请求都正常", failed_in(warm))
     marks = {server.name: log_size(server) for server in (new_master, follower)}
     query(RUN, 'ALTER TABLE "users" ADD "added_by_a_later_release" int DEFAULT 0')
     rounds = [run_round(later, "加列之后第 %d 轮" % index) for index in (1, 2, 3)]
-    check(not failed_in(rounds), "加列之后两个实例上主用户和成员的 API 请求一个都没有失败", failed_in(rounds))
+    check(not failed_in(rounds), "加列之后两个实例上主用户、成员和余额不多的账号的 API 请求一个都没有失败", failed_in(rounds))
     for server in (new_master, follower):
         stale, other = database_errors(log_since(server, marks[server.name]))
         check(not stale and not other, "%s 的日志里没有数据库错误" % server.name, (stale + other)[:3])

@@ -568,9 +568,14 @@ func TestPGRelayUserQueriesSurviveAddColumn(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB.SetConnMaxLifetime(2 * time.Second)
 	owner := addTestUser(t, db, 0, "owner", func(u *User) {
-		u.Group, u.ChannelRatios = "Scale", `{"48":0.9}`
+		u.Group, u.ChannelRatios, u.AffCode = "Scale", `{"48":0.9}`, "aff-relay-owner"
 	})
 	plain := addTestUser(t, db, 0, "plain")
+	// 两个等级：Scale 的门槛很高，下面重算等级时谁的等级都不会变（没有写入）。
+	require.NoError(t, db.Create(&[]GroupConfig{
+		{GroupKey: "Start", DisplayName: "Start", Discount: 1},
+		{GroupKey: "Scale", DisplayName: "Scale", Discount: 1, SortOrder: 1, UpgradeThreshold: 1 << 50},
+	}).Error)
 
 	// relay 是鉴权和计价要读的东西；每一轮让很多协程同时调用，连接池里的每个连接上都会有预编译的语句。
 	const callers = 64
@@ -593,6 +598,24 @@ func TestPGRelayUserQueriesSurviveAddColumn(t *testing.T) {
 					if ratio, _ := ratios.Resolve(48, ""); ratio != wantRatio {
 						err = fmt.Errorf("channel ratio %v", ratio)
 					}
+				}
+			}
+			// 预扣费时读余额提醒的设置（余额不多的账号每个 API 请求都走）。
+			if err == nil {
+				_, err = userRemindSettings(userId)
+			}
+			// 注册时按邀请码找邀请人：出错会被当成没有邀请人，邀请关系就悄悄丢了。
+			if err == nil {
+				var inviterId int
+				if inviterId, err = GetUserIdByAffCode("aff-relay-owner"); err == nil && inviterId != owner.Id {
+					err = fmt.Errorf("inviter %d", inviterId)
+				}
+			}
+			// 充值之后重算等级：出错只记一条日志，等级就悄悄没有升。
+			if err == nil {
+				var changed bool
+				if changed, err = RecalcUserLevel(userId); err == nil && changed {
+					err = errors.New("level changed unexpectedly")
 				}
 			}
 			failures[i] = err
@@ -698,4 +721,68 @@ func TestPGRelayUserQueriesSurviveAddColumn(t *testing.T) {
 	require.Empty(t, relay(member.Id, "Scale", 0.9), "relay queries of a member must not fail after a later migration")
 	require.Empty(t, relay(owner.Id, "Scale", 0.9))
 	requireControlFailsThenRecovers()
+}
+
+// 新版本的实例先于主节点启动、第一次探测又出了错：表结构按“已经就绪”处理，而 parent_id 还不存在。
+// 转发路径上读用户的查询拿到“没有这一列”之后自己纠正（见 readRelayUser）。在真实的 PostgreSQL 上确认：
+// 认得出它的报错（SQLSTATE 42703），失败的那条语句不会留在预编译的缓存里妨碍重试。
+func TestPGRelayReadsCorrectThemselvesWhenReadinessWasGuessed(t *testing.T) {
+	db := newPGTestDB(t, &User{}, &GroupConfig{}, &SubUserTransfer{}, &Log{}, &Option{})
+	useSchemaProbeIntervals(t, time.Hour, time.Hour)
+	owner := addTestUser(t, db, 0, "owner", func(u *User) {
+		u.Group, u.ChannelRatios, u.AffCode = "Scale", `{"48":0.9}`, "aff-guess-owner"
+	})
+	dropSubUserColumns(t, db)
+	failing := failNextQueries(t, db, errors.New("unexpected EOF"))
+
+	check := func() error {
+		enabled, err := IsUserEnabled(owner.Id)
+		if err == nil && !enabled {
+			err = errors.New("account reported as not usable")
+		}
+		if err == nil {
+			var group string
+			if group, err = GetUserGroup(owner.Id); err == nil && group != "Scale" {
+				err = fmt.Errorf("group %q", group)
+			}
+		}
+		if err == nil {
+			if ratio, _ := ResolveUserChannelRatio(owner.Id, 48, ""); ratio != 0.9 {
+				err = fmt.Errorf("channel ratio %v", ratio)
+			}
+		}
+		if err == nil {
+			var inviterId int
+			if inviterId, err = GetUserIdByAffCode("aff-guess-owner"); err == nil && inviterId != owner.Id {
+				err = fmt.Errorf("inviter %d", inviterId)
+			}
+		}
+		return err
+	}
+	// 每一条查询各自从“猜的已经就绪”开始。
+	reads := []func() error{
+		func() error { _, err := IsUserEnabled(owner.Id); return err },
+		func() error { _, err := GetUserGroup(owner.Id); return err },
+		func() error {
+			if ratio, _ := ResolveUserChannelRatio(owner.Id, 48, ""); ratio != 0.9 {
+				return fmt.Errorf("channel ratio %v", ratio)
+			}
+			return nil
+		},
+		func() error { _, err := GetUserIdByAffCode("aff-guess-owner"); return err },
+	}
+	for index, read := range reads {
+		guessSchemaReady(t, db, failing)
+		require.NoError(t, read(), "read %d", index)
+		require.False(t, subUserSchemaReady(), "read %d: the answer from the database was recorded", index)
+		require.NoError(t, check(), "read %d", index)
+	}
+	// 许多请求同时撞上：都得到正确的结果。
+	guessSchemaReady(t, db, failing)
+	failures := make([]error, 48)
+	runConcurrently(len(failures), func(i int) { failures[i] = check() })
+	for i, err := range failures {
+		require.NoError(t, err, "caller %d", i)
+	}
+	require.False(t, subUserSchemaReady())
 }

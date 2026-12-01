@@ -343,7 +343,7 @@ func PreConsumeTokenQuota(tokenId int, quota int64) (err error) {
 		return errors.New("Insufficient token amount")
 	}
 
-	user, err := GetUserById(token.UserId, true)
+	user, err := userRemindSettings(token.UserId)
 	if err != nil {
 		return err
 	}
@@ -395,6 +395,19 @@ func PreConsumeTokenQuota(tokenId int, quota int64) (err error) {
 	}
 	err = DecreaseUserQuota(token.UserId, quota)
 	return err
+}
+
+// userRemindSettings 读出余额提醒要用的两项：提醒的阈值和上一次提醒的时间。
+//
+// 只读这两列，不读整行。预扣费是 API 请求会走到的路径（余额不到预扣额 100 倍的账号每个请求都走），
+// 而读整行的语句在 users 加列之后会失败（PostgreSQL 上预编译的语句，见 readRelayUser）：
+// 那个请求会以预扣费失败告终，此前 Redis 里的余额还已经被扣掉了。
+func userRemindSettings(userId int) (*User, error) {
+	var user User
+	if err := DB.Select("user_remind_threshold", "user_last_notice_time").First(&user, "id = ?", userId).Error; err != nil {
+		return nil, err
+	}
+	return &user, nil
 }
 
 func UpdateTokenLastNoticeTime(tokenId int, lastNoticeTime int64) error {

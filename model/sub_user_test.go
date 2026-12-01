@@ -138,7 +138,7 @@ func TestSubUserBillingCachesFollowParent(t *testing.T) {
 		_, err = CacheGetUserChannelRatios(id)
 		require.NoError(t, err)
 	}
-	cached, ok := fake.Get("user_channel_ratios:v2:2")
+	cached, ok := fake.Get("user_channel_ratios:v3:2")
 	require.True(t, ok)
 	require.JSONEq(t, `{"48":0.9}`, cached, "子用户缓存的是主用户的折扣")
 
@@ -146,11 +146,11 @@ func TestSubUserBillingCachesFollowParent(t *testing.T) {
 	require.NoError(t, db.Model(&User{}).Where("id = ?", parent.Id).Update("topup_quota", 5000).Error)
 	RecalcUserLevelAndRefreshCache(parent.Id)
 	require.Equal(t, "Scale", reloadTestUser(t, db, parent.Id).Group)
-	for _, key := range []string{"user_group:1", "user_group:2", "user_group:3"} {
+	for _, key := range []string{"user_group:v2:1", "user_group:v2:2", "user_group:v2:3"} {
 		_, ok := fake.Get(key)
 		require.False(t, ok, "%s 应当被清除", key)
 	}
-	_, ok = fake.Get("user_group:4")
+	_, ok = fake.Get("user_group:v2:4")
 	require.True(t, ok, "别的用户的缓存不受影响")
 	group, err := CacheGetUserGroup(child.Id)
 	require.NoError(t, err)
@@ -160,21 +160,22 @@ func TestSubUserBillingCachesFollowParent(t *testing.T) {
 	require.Equal(t, "Scale", reloadTestUser(t, db, gone.Id).Group)
 	require.Equal(t, "Start", reloadTestUser(t, db, stranger.Id).Group)
 
-	// 折扣缓存：新旧两个 key，主用户和子用户的都清。
+	// 折扣缓存：现在的 key 和旧版本用过的两个 key，主用户和子用户的都清。
 	fake.Set("user_channel_ratios:2", `{"48":0.9}`)
+	fake.Set("user_channel_ratios:v2:2", "")
 	InvalidateUserChannelRatiosCache(parent.Id)
-	for _, key := range []string{"user_channel_ratios:v2:1", "user_channel_ratios:v2:2", "user_channel_ratios:v2:3", "user_channel_ratios:2"} {
+	for _, key := range []string{"user_channel_ratios:v3:1", "user_channel_ratios:v3:2", "user_channel_ratios:v3:3", "user_channel_ratios:v2:2", "user_channel_ratios:2"} {
 		_, ok := fake.Get(key)
 		require.False(t, ok, "%s 应当被清除", key)
 	}
-	_, ok = fake.Get("user_channel_ratios:v2:4")
+	_, ok = fake.Get("user_channel_ratios:v3:4")
 	require.True(t, ok)
 
 	// 清子用户自己的缓存不会波及主用户和别的子用户。
 	_, err = CacheGetUserGroup(parent.Id)
 	require.NoError(t, err)
 	InvalidateUserGroupCache(child.Id)
-	_, ok = fake.Get("user_group:1")
+	_, ok = fake.Get("user_group:v2:1")
 	require.True(t, ok)
 }
 
@@ -262,7 +263,7 @@ func TestSubUserEnabledCacheFollowsParent(t *testing.T) {
 	require.NoError(t, UpdateUserStatusAndRole(parent.Id, common.UserStatusDisabled, 0))
 	require.False(t, enabled(parent.Id))
 	require.False(t, enabled(child.Id), "主用户被禁用后，子用户的令牌应当立即被拒")
-	_, ok := fake.Get("user_enabled:3")
+	_, ok := fake.Get("user_enabled:v2:3")
 	require.True(t, ok, "别的用户的缓存不受影响")
 
 	require.NoError(t, UpdateUserStatusAndRole(parent.Id, common.UserStatusEnabled, 0))
@@ -282,7 +283,7 @@ func TestSubUserEnabledCacheFollowsParent(t *testing.T) {
 	// 子用户自己的状态变化只清自己的缓存。
 	require.True(t, enabled(stranger.Id))
 	require.NoError(t, UpdateUserStatusAndRole(child.Id, common.UserStatusDisabled, 0))
-	_, ok = fake.Get("user_enabled:3")
+	_, ok = fake.Get("user_enabled:v2:3")
 	require.True(t, ok)
 }
 
@@ -333,9 +334,28 @@ func TestRelayUserQueriesNameTheirColumns(t *testing.T) {
 	}
 	seed := func(t *testing.T, db *gorm.DB) (parentId int, childId int) {
 		t.Helper()
-		parent := addTestUser(t, db, 1, "owner", func(u *User) { u.Group, u.ChannelRatios = "Scale", `{"48":0.9}` })
+		parent := addTestUser(t, db, 1, "owner", func(u *User) {
+			u.Group, u.ChannelRatios, u.AffCode, u.UserRemindThreshold = "Scale", `{"48":0.9}`, "aff-owner", 777
+		})
 		child := addTestUser(t, db, 2, "member", childOf(parent.Id), func(u *User) { u.Group, u.ChannelRatios = "Start", `{"48":0.5}` })
 		return parent.Id, child.Id
+	}
+	// 另外两条同样不能读整行的查询：注册时按邀请码找邀请人（出错会被当成没有邀请人，邀请关系悄悄丢掉），
+	// 预扣费时读余额提醒的设置（余额不多的账号每个 API 请求都走）。
+	others := func(t *testing.T, db *gorm.DB, parentId int, inviterColumns []string) {
+		t.Helper()
+		require.Equal(t, [][]string{inviterColumns}, capture(t, db, func() {
+			id, err := GetUserIdByAffCode("aff-owner")
+			require.NoError(t, err)
+			require.Equal(t, parentId, id)
+		}))
+		require.Equal(t, [][]string{{"user_remind_threshold", "user_last_notice_time"}}, capture(t, db, func() {
+			settings, err := userRemindSettings(parentId)
+			require.NoError(t, err)
+			require.EqualValues(t, 777, settings.UserRemindThreshold)
+		}))
+		_, err := userRemindSettings(9999)
+		require.ErrorIs(t, err, gorm.ErrRecordNotFound, "用户不存在时报错，与原来读整行时一样")
 	}
 	ratioOf := func(t *testing.T, userId int) float64 {
 		t.Helper()
@@ -366,6 +386,7 @@ func TestRelayUserQueriesNameTheirColumns(t *testing.T) {
 		require.Equal(t, billing, capture(t, db, func() {
 			require.Equal(t, 0.9, ratioOf(t, childId))
 		}))
+		others(t, db, 1, []string{"id", "parent_id"})
 	})
 
 	// 等级分组的列名 group 在三种数据库里都是保留字。线上版本（v0.1.49）读它的时候按数据库各写各的引号，
@@ -448,6 +469,7 @@ func TestRelayUserQueriesNameTheirColumns(t *testing.T) {
 		require.Equal(t, [][]string{{"id", "group", "channel_ratios"}}, capture(t, db, func() {
 			require.Equal(t, 0.5, ratioOf(t, childId))
 		}))
+		others(t, db, 1, []string{"id"})
 	})
 }
 
@@ -531,7 +553,7 @@ func TestUserQueriesBeforeSubUserColumnsExist(t *testing.T) {
 	require.NoError(t, UpdateUserStatusAndRole(registered.Id, common.UserStatusEnabled, 0))
 	RecalcUserLevelAndRefreshCache(registered.Id)
 	require.Equal(t, "Scale", reloadTestUser(t, db, registered.Id).Group)
-	_, ok := fake.Get("user_group:" + "1")
+	_, ok := fake.Get("user_group:v2:1")
 	require.False(t, ok)
 	InvalidateUserChannelRatiosCache(registered.Id)
 	seats, err := EffectiveSubUserSeats(full)
@@ -574,25 +596,33 @@ func TestInsertAlwaysCreatesMainAccount(t *testing.T) {
 // 主节点的迁移是一条一条执行的，中间有只完成了一部分的时刻：
 // users 的两列、等级配置的席位列、余额流水表四处都在，才算表结构就绪。
 func TestSubUserSchemaReadyNeedsWholeSchema(t *testing.T) {
-	missing := map[string]func(db *gorm.DB) error{
-		"users.parent_id":              func(db *gorm.DB) error { return db.Migrator().DropColumn(&User{}, "parent_id") },
-		"users.sub_user_seats":         func(db *gorm.DB) error { return db.Migrator().DropColumn(&User{}, "sub_user_seats") },
-		"group_configs.sub_user_seats": func(db *gorm.DB) error { return db.Migrator().DropColumn(&GroupConfig{}, "sub_user_seats") },
-		"sub_user_transfers 表":         func(db *gorm.DB) error { return db.Migrator().DropTable(&SubUserTransfer{}) },
-		"group_configs 表":              func(db *gorm.DB) error { return db.Migrator().DropTable(&GroupConfig{}) },
+	// 缺一张表的情况：建库时就不建它。缺一列的情况：去掉这一列。
+	type missingPiece struct {
+		tables     []interface{}
+		withoutCol func(db *gorm.DB) error
 	}
-	for name, drop := range missing {
+	all := []interface{}{&User{}, &GroupConfig{}, &SubUserTransfer{}, &Log{}, &Option{}}
+	missing := map[string]missingPiece{
+		"users.parent_id":              {all, func(db *gorm.DB) error { return db.Migrator().DropColumn(&User{}, "parent_id") }},
+		"users.sub_user_seats":         {all, func(db *gorm.DB) error { return db.Migrator().DropColumn(&User{}, "sub_user_seats") }},
+		"group_configs.sub_user_seats": {all, func(db *gorm.DB) error { return db.Migrator().DropColumn(&GroupConfig{}, "sub_user_seats") }},
+		"sub_user_transfers 表":         {[]interface{}{&User{}, &GroupConfig{}, &Log{}, &Option{}}, nil},
+		"group_configs 表":              {[]interface{}{&User{}, &SubUserTransfer{}, &Log{}, &Option{}}, nil},
+	}
+	for name, piece := range missing {
 		t.Run("缺 "+name, func(t *testing.T) {
-			db := newSubUserTestDB(t)
+			db := setupTestDB(t, piece.tables...)
 			oldInterval := SubUserSchemaProbeInterval
 			SubUserSchemaProbeInterval = 0
 			t.Cleanup(func() { SubUserSchemaProbeInterval = oldInterval })
 			addTestUser(t, db, 1, "owner", func(u *User) { u.SubUserSeats = 5 })
-			require.NoError(t, drop(db))
+			if piece.withoutCol != nil {
+				require.NoError(t, piece.withoutCol(db))
+			}
 
 			require.False(t, subUserSchemaReady())
 			require.False(t, SubUserSchemaReady())
-			require.Equal(t, []string{"password", "parent_id", "sub_user_seats"}, userReadOmits())
+			require.Equal(t, []string{"password", "parent_id", "sub_user_seats"}, beginUserRead().omits())
 			require.Nil(t, subUserIds(1))
 			_, err := CreateSubUser(1, "early", testMemberPassword, "", 0)
 			require.ErrorIs(t, err, ErrSubUserNotReady)
@@ -616,7 +646,7 @@ func TestSubUserSchemaReadyNeedsWholeSchema(t *testing.T) {
 
 			require.NoError(t, db.AutoMigrate(&User{}, &GroupConfig{}, &SubUserTransfer{}))
 			require.True(t, subUserSchemaReady())
-			require.Equal(t, []string{"password"}, userReadOmits())
+			require.Equal(t, []string{"password"}, beginUserRead().omits())
 		})
 	}
 }
@@ -659,10 +689,10 @@ func TestInitDBMigratesSubUserSchema(t *testing.T) {
 
 	// 退回到升级之前的样子，这是线上的情况：用户和等级配置已经有了，
 	// 但没有新加的几列，也没有写入过默认席位的标记。
+	// 余额流水表留着：启动时建表这一步，上面全新的库已经走过了，和别的表在不在没有关系。
 	require.NoError(t, db.Migrator().DropColumn(&GroupConfig{}, "sub_user_seats"))
 	require.NoError(t, db.Migrator().DropColumn(&User{}, "parent_id"))
 	require.NoError(t, db.Migrator().DropColumn(&User{}, "sub_user_seats"))
-	require.NoError(t, db.Migrator().DropTable(&SubUserTransfer{}))
 	require.NoError(t, db.Where(&Option{Key: migratedSubUserSeatsOptionKey}).Delete(&Option{}).Error)
 	require.NoError(t, closeDB(db))
 
@@ -1116,7 +1146,7 @@ func TestSetSubUserStatusTakesEffectImmediatelyWithCache(t *testing.T) {
 	require.True(t, enabled(member.Id), "启用之后令牌应当立即可用")
 
 	// 缓存里留着过期的“不可用”时，再启用一次可以把它清掉，即使库里的状态本来就是启用。
-	fake.Set("user_enabled:2", "0")
+	fake.Set("user_enabled:v2:2", "0")
 	require.False(t, enabled(member.Id))
 	_, err = SetSubUserStatus(owner.Id, member.Id, common.UserStatusEnabled)
 	require.NoError(t, err)
@@ -1133,7 +1163,7 @@ func TestSetSubUserStatusTakesEffectImmediatelyWithCache(t *testing.T) {
 	// 不是自己的子用户：不改状态，也不动它的缓存。
 	_, err = SetSubUserStatus(owner.Id, stranger.Id, common.UserStatusDisabled)
 	require.ErrorIs(t, err, ErrSubUserNotFound)
-	_, ok := fake.Get("user_enabled:3")
+	_, ok := fake.Get("user_enabled:v2:3")
 	require.True(t, ok)
 	require.True(t, enabled(stranger.Id))
 }

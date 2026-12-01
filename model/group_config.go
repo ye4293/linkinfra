@@ -157,6 +157,20 @@ func SeedSubUserSeatDefaults(db *gorm.DB) error {
 	return nil
 }
 
+// finishSubUserSchema 是子用户表结构迁移的最后两步，顺序不能反：先写入各等级的默认席位，再建余额流水表。
+//
+// 余额流水表是“子用户的表结构已经就绪”的最后一项（见 subUserSchemaReady）。它建在默认席位写入之后，
+// 别的实例一旦看到就绪，读到的等级席位就已经是写好的默认值，不会读到加列之后、写入之前的那一批 0
+// （后台的表单把它带回来保存，默认席位就没了）。
+//
+// 写默认席位失败只记 log 不阻止启动：席位保持 0（没有人能创建子用户），管理员可以在等级配置页手动填。
+func finishSubUserSchema(db *gorm.DB) error {
+	if err := SeedSubUserSeatDefaults(db); err != nil {
+		logger.SysError("failed to seed sub-user seats: " + err.Error())
+	}
+	return db.AutoMigrate(&SubUserTransfer{})
+}
+
 // InitGroupConfigs 在表为空时，从现有 GroupRatio 初始化默认配置。
 //
 // 默认档位按门槛排序，其余 key 排在后面按字典序排列。
@@ -207,8 +221,11 @@ func InitGroupConfigs(db *gorm.DB) error {
 // 门槛并列时按 sort_order 升序，即并列时较低等级排在前面——
 // 等级判定取第一个满足门槛的分组，这个顺序保证运营新增分组时
 // 若忘记设门槛（默认 0），用户会落到入门档而不是被拉到新分组。
+//
+// 只读出判定等级要用的两列：分组的 key 和升级门槛，返回的配置里其他字段都是零值。
+// 不读整行的原因见 RecalcUserLevel。
 func GetGroupConfigsByThresholdDesc() (configs []GroupConfig, err error) {
-	err = DB.Order("upgrade_threshold desc, sort_order asc, id asc").Find(&configs).Error
+	err = DB.Select("group_key", "upgrade_threshold").Order("upgrade_threshold desc, sort_order asc, id asc").Find(&configs).Error
 	return configs, err
 }
 

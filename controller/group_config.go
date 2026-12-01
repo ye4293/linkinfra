@@ -60,6 +60,11 @@ type groupConfigView struct {
 
 // GetAllGroupConfigs 获取所有分组等级配置
 func GetAllGroupConfigs(c *gin.Context) {
+	// 先问表结构是否就绪，再读。反过来的话，读的时候席位这一列还不存在（读到的是 0）、读完正好就绪，
+	// 响应里就会带着 0；后台的表单把它带回来保存，主节点刚写入的默认席位就被清成 0。
+	// 只认确认过的就绪：探测出了错、按已经就绪处理的时候，这一列可能还不存在，而下面读的是整行，
+	// 不会报错，读到的同样是 0。
+	seatsAvailable := model.SubUserSchemaConfirmed()
 	configs, err := model.GetAllGroupConfigs()
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -68,7 +73,6 @@ func GetAllGroupConfigs(c *gin.Context) {
 		})
 		return
 	}
-	seatsAvailable := model.SubUserSchemaReady()
 	views := make([]groupConfigView, len(configs))
 	for i := range configs {
 		views[i].GroupConfig = configs[i]

@@ -24,8 +24,8 @@ func TestDeleteSubUser(t *testing.T) {
 	bystander := addTestUser(t, db, 14, "bystander", childOf(owner.Id), withQuota(40), withLoginIdentity)
 	fake.Set("user_quota:1", "1000")
 	fake.Set("user_quota:11", "300")
-	fake.Set("user_enabled:11", "1")
-	fake.Set("user_enabled:14", "1")
+	fake.Set("user_enabled:v2:11", "1")
+	fake.Set("user_enabled:v2:14", "1")
 	total := familyTotal(t, db, owner.Id)
 	bystanderBefore := reloadTestUser(t, db, bystander.Id)
 
@@ -54,9 +54,9 @@ func TestDeleteSubUser(t *testing.T) {
 	require.Equal(t, "1300", cached)
 	cached, _ = fake.Get("user_quota:11")
 	require.Equal(t, "0", cached)
-	_, found := fake.Get("user_enabled:11")
+	_, found := fake.Get("user_enabled:v2:11")
 	require.False(t, found)
-	_, found = fake.Get("user_enabled:14")
+	_, found = fake.Get("user_enabled:v2:14")
 	require.True(t, found)
 	// 令牌鉴权问到的也是“不可用”，并且是重新查库得到的。
 	enabled, err := CacheIsUserEnabled(rich.Id)

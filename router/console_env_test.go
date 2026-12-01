@@ -3,11 +3,15 @@ package router
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -44,6 +48,10 @@ type consoleEnv struct {
 	pendingUserWrite func(conn *gorm.DB)
 }
 
+// notMigrated 作为 newConsoleEnv / useConsoleDB 的参数：列出的表不建。
+// 用来得到“发布期间这张表还没有建出来”的库：一开始就不建，而不是建出来再删掉。
+type notMigrated []interface{}
+
 // useConsoleDB 把全局数据库换成内存里的 SQLite 并关掉 Redis，测试结束后还原。
 // 控制台接口的鉴权每次都按库里的用户判断，所以经过鉴权中间件的测试都需要一个有用户的库。
 func useConsoleDB(t *testing.T, extraModels ...interface{}) *gorm.DB {
@@ -54,11 +62,22 @@ func useConsoleDB(t *testing.T, extraModels ...interface{}) *gorm.DB {
 	require.NoError(t, err)
 	// ":memory:" 下每个连接是一个独立的库，限制为单连接。
 	sqlDB.SetMaxOpenConns(1)
-	models := append([]interface{}{
+	models := []interface{}{
 		&model.User{}, &model.Token{}, &model.Log{}, &model.Option{},
 		// 子用户的表结构：users 的两列、等级配置的席位列和余额流水表都在，才算就绪。
 		&model.GroupConfig{}, &model.SubUserTransfer{},
-	}, extraModels...)
+	}
+	skipped := map[reflect.Type]bool{}
+	for _, extra := range extraModels {
+		if list, ok := extra.(notMigrated); ok {
+			for _, table := range list {
+				skipped[reflect.TypeOf(table)] = true
+			}
+			continue
+		}
+		models = append(models, extra)
+	}
+	models = slices.DeleteFunc(models, func(table interface{}) bool { return skipped[reflect.TypeOf(table)] })
 	require.NoError(t, db.AutoMigrate(models...))
 
 	oldDB, oldLogDB := model.DB, model.LOG_DB
@@ -127,6 +146,28 @@ func newConsoleEnv(t *testing.T, extraModels ...interface{}) *consoleEnv {
 	env.server = httptest.NewServer(r)
 	t.Cleanup(env.server.Close)
 	return env
+}
+
+// breakTable 让之后读写 table 这张表的语句都失败，报的错和这张表不存在时数据库给的一样。
+// 用来测“表结构确认就绪之后，这张表读不了了”时接口的表现。不真的删表。
+func (env *consoleEnv) breakTable(table string) {
+	env.t.Helper()
+	fail := func(tx *gorm.DB) {
+		if tx.Statement == nil {
+			return
+		}
+		if tx.Statement.Table == table || strings.Contains(tx.Statement.SQL.String(), table) {
+			_ = tx.AddError(fmt.Errorf("no such table: %s", table))
+		}
+	}
+	name := "console_env:break_" + table
+	callbacks := env.db.Callback()
+	require.NoError(env.t, callbacks.Create().Before("gorm:create").Register(name, fail))
+	require.NoError(env.t, callbacks.Query().Before("gorm:query").Register(name, fail))
+	require.NoError(env.t, callbacks.Update().Before("gorm:update").Register(name, fail))
+	require.NoError(env.t, callbacks.Delete().Before("gorm:delete").Register(name, fail))
+	require.NoError(env.t, callbacks.Row().Before("gorm:row").Register(name, fail))
+	require.NoError(env.t, callbacks.Raw().Before("gorm:raw").Register(name, fail))
 }
 
 // addToken 给用户建一个不限额度的 API key，返回请求头里要带的值。

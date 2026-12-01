@@ -1,7 +1,11 @@
 package model
 
 import (
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // seedLevels 建立 Lv1~Lv5 的门槛配置，sort_order 与等级顺序一致。
@@ -165,4 +169,36 @@ func TestRecalcUserLevelEdgeCases(t *testing.T) {
 			t.Errorf("Group = %q, want Lv4", after.Group)
 		}
 	})
+}
+
+// 充值之后重算等级的两条读取必须点名要读的列，不能读整行。
+// 读整行的语句在表加了列之后会失败一次（PostgreSQL 上预编译的语句，见 relayUserColumns），
+// 而这里失败的后果没有声音：充值已经入账，等级却没有升，要等下一次充值才补上。
+// SQLite 没有这个现象，这里检查发出去的 SQL；真实的 PostgreSQL 上见 TestPGRelayUserQueriesSurviveAddColumn。
+func TestRecalcUserLevelNamesItsColumns(t *testing.T) {
+	db := setupTestDB(t, &User{}, &GroupConfig{}, &Log{})
+	seedLevels(t)
+	user := mkUser(t, "payer", "Lv1", 60000000)
+
+	var statements []string
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:capture", func(tx *gorm.DB) {
+		statements = append(statements, tx.Statement.SQL.String())
+	}))
+	changed, err := RecalcUserLevel(user.Id)
+	require.NoError(t, db.Callback().Query().Remove("test:capture"))
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	// 这期间发出的查询没有一条读整行（后面几条是同步成员的分组之前探测表结构、写日志时读用户名）。
+	require.GreaterOrEqual(t, len(statements), 2)
+	for _, statement := range statements {
+		require.NotContains(t, statement, "*", "this query must name its columns")
+	}
+	// 头两条是重算等级自己的读取：用户的分组和累计充值，各等级的门槛。
+	require.True(t, strings.HasPrefix(statements[0], "SELECT `group`,`topup_quota` FROM `users` WHERE id = "), statements[0])
+	require.Equal(t, "SELECT `group_key`,`upgrade_threshold` FROM `group_configs` ORDER BY upgrade_threshold desc, sort_order asc, id asc", statements[1])
+
+	var stored User
+	require.NoError(t, db.First(&stored, user.Id).Error)
+	require.Equal(t, "Lv4", stored.Group)
 }

@@ -254,6 +254,6 @@ func TestOnUserGroupChanged(t *testing.T) {
 	}
 	require.Equal(t, "Scale", reloadTestUser(t, db, member.Id).Group)
 	require.Equal(t, "Start", reloadTestUser(t, db, stranger.Id).Group)
-	_, ok := fake.Get("user_group:3")
+	_, ok := fake.Get("user_group:v2:3")
 	require.True(t, ok, "别的用户的缓存不受影响")
 }

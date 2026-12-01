@@ -26,12 +26,12 @@ func TestUserChannelRatiosCacheIgnoresLegacyPayload(t *testing.T) {
 	}
 
 	// 新写入的缓存带标签折扣；之后直接命中缓存，不再读库。
-	cached, ok := fake.Get("user_channel_ratios:v2:1")
+	cached, ok := fake.Get("user_channel_ratios:v3:1")
 	require.True(t, ok)
 	require.JSONEq(t, `{"48":0.9,"tag:vertex-claude":0.85}`, cached)
 	// 缓存带过期时间：绕过保存接口改了库里的折扣（没有人清缓存）时，最多陈旧一个同步周期。
-	require.Positive(t, fake.TTL("user_channel_ratios:v2:1"))
-	require.Equal(t, time.Duration(UserId2ChannelRatiosCacheSeconds)*time.Second, fake.TTL("user_channel_ratios:v2:1"))
+	require.Positive(t, fake.TTL("user_channel_ratios:v3:1"))
+	require.Equal(t, time.Duration(UserId2ChannelRatiosCacheSeconds)*time.Second, fake.TTL("user_channel_ratios:v3:1"))
 	require.NoError(t, db.Model(&User{}).Where("id = ?", 1).Update("channel_ratios", "").Error)
 	ratio, matched := ResolveUserChannelRatio(1, 48, "vertex-claude")
 	require.Equal(t, 0.85, ratio)
@@ -39,7 +39,7 @@ func TestUserChannelRatiosCacheIgnoresLegacyPayload(t *testing.T) {
 
 	// 清除缓存：新旧两个 key 都删除，下一次读取回源读库。
 	InvalidateUserChannelRatiosCache(1)
-	_, ok = fake.Get("user_channel_ratios:v2:1")
+	_, ok = fake.Get("user_channel_ratios:v3:1")
 	require.False(t, ok)
 	_, ok = fake.Get("user_channel_ratios:1")
 	require.False(t, ok)
@@ -48,7 +48,7 @@ func TestUserChannelRatiosCacheIgnoresLegacyPayload(t *testing.T) {
 	require.Empty(t, matched)
 
 	// 没有任何折扣的用户写入空串占位，避免反复读库；命中空串按没有折扣处理。
-	cached, ok = fake.Get("user_channel_ratios:v2:1")
+	cached, ok = fake.Get("user_channel_ratios:v3:1")
 	require.True(t, ok)
 	require.Empty(t, cached)
 	ratio, _ = ResolveUserChannelRatio(1, 48, "vertex-claude")

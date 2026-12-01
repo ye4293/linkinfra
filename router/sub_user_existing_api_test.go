@@ -1,6 +1,7 @@
 package router
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -636,4 +637,83 @@ func TestStaleAdminFormsSavedAfterMigration(t *testing.T) {
 	// 就绪之后读到的是真实的值。
 	require.Contains(t, root.get("/api/group-config/").Raw, `"sub_user_seats":2`)
 	require.Contains(t, root.get("/api/user/2").Raw, `"sub_user_seats":-1`)
+}
+
+// 等级配置的读取接口先问表结构是否就绪、再读。发布期间的一个时序：读的时候各等级的默认席位还没有写入
+// （这一列刚加上，读到的是 0），读完主节点正好完成迁移。响应里不能带着这个 0：后台的表单会把它带回来保存，
+// 主节点刚写入的默认席位就被清成 0。
+func TestGroupConfigReadDuringMigrationOmitsSeats(t *testing.T) {
+	// 余额流水表是主节点最后才建的：它不在，表结构就还没有就绪。
+	env := newConsoleEnv(t, notMigrated{&model.SubUserTransfer{}})
+	oldInterval := model.SubUserSchemaProbeInterval
+	model.SubUserSchemaProbeInterval = 0 // 每次都重新探测
+	t.Cleanup(func() { model.SubUserSchemaProbeInterval = oldInterval })
+	root := env.addUser("root", common.RoleRootUser)
+	require.NoError(t, env.db.Create(&model.GroupConfig{GroupKey: "Start", DisplayName: "Start", Discount: 1}).Error)
+	require.False(t, model.SubUserSchemaReady())
+
+	// 主节点在“读出等级配置”之后完成迁移：写入默认席位，建流水表。
+	// 只认接口的那一次读取（按 sort_order 排序的），探测表结构时对这张表的查询不算。
+	migrated := false
+	require.NoError(t, env.db.Callback().Query().After("gorm:query").Register("test:finish_migration", func(tx *gorm.DB) {
+		if migrated || tx.Statement.Table != "group_configs" || !strings.Contains(tx.Statement.SQL.String(), "sort_order") {
+			return
+		}
+		migrated = true
+		conn := tx.Session(&gorm.Session{NewDB: true})
+		require.NoError(t, model.SeedSubUserSeatDefaults(conn))
+		require.NoError(t, conn.AutoMigrate(&model.SubUserTransfer{}))
+	}))
+	stale := env.as(root).get("/api/group-config/")
+	require.True(t, stale.Success, stale.Raw)
+	require.True(t, migrated, "测试的前提：迁移在这次读取期间完成")
+	require.True(t, model.SubUserSchemaReady())
+	require.NotContains(t, stale.Raw, "sub_user_seats", "读的时候还没有就绪：响应里没有席位，而不是一个 0")
+
+	// 把这次读到的内容原样保存：默认席位还在。
+	var tiers []map[string]interface{}
+	stale.decode(t, &tiers)
+	require.Len(t, tiers, 1)
+	tiers[0]["display_name"] = "Start (saved)"
+	saved := env.as(root).call("PUT", "/api/group-config/", tiers[0])
+	require.True(t, saved.Success, saved.Raw)
+	var tier model.GroupConfig
+	require.NoError(t, env.db.First(&tier, "group_key = ?", "Start").Error)
+	require.Equal(t, "Start (saved)", tier.DisplayName)
+	require.Equal(t, 2, tier.SubUserSeats)
+	// 之后再读，读到的是真实的值。
+	require.Contains(t, env.as(root).get("/api/group-config/").Raw, `"sub_user_seats":2`)
+}
+
+// 新版本的实例先于主节点启动，它对表结构的探测又出了错：表结构按“已经就绪”处理，但这是猜的，
+// 等级配置的席位这一列实际上还不存在。等级配置读的是整行，列不存在也不报错，读到的席位是 0。
+// 响应里不能带着这个 0（理由同上一个测试）：读取接口只认确认过的就绪。
+func TestGroupConfigReadOmitsSeatsWhileReadinessIsGuessed(t *testing.T) {
+	env := newConsoleEnv(t)
+	root := env.addUser("root", common.RoleRootUser)
+	require.NoError(t, env.db.Create(&model.GroupConfig{GroupKey: "Start", DisplayName: "Start", Discount: 1}).Error)
+	dropSubUserColumns(t, env.db)
+	// 探测的第一条查询（点名 users 的两列新列）一直出错：这个实例得不到明确的答案。
+	probes := 0
+	require.NoError(t, env.db.Callback().Query().Before("gorm:query").Register("test:failing_probe", func(tx *gorm.DB) {
+		if selects := tx.Statement.Selects; len(selects) == 2 && selects[0] == "parent_id" {
+			probes++
+			_ = tx.AddError(errors.New("unexpected EOF"))
+		}
+	}))
+	require.True(t, model.SubUserSchemaReady(), "探测出错、从来没有得到过答案：按已经就绪处理")
+	require.False(t, model.SubUserSchemaConfirmed())
+	require.Positive(t, probes)
+
+	listed := env.as(root).get("/api/group-config/")
+	require.True(t, listed.Success, listed.Raw)
+	require.Contains(t, listed.Raw, `"group_key":"Start"`)
+	require.NotContains(t, listed.Raw, "sub_user_seats")
+
+	// 探测恢复、主节点迁移完成之后，读到的是真实的值。
+	require.NoError(t, env.db.Callback().Query().Remove("test:failing_probe"))
+	require.NoError(t, env.db.AutoMigrate(&model.User{}, &model.GroupConfig{}))
+	require.NoError(t, model.SeedSubUserSeatDefaults(env.db))
+	require.Eventually(t, model.SubUserSchemaConfirmed, 10*time.Second, 50*time.Millisecond)
+	require.Contains(t, env.as(root).get("/api/group-config/").Raw, `"sub_user_seats":2`)
 }

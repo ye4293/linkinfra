@@ -214,7 +214,7 @@ func TestUpdateUserInvalidatesChannelRatiosCache(t *testing.T) {
 
 	user := model.User{Username: "cache-user", AffCode: "cache-user", AccessToken: "cache-user", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, ChannelRatios: `{"48":0.9,"tag:vertex-claude":0.85}`}
 	require.NoError(t, db.Create(&user).Error)
-	currentKey := fmt.Sprintf("user_channel_ratios:v2:%d", user.Id)
+	currentKey := fmt.Sprintf("user_channel_ratios:v3:%d", user.Id)
 	legacyKey := fmt.Sprintf("user_channel_ratios:%d", user.Id)
 
 	// 先取一次折扣让它进缓存；旧版本实例写的缓存也在。

@@ -104,31 +104,55 @@ func InvalidateTokenCache(key string) {
 	}
 }
 
+// 用户的等级分组、是否可用、渠道折扣三个缓存的 key。
+//
+// 有了子用户之后，这三个缓存对子用户存的是按主用户算出来的值：主用户的分组、主用户的折扣、
+// “自己和主用户都是启用状态”。不认识子用户的旧版本按子用户自己那一行算，写进去的是另一个意思的值。
+// key 不换的话，新旧版本同时在线（滚动发布）或者回滚之后再升级时，新版本会读到旧版本写的值：
+// 主用户已被禁用的子用户照常可用，子用户按没有主用户折扣的价格扣费，而且没有任何报错。
+// 所以内容的含义变了就换 key（分组和是否可用加上 v2，折扣从 v2 换成 v3），新版本只读写新的 key。
+//
+// 旧的 key 新版本不读也不写，只在清缓存时一并删掉：这期间在新版本上做的修改，旧版本的实例也要立即重新读库。
+const (
+	userGroupCacheKeyFormat         = "user_group:v2:%d"
+	userEnabledCacheKeyFormat       = "user_enabled:v2:%d"
+	userChannelRatiosCacheKeyFormat = "user_channel_ratios:v3:%d"
+)
+
+var (
+	legacyUserGroupCacheKeyFormats   = []string{"user_group:%d"}
+	legacyUserEnabledCacheKeyFormats = []string{"user_enabled:%d"}
+	// v2 起缓存内容包含计费标签折扣；更早的版本不含。
+	legacyUserChannelRatiosCacheKeyFormats = []string{"user_channel_ratios:v2:%d", "user_channel_ratios:%d"}
+)
+
+// deleteUserCacheKeys 把一个用户在某个缓存里的 key 都删掉：现在用的，和旧版本用的。
+// 逐个删除：线上的 Redis 是集群模式，一条命令里带多个 key 会跨槽报错。
+func deleteUserCacheKeys(userId int, current string, legacy []string, what string) {
+	for _, format := range append([]string{current}, legacy...) {
+		if err := common.RedisDel(fmt.Sprintf(format, userId)); err != nil {
+			logger.SysError("Redis del " + what + " error: " + err.Error())
+		}
+	}
+}
+
 func CacheGetUserGroup(id int) (group string, err error) {
 	if !common.RedisEnabled {
 		return GetUserGroup(id)
 	}
-	group, err = common.RedisGet(fmt.Sprintf("user_group:%d", id))
+	group, err = common.RedisGet(fmt.Sprintf(userGroupCacheKeyFormat, id))
 	if err != nil {
 		group, err = GetUserGroup(id)
 		if err != nil {
 			return "", err
 		}
-		err = common.RedisSet(fmt.Sprintf("user_group:%d", id), group, time.Duration(UserId2GroupCacheSeconds)*time.Second)
+		err = common.RedisSet(fmt.Sprintf(userGroupCacheKeyFormat, id), group, time.Duration(UserId2GroupCacheSeconds)*time.Second)
 		if err != nil {
 			logger.SysError("Redis set user group error: " + err.Error())
 		}
 	}
 	return group, err
 }
-
-// 用户渠道折扣的缓存 key。缓存内容从 v2 起包含计费标签折扣，所以换了 key：
-// 旧版本实例按旧格式写的缓存不含标签项（只配了标签折扣的用户会被写成空串），
-// 新版本如果读到，标签折扣会在缓存有效期内失效。新旧版本同时在线或回滚时都会遇到。
-const (
-	userChannelRatiosCacheKeyFormat       = "user_channel_ratios:v2:%d"
-	legacyUserChannelRatiosCacheKeyFormat = "user_channel_ratios:%d"
-)
 
 // CacheGetUserChannelRatios 读取用户的渠道折扣（按渠道类型和按计费标签）。
 // 未开 Redis 或缓存 miss 时回落 DB。查询失败返回空配置。
@@ -173,11 +197,7 @@ func InvalidateUserChannelRatiosCache(id int) {
 		return
 	}
 	for _, userId := range append([]int{id}, subUserIds(id)...) {
-		for _, format := range []string{userChannelRatiosCacheKeyFormat, legacyUserChannelRatiosCacheKeyFormat} {
-			if err := common.RedisDel(fmt.Sprintf(format, userId)); err != nil {
-				logger.SysError("Redis del user channel ratios error: " + err.Error())
-			}
-		}
+		deleteUserCacheKeys(userId, userChannelRatiosCacheKeyFormat, legacyUserChannelRatiosCacheKeyFormats, "user channel ratios")
 	}
 }
 
@@ -189,11 +209,8 @@ func InvalidateUserGroupCache(id int) {
 	if id <= 0 || !common.RedisEnabled {
 		return
 	}
-	// 逐个删除：线上的 Redis 是集群模式，一条命令里带多个 key 会跨槽报错。
 	for _, userId := range append([]int{id}, subUserIds(id)...) {
-		if err := common.RedisDel(fmt.Sprintf("user_group:%d", userId)); err != nil {
-			logger.SysError("Redis del user group error: " + err.Error())
-		}
+		deleteUserCacheKeys(userId, userGroupCacheKeyFormat, legacyUserGroupCacheKeyFormats, "user group")
 	}
 }
 
@@ -292,7 +309,7 @@ func CacheIsUserEnabled(userId int) (bool, error) {
 	if !common.RedisEnabled {
 		return IsUserEnabled(userId)
 	}
-	enabled, err := common.RedisGet(fmt.Sprintf("user_enabled:%d", userId))
+	enabled, err := common.RedisGet(fmt.Sprintf(userEnabledCacheKeyFormat, userId))
 	if err == nil {
 		return enabled == "1", nil
 	}
@@ -305,7 +322,7 @@ func CacheIsUserEnabled(userId int) (bool, error) {
 	if userEnabled {
 		enabled = "1"
 	}
-	err = common.RedisSet(fmt.Sprintf("user_enabled:%d", userId), enabled, time.Duration(UserId2StatusCacheSeconds)*time.Second)
+	err = common.RedisSet(fmt.Sprintf(userEnabledCacheKeyFormat, userId), enabled, time.Duration(UserId2StatusCacheSeconds)*time.Second)
 	if err != nil {
 		logger.SysError("Redis set user enabled error: " + err.Error())
 	}
@@ -323,9 +340,7 @@ func InvalidateUserEnabledCache(userId int) {
 		return
 	}
 	for _, id := range append([]int{userId}, subUserIds(userId)...) {
-		if err := common.RedisDel(fmt.Sprintf("user_enabled:%d", id)); err != nil {
-			logger.SysError("Redis del user enabled error: " + err.Error())
-		}
+		deleteUserCacheKeys(id, userEnabledCacheKeyFormat, legacyUserEnabledCacheKeyFormats, "user enabled")
 	}
 }
 

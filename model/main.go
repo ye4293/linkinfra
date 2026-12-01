@@ -130,11 +130,6 @@ func InitDB(envName string) (db *gorm.DB, err error) {
 		if err != nil {
 			return nil, err
 		}
-		// 子用户的余额流水。紧跟在 users 后面：users 的新列和这张表一起才算子用户的表结构。
-		err = db.AutoMigrate(&SubUserTransfer{})
-		if err != nil {
-			return nil, err
-		}
 		err = db.AutoMigrate(&Option{})
 		if err != nil {
 			return nil, err
@@ -211,10 +206,10 @@ func InitDB(envName string) (db *gorm.DB, err error) {
 		if err := InitGroupConfigs(db); err != nil {
 			logger.SysError("failed to init group configs: " + err.Error())
 		}
-		// 各等级默认的子用户席位，只写入一次。失败只记 log 不阻止启动：
-		// 席位保持 0（没有人能创建子用户），管理员可以在等级配置页手动填。
-		if err := SeedSubUserSeatDefaults(db); err != nil {
-			logger.SysError("failed to seed sub-user seats: " + err.Error())
+		// 各等级默认的子用户席位，然后是子用户的余额流水表（顺序见 finishSubUserSchema）。
+		err = finishSubUserSchema(db)
+		if err != nil {
+			return nil, err
 		}
 		// provider id 的部分唯一索引。失败只记 log 不阻止启动：通常是已有
 		// 重复数据，那需要人工决定怎么合并，不该让服务起不来。应用层的
