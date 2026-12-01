@@ -683,15 +683,15 @@ func TestRunSubUserSettlement(t *testing.T) {
 	require.Equal(t, 10*time.Minute, subUserSettlementInterval)
 }
 
-// 流水表还不存在（发布期间）：划拨报错，余额不动。
+// 流水表写不进去：划拨报错，余额不动。
 func TestSubUserTransfersNeedLedgerTable(t *testing.T) {
 	db := newTransferTestDB(t)
 	owner := addTestUser(t, db, 1, "owner", withQuota(1000))
 	member := addTestUser(t, db, 2, "member", childOf(owner.Id), withQuota(100))
 	debtor := addTestUser(t, db, 3, "debtor", childOf(owner.Id), withQuota(-10))
-	// 这个实例已经确认过表结构就绪，之后流水表不见了（例如被误删）：写流水失败，整个操作回滚。
+	// 这个实例已经确认过表结构就绪，之后流水表读写不了了（例如被误删）：写流水失败，整个操作回滚。
 	require.True(t, subUserSchemaReady())
-	require.NoError(t, db.Migrator().DropTable(&SubUserTransfer{}))
+	breakTestTable(t, db, "sub_user_transfers")
 	before := allUserRows(t, db)
 
 	var known *SubUserError

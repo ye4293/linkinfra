@@ -2,6 +2,8 @@
 //   - 后端的二进制用 SQL_DSN 连它，可以同时连多个实例、每个实例多个连接；
 //   - 另开一个只在本机用的 HTTP 接口，联调脚本用它查库、核对结果。
 // 数据目录是每次新建的临时目录（位置在就绪时打印出来），所以每次启动都是一个空库。
+// 数据库的密码和查询接口的令牌每次启动随机生成，只出现在就绪时打印的两行里：查询接口能执行任意 SQL，
+// 而这个库的用户是超级用户（能让 PostgreSQL 在本机执行命令），所以不能让本机上随便一个网页就能调它。
 // 退出时只停掉 PostgreSQL，不删数据目录（和 harness.py 的运行目录一样留在系统临时目录里）。
 // 只用虚构数据，不访问任何外部数据库或服务。
 //
@@ -10,6 +12,7 @@
 // 运行（一直运行，Ctrl+C 或 SIGTERM 时停掉）：
 //   node scripts/sub-user-e2e/pg-server.mjs /tmp/pg16 [PG 端口，默认 39351] [查询接口端口，默认 39352]
 // 就绪时打印一行 ready 和要设置的两个环境变量（用法见 harness.py 开头）。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -20,7 +23,8 @@ import { pathToFileURL } from 'node:url';
 const installDir = path.resolve(process.argv[2] || process.cwd());
 const pgPort = Number(process.argv[3] || 39351);
 const queryPort = Number(process.argv[4] || 39352);
-const PASSWORD = 'local-e2e-only';
+const PASSWORD = crypto.randomBytes(18).toString('base64url');
+const QUERY_PATH = '/q/' + crypto.randomBytes(24).toString('base64url');
 
 const require = createRequire(path.join(installDir, 'package.json'));
 let entry;
@@ -55,7 +59,34 @@ await postgres.start();
 const client = postgres.getPgClient();
 await client.connect();
 
+// 查询接口只给本机的联调脚本用。三道检查，任何一道不过都不执行：
+//   - 路径里要带启动时随机生成的令牌（不知道令牌的进程和网页调不了）；
+//   - 不接受带 Origin 的请求，Host 必须是本机这个端口（浏览器里的网页发来的跨站请求、DNS 重绑定）；
+//   - 请求体必须声明为 JSON（浏览器要先发预检才能发这样的跨站请求，而这里不回应预检）。
+function refusal(request) {
+  const supplied = Buffer.from(String(request.url || ''));
+  const expected = Buffer.from(QUERY_PATH);
+  if (request.method !== 'POST' || supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    return [404, 'not found'];
+  }
+  const host = String(request.headers.host || '');
+  if (request.headers.origin !== undefined || (host !== `127.0.0.1:${queryPort}` && host !== `localhost:${queryPort}`)) {
+    return [403, 'this endpoint only serves local scripts'];
+  }
+  if (!/^application\/json\s*(;|$)/i.test(String(request.headers['content-type'] || ''))) {
+    return [415, 'the body must be sent as application/json'];
+  }
+  return null;
+}
+
 const queryServer = http.createServer((request, response) => {
+  const refused = refusal(request);
+  if (refused) {
+    request.resume();
+    response.writeHead(refused[0], { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ error: refused[1] }));
+    return;
+  }
   let body = '';
   request.on('data', (chunk) => (body += chunk));
   request.on('end', async () => {
@@ -74,7 +105,7 @@ queryServer.listen(queryPort, '127.0.0.1', async () => {
   const version = (await client.query('SHOW server_version')).rows[0].server_version;
   console.log(`ready: PostgreSQL ${version} on 127.0.0.1:${pgPort}，数据目录 ${dataRoot}`);
   console.log(`E2E_PG_DSN='postgres://postgres:${PASSWORD}@127.0.0.1:${pgPort}/postgres?sslmode=disable'`);
-  console.log(`E2E_PG_QUERY='http://127.0.0.1:${queryPort}/'`);
+  console.log(`E2E_PG_QUERY='http://127.0.0.1:${queryPort}${QUERY_PATH}'`);
 });
 
 let stopping = false;

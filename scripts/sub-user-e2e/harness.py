@@ -17,9 +17,9 @@
 
 在 PostgreSQL 上跑（线上是 PostgreSQL；SQLite 没有行锁，表结构变了也不会让预编译的语句失效，
 在它上面通过不代表线上没问题）：本机没有 PostgreSQL 时用 pg-server.mjs 起一个，用法见它的开头。
-它就绪时会打印要设置的两个环境变量：
+它就绪时会打印要设置的两个环境变量（密码和查询接口路径里的令牌每次启动都不一样，照它打印的抄）：
 
-    E2E_PG_DSN='postgres://…' E2E_PG_QUERY='http://127.0.0.1:39352/' \
+    E2E_PG_DSN='postgres://…' E2E_PG_QUERY='http://127.0.0.1:39352/q/…' \
     ONE_API_NEW=/tmp/one-api-new python3 scripts/sub-user-e2e/scenario_fresh.py
 
 每个脚本要用新启动的 pg-server.mjs（库是空的）。

@@ -296,8 +296,8 @@ func TestSubUserListSettlesBalances(t *testing.T) {
 
 // 流水表还没有建出来（发布期间）：子用户的表结构不算就绪。列表照常显示（空的），其余接口返回“还不可用”。
 func TestSubUserAPIBeforeLedgerTableExists(t *testing.T) {
-	env := newConsoleEnv(t)
-	require.NoError(t, env.db.Migrator().DropTable(&model.SubUserTransfer{}))
+	env := newConsoleEnv(t, notMigrated{&model.SubUserTransfer{}})
+	require.False(t, env.db.Migrator().HasTable(&model.SubUserTransfer{}))
 	owner := env.addOwner("owner", 5, withBalance(1000))
 	before := env.userRows()
 	const notReady = "Team management is not available yet, please try again in a few minutes."
@@ -320,12 +320,12 @@ func TestSubUserAPIBeforeLedgerTableExists(t *testing.T) {
 	require.Equal(t, before, env.userRows())
 }
 
-// 表结构就绪之后流水表不见了（例如被误删）：余额接口报错而不是假装成功，余额不动，不把数据库的报错带给用户。
+// 表结构就绪之后流水表读写不了了（例如被误删）：余额接口报错而不是假装成功，余额不动，不把数据库的报错带给用户。
 func TestSubUserQuotaAPIWhenLedgerTableIsGone(t *testing.T) {
 	env := newConsoleEnv(t)
 	owner := env.addOwner("owner", 5, withBalance(1000))
 	member := env.newMember(owner, "member")
-	require.NoError(t, env.db.Migrator().DropTable(&model.SubUserTransfer{}))
+	env.breakTable("sub_user_transfers")
 	before := env.userRows()
 	const generic = "The operation failed, please try again later."
 
