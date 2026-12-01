@@ -8,6 +8,65 @@
 
 ## 2026-12-02
 
+发布前请审查者把后端的全部改动只读地过了一遍，报了 15 个问题。每一个都先用测试或真实的二进制复现再改，分成下面四条（`3a53edc`、`1b485d4`、`64b1c56`、`5a35daa`）。四次提交合起来的验证写在这里，不在每一条里重复：
+
+- `go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过，`model`、`controller`、`middleware`、`router` 另外带 `-race`。四次提交各自的代码树都单独编译并跑过全量测试。
+- 变异检查 87 处，对应的测试全部失败（在最终的代码上整份重跑过）；另有 3 处等价的没有列入（原因写在清单里）。过程中有 5 处没有被抓住：2 处是测试缺口（成员的规则有没有套到主用户身上；记下“还没有就绪”之后间隔之内不再探测），补了断言；3 处当时是等价的写法，其中 1 处（页码小于 1 时按 1）在响应带上实际生效的页码之后测得出来了。
+- 真实的 PostgreSQL 16.13（与线上的版本相同）：`TestPG*` 10 个测试带 `-race` 连跑 3 遍通过；只能在 PostgreSQL 上做的变异 14 处（原来的 7 处、这次点名列的 4 处、复审之后的 3 处），对应的测试全部失败。
+- 联调脚本（真实的二进制）：`scenario_fresh.py` 在 SQLite 和 PostgreSQL 上各 112 项，`scenario_rollout.py` 67 项和 69 项，`scenario_pg_rolling.py` 两种升级顺序 28 项和 27 项，全部通过。
+- 前端的界面走查用这个二进制重跑，241 项全部通过（前端的代码没有变）。
+- 修完之后请另一位审查者只读地看了这批修复（复审）：没有发现会多入账、多扣、少扣、重复处理、越权读取、死锁或进程崩溃的问题；另报了 7 条低严重度或存疑的，改了 5 条（已并入下面各条），1 条没有改（登录的响应仍然是先读用户、再问表结构，目前没有后果），1 条没法在本机验证（线上的读写分离代理是不是会话一致）。上面的数字都是复审的修改之后重跑的。
+
+审查指出、这次没有改的（都是原有的行为）：主用户（不是成员）的用户名仍然可以带 `@`；注册时找邀请人出错会被当成没有邀请人；充值入账的事务和控制台鉴权里读整行的查询；套餐订单那条链路的部分退款按整单扣回；登录的响应先读用户、再问表结构。说明和建议见计划文档第 4 节。
+
+### test(sub-user): 测试不再删表；本地 PostgreSQL 的查询接口要带令牌
+- **分支**: `sub-user`（`5a35daa`）
+- **类型**: test
+- **涉及文件**: `model/testutil_test.go`、`model/sub_user_transfer_test.go`、`router/sub_user_test.go`、`router/sub_user_quota_test.go`；`scripts/sub-user-e2e/pg-server.mjs`、`harness.py`
+- **说明**:
+  - 9 处测试先把表建出来、再用 `Migrator().DropTable` 删掉。它们只碰测试自己的内存库，但与 `CLAUDE.md` 的数据库操作禁令字面上冲突。要“这张表还不存在”时改成建库时就不建它，要“这张表读写不了了”时用回调注入报错。其中 5 处随所在的测试文件进了前两条的提交。
+  - `pg-server.mjs` 在本机端口上开着一个连着超级用户的“执行任意 SQL”接口，原来不带任何凭证，密码也是写死的；浏览器里的网页可以向本机端口发请求。现在密码和接口路径里的令牌每次启动随机生成，不接受带 `Origin` 的请求，`Host` 必须是本机这个端口，请求体必须声明为 JSON。逐项试过，联调脚本照常能查库。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`（第 4 节）
+
+### fix(user): 三处读取范围、成员改名的规则、席位的写入顺序、差额的边界
+- **分支**: `sub-user`（`64b1c56`）
+- **类型**: fix / test
+- **涉及文件**: `controller/user.go`、`controller/model_metrics.go`、`controller/log.go`、`controller/stripeCharge.go`、`model/log.go`、`model/charge_order.go`、`model/sub_user.go`、`model/user.go`；测试 `router/access_scope_test.go`、`router/sub_user_self_update_test.go`、`model/user_update_test.go`（均新增）、`model/user_quota_adjust_test.go`
+- **说明**:
+  - **套餐订单列表**（`GET /api/charge/get_order`，原有的问题）：任何登录的账号都能列出全站所有用户的订单。筛选条件的键名对不上，`DB.Where(...)` 的返回值也没有接住，条件一个都没有进查询；每页的条数没有上限。现在条件累积在同一个查询上，每页最多 100 条，响应里的页码和每页条数是实际生效的值。前端、内置的界面和 CRM 里都没有找到这个接口的调用方。
+  - **渠道明细**（`GET /api/model-plaza/metrics/detail`，原有的问题）：被禁用、被删除、被降级的前管理员带着旧的 cookie 仍然拿得到只给管理员看的渠道明细。现在只认可选认证中间件按库里当前的状态写进上下文的角色。
+  - **自己的消耗合计**（`GET /api/log/self/stat`，原有的问题）：按日志里的用户名统计，用户名被别的账号再用之后，新账号看到旧账号的消耗。成员删除之后名字就空出来了，这变得常见。改成按用户 id。
+  - **成员改自己的用户名**：新的用户名要符合创建时的规则（不能带 `@` 和空白）。原来只在创建时检查，成员可以把用户名改成别人的邮箱，对方就不能用邮箱登录了。写入带着“还没有被主用户删除”的条件。只管成员，主用户照旧。
+  - **管理员保存用户时的席位**：原来先写席位，后面的保存失败时接口报失败，席位却已经改掉了。现在先校验、其他字段保存成功之后再写。
+  - **按差额改余额**：差额是 int64 的最小值时取负会溢出，余额会被扣成一个很大的负数。
+  - **`UpdateUnlessRemoved` 没有 id 时拒绝**（复审指出，兜底）：主键是零值时 GORM 不把它放进条件里，那条语句会改到所有没有删除的用户。现在的调用方都带着 id。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`（2.3、2.9）
+
+### fix(topup): 订单锁、退款事件的解码、Payment Link 建出来的会话、买家不在了的套餐退款
+- **分支**: `sub-user`（`1b485d4`）
+- **类型**: fix / test
+- **涉及文件**: `controller/topup.go`、`controller/topup_stripe.go`、`model/charge_order.go`；测试 `controller/topup_lock_test.go`、`model/charge_refund_pg_test.go`（均新增）、`controller/topup_stripe_refund_test.go`、`model/charge_refund_test.go`、`model/topup_refund_test.go`
+- **说明**:
+  - **订单锁**（原有的，退款让问题更容易遇到）：解锁之后立刻把锁从表里删掉，同一个订单三个以上回调重叠时，要么有回调永远卡住，要么两个回调同时处理同一个订单、进程退出。在仓库外用只含这把锁的程序复现过。现在锁带着引用计数，没有人拿着也没有人在等的时候才删。
+  - **退款事件的解码**：只解用得到的五项；解不出来时回 503，原来是回 200，这笔退款就丢了。
+  - **Payment Link 建出来的会话**（原有的问题）：套餐订单的 Payment Link 允许付款人自己加 `client_reference_id`，而 Checkout 充值的 webhook 只凭这一项找订单入账，付一次套餐的钱可能让另一笔没有付款的充值订单也入账。能不能这样做取决于 Stripe 的配置，没有在线上核实，按“可能”处理：带着 `payment_link` 的会话不入账、不标过期，退款时也不算这条链路的订单。
+  - **套餐订单的退款**（原有的问题）：买家被批量删除之后，退款事件永远处理不了，返现也不会冲正。现在记为损失，订单照常标成已退款，返现照常冲正。同一个回调收到没有我们的订单号和用户 id 的扣款时不去查库（复审指出）：原来在 PostgreSQL 上会因为类型对不上而回 400，Stripe 一直重试这个与这条链路无关的事件。
+- **没有验证的**: 真实的 Stripe 事件；`payment_link` 这一项是按安装的 stripe-go v78 源码里的说明写的。
+- **关联计划**: `docs/plans/2026-12-01-admin-quota-delta-and-checkout-refund.md`（2.2）
+
+### fix(sub-user): 滚动发布期间的读取：表结构的探测、缓存的 key、点名要读的列
+- **分支**: `sub-user`（`3a53edc`）
+- **类型**: fix / test
+- **涉及文件**: `model/sub_user.go`、`model/user.go`、`model/token.go`、`model/cache.go`、`model/main.go`、`model/group_config.go`、`model/user_level.go`、`controller/group_config.go`；测试 `model/sub_user_schema_test.go`（新增）、`model/sub_user_test.go`、`model/pg_concurrency_test.go`、`model/user_level_test.go`、`router/sub_user_existing_api_test.go`、`router/console_env_test.go` 和几个只改了缓存 key 的测试文件；`scripts/sub-user-e2e/scenario_pg_rolling.py`
+- **说明**:
+  - **表结构的探测**：原来用 `Migrator().HasColumn` / `HasTable`，查询出错也返回 false，一次连接失败就成了“还没有就绪”，而“没有就绪”的分支都假定库里没有子用户（被禁用的主用户名下的成员照常可用、成员不按主用户的折扣计价、退款不从成员扣回，都没有报错）。现在分三种：有；数据库明确说没有；出错、不知道。不知道并且从来没有得到过明确答案时按已经就绪处理。猜错了的时候，每个 API 请求都要跑的三条读用户的查询拿到“没有这一列”会自己纠正（记成没有就绪、不带 `parent_id` 再查一次），等级配置的读取接口只认确认过的就绪，其余的地方是这次请求报错（复审指出最初“猜错了都会报错”的说法不成立：读整行的不报错，计价和找邀请人对出错的处理没有声音）。探测的间隔从探测返回的时候算起。
+  - **一次读取只问一次**：读用户和读等级配置时对表结构问了两次（或者先读后问），两次之间正好就绪时返回的席位是 0，后台的表单带回来保存就把席位写成 0。主节点现在最后才建余额流水表，排在写入默认席位之后。
+  - **缓存的 key**：等级分组、是否可用加上 `v2`，渠道折扣换成 `v3`。原来以“旧实例在线期间没有成员”为由没有换，没有算上回滚之后再升级。
+  - **点名要读的列**：预扣费读用户的提醒设置、按邀请码找邀请人、充值之后重算等级的两条读取。之前写的“主节点迁移的那一刻 API 转发不受影响”不成立：余额不多的账号要走预扣费，那里读的是整个用户，在上一个版本的实例上加列之后会失败。**升级顺序因此定为先非主节点、后主节点**，步骤见计划文档 2.12。
+  - `scenario_pg_rolling.py` 加了一个余额不多的账号，两种升级顺序的差别测得出来：先升级非主节点时 API 转发一个都不失败；先升级主节点时，上一个版本的实例上这个账号的请求失败了 1 次（403），库里没有扣费。
+  - 补上 `6c4f7f2` 那一条漏列的文件：`controller/group_config.go`。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`（2.11、2.12）
+
 ### fix(sub-user): 管理员对成员的写入不落到已删除的行上；重置密码后成员的 cookie 会话失效
 - **分支**: `sub-user`
 - **类型**: fix / test / docs
@@ -163,7 +222,7 @@
 ### feat(sub-user): 现有的登录、资料、管理员改用户和删除接口认识子用户
 - **分支**: `sub-user`
 - **类型**: feat / test
-- **涉及文件**: `controller/user.go`、`model/user.go`、`model/sub_user.go`、`model/sub_user_transfer.go`；测试 `router/sub_user_existing_api_test.go`、`model/sub_user_existing_test.go`（均新增）、`model/sub_user_test.go`
+- **涉及文件**: `controller/user.go`、`controller/group_config.go`、`model/user.go`、`model/sub_user.go`、`model/sub_user_transfer.go`；测试 `router/sub_user_existing_api_test.go`、`model/sub_user_existing_test.go`（均新增）、`model/sub_user_test.go`
 - **说明**: 子用户管理的第 6 步。
   - 登录响应（`POST /api/user/login`）多了 `parent_id` 和 `sub_user_seats`，前端据此区分子用户。
   - `GET /api/user/self` 多了 `parent_id`、`sub_user_seats`（管理员单独设置的值，-1 表示按等级）和 `sub_user_seat_limit`（当前生效的席位数）。子用户看到的分组是主用户的。
