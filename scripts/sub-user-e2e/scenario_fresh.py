@@ -141,6 +141,26 @@ try:
     check(server.call("GET", "/api/sub-user/", plain).data["summary"]["seat_limit"] == 4, "没有单独设置的账号按等级有 4 个席位")
     check(server.call("GET", "/api/sub-user/", owner).data["summary"]["seat_limit"] == 3, "单独设置过的 owner 仍然是 3")
 
+    print("== 管理员：按差额改余额")
+    plain_id = query(RUN, "SELECT id FROM users WHERE username = 'plain'")[0]["id"]
+
+    def plain_quota():
+        return query(RUN, "SELECT quota FROM users WHERE id = ?", (plain_id,))[0]["quota"]
+
+    added = server.call("PUT", "/api/user/", root, {"id": plain_id, "quota_delta": 4 * DOLLAR})
+    check(added.ok and added.data == {"quota": 4 * DOLLAR, "quota_delta": 4 * DOLLAR} and plain_quota() == 4 * DOLLAR, "给 plain 加 4 美元", added)
+    # 同时带着最终值和差额（后台表单的提交方式）：用的是差额。
+    zeroed = server.call("PUT", "/api/user/", root, {"id": plain_id, "quota": 0, "quota_delta": -4 * DOLLAR})
+    check(zeroed.ok and zeroed.data == {"quota": 0, "quota_delta": -4 * DOLLAR} and plain_quota() == 0, "把 plain 的余额改成 0，生效", zeroed)
+    floor = server.call("PUT", "/api/user/", root, {"id": plain_id, "quota_delta": -DOLLAR})
+    check(floor.ok and floor.data == {"quota": 0, "quota_delta": 0} and plain_quota() == 0, "余额是 0 时再扣：不会变成负数", floor)
+    bad = server.call("PUT", "/api/user/", root, {"id": plain_id, "display_name": "Should not be saved", "quota_delta": 1.5})
+    check(not bad.ok and query(RUN, "SELECT display_name FROM users WHERE id = ?", (plain_id,))[0]["display_name"] != "Should not be saved",
+          "差额不是整数时整个请求不处理", bad)
+    adjusted = [row["content"] for row in query(RUN, "SELECT content FROM logs WHERE user_id = ? AND content LIKE 'Admin adjusted user quota%' ORDER BY id", (plain_id,))]
+    check(len(adjusted) == 2 and adjusted[0].startswith("Admin adjusted user quota by +") and adjusted[1].startswith("Admin adjusted user quota by -"),
+          "两次实际发生的调整各有一条日志，没有改动的那次不写", adjusted)
+
     print("== 管理员：删除和提升")
     for name, result in [
         ("删除还有成员的 owner", server.call("POST", "/api/user/manage", root, {"username": "owner", "action": "delete"})),

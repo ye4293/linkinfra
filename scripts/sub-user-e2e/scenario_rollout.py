@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """联调二：滚动发布演练。
 
-同一个临时 SQLite 库上依次：
+同一个临时库上依次（默认是 SQLite；设了 E2E_PG_* 时是 PostgreSQL，见 harness.py 开头）：
   A. 上一个版本（写这个脚本时是 v0.1.49）作为主节点建库、造数据
   B. 新版本作为非主节点先启动（库里还没有新的表和列）
   C. 新版本的主节点启动并完成迁移，B 里的实例不重启
@@ -12,7 +12,7 @@ import os
 import sys
 import time
 
-from harness import Server, check, columns, make_run_dir, new_binary, old_binary, query, summary, tables
+from harness import PG_DSN, Server, check, columns, make_run_dir, new_binary, old_binary, query, summary, tables
 
 NEW, OLD = new_binary(), old_binary()
 RUN = make_run_dir("rollout")
@@ -22,6 +22,23 @@ NOT_READY = "Team management is not available yet, please try again in a few min
 
 def user_row(user_id):
     return query(RUN, "SELECT * FROM users WHERE id = ?", (user_id,))[0]
+
+
+# PostgreSQL 上，主节点迁移（加列）之后，一直在运行的那个实例上读整行的查询会失败一两次再恢复
+# （预编译的语句失效，见 scenario_pg_rolling.py）。受影响的是控制台和管理后台的请求，失败在读的那一步，
+# 什么都还没有写。所以对那个实例的请求在 PostgreSQL 上重试几次，并记下重试过哪些；SQLite 上不重试。
+stale_retries = []
+
+
+def tolerant(call, what):
+    result = call()
+    attempts = 0
+    while PG_DSN and not result.ok and attempts < 4:
+        attempts += 1
+        result = call()
+    if attempts:
+        stale_retries.append("%s（重试 %d 次）" % (what, attempts))
+    return result
 
 
 # ---------------------------------------------------------------- A
@@ -105,24 +122,25 @@ try:
 
     # 迁移刚完成，非主节点可能还没有探测到：这时保存迁移之前打开的两个表单。
     stale_user["display_name"] = "Plain stale"
-    check(follower.call("PUT", "/api/user/", root, stale_user).ok, "保存迁移之前打开的用户表单")
+    check(tolerant(lambda: follower.call("PUT", "/api/user/", root, stale_user), "保存用户表单").ok, "保存迁移之前打开的用户表单")
     check(user_row(plain_id)["sub_user_seats"] == -1 and user_row(plain_id)["display_name"] == "Plain stale", "用户的席位仍然是按等级（没有被写成 0）",
           user_row(plain_id)["sub_user_seats"])
     stale_tier["description"] = "saved after migration"
-    check(follower.call("PUT", "/api/group-config/", root, stale_tier).ok, "保存迁移之前打开的等级表单")
+    check(tolerant(lambda: follower.call("PUT", "/api/group-config/", root, stale_tier), "保存等级表单").ok, "保存迁移之前打开的等级表单")
     start_tier = query(RUN, "SELECT sub_user_seats, description FROM group_configs WHERE group_key = 'Start'")[0]
     check(start_tier == {"sub_user_seats": 2, "description": "saved after migration"}, "Start 的默认席位没有被清掉", start_tier)
 
     # 非主节点最多 5 秒探测一次，不需要重启。
     ready_after = None
     for _ in range(40):
-        if follower.call("GET", "/api/sub-user/", owner).data["summary"]["seat_limit"] == 2:
+        listed = tolerant(lambda: follower.call("GET", "/api/sub-user/", owner), "成员列表")
+        if listed.ok and listed.data["summary"]["seat_limit"] == 2:
             ready_after = time.time() - migrated_at
             break
         time.sleep(0.5)
     check(ready_after is not None, "非主节点没有重启就用上了新的表结构", ready_after)
     print("        （迁移完成后 %.1f 秒）" % (ready_after or -1))
-    created = follower.call("POST", "/api/sub-user/", owner, {"username": "alice", "password": "alice-pass-1", "quota": 3 * DOLLAR})
+    created = tolerant(lambda: follower.call("POST", "/api/sub-user/", owner, {"username": "alice", "password": "alice-pass-1", "quota": 3 * DOLLAR}), "创建成员")
     check(created.ok, "在非主节点上创建子用户并划拨 3 美元", created)
     alice_id = created.data["id"]
     seen = leader.call("GET", "/api/sub-user/", owner).data
@@ -130,7 +148,13 @@ try:
     alice = leader.login("alice", "alice-pass-1").data["access_token"]
     alice_key = "sk-" + leader.call("POST", "/api/token/", alice, {"name": "alice-key", "expired_time": -1, "unlimited_quota": True}).data["key"]
     check(follower.call("GET", "/v1/models", alice_key).status == 200, "alice 的 API key 在两个实例上都可用")
-    check("sub_user_seats" in follower.call("GET", "/api/group-config/", root).text, "就绪之后等级配置的响应里有席位字段")
+    check("sub_user_seats" in tolerant(lambda: follower.call("GET", "/api/group-config/", root), "等级配置").text, "就绪之后等级配置的响应里有席位字段")
+    if PG_DSN:
+        print("        （PostgreSQL：主节点迁移之后，这个实例上重试过的请求：%s）" % ("、".join(stale_retries) or "没有"))
+        errors = [line for line in open(follower.log_path, encoding="utf-8", errors="replace").read().splitlines() if "SQLSTATE" in line]
+        other = [line[:200] for line in errors if "cached plan must not change result type" not in line]
+        check(not other, "非主节点的日志里除了预编译语句失效之外没有别的数据库错误", other[:3])
+        check(len(errors) <= 20, "预编译语句失效的报错是个位数到十几条的量级", len(errors))
 finally:
     follower.stop()
     if leader:

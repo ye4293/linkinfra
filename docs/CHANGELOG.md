@@ -6,6 +6,27 @@
 
 ---
 
+## 2026-12-02
+
+### fix(sub-user): 鉴权和计价读用户的查询点名要读的列；在真实的 PostgreSQL 上补做并发和滚动升级的验证
+- **分支**: `sub-user`
+- **类型**: fix / test / docs
+- **涉及文件**: `model/sub_user.go`、`model/user.go`；测试 `model/pg_concurrency_test.go`（新增）、`model/sub_user_test.go`、`router/sub_user_inherit_test.go`；`scripts/sub-user-e2e/pg-server.mjs`、`scenario_pg_rolling.py`（均新增）、`harness.py`、`scenario_fresh.py`、`scenario_rollout.py`；`docs/plans/2026-11-30-sub-user-management.md`、`docs/plans/2026-12-01-admin-quota-delta-and-checkout-refund.md`、`CLAUDE.md`
+- **说明**: 发布前复核时做的。线上是 PostgreSQL，而这个分支的测试和联调此前全在 SQLite 上。本机没有 PostgreSQL，用 npm 包 `embedded-postgres` 自带的二进制在临时目录里起了一个 16.13（与线上的版本相同），把联调和并发测试在它上面重跑。
+  - **发现并修掉的问题**：滚动发布演练在 PostgreSQL 上失败了。后端开着预编译语句；PostgreSQL 上表加了列之后，已经预编译的 `SELECT *` 再执行会报 `cached plan must not change result type`，直到重新预编译。这个分支把每个 API 请求都要跑的三处读用户的查询（是否可用、等级分组、渠道折扣）从点名列改成了读整行（当初是为了不依赖发布期间还不存在的 `parent_id`）。于是主节点迁移的那一刻，另一个还在运行的新版本实例上：鉴权那一条失败时，一个 API 请求返回 500；计价那一条失败时，折扣被按 1.0 算，这个请求按没有折扣的价格扣费，而且没有任何报错。线上的 `v0.1.49` 这三处本来是点名列的，没有这个问题。
+  - **修法**：这三处改回点名要读的列，`parent_id` 只在探测到表结构就绪之后才读（`relayUserColumns`）。就绪前后是两条不同的语句，带 `parent_id` 的那一条只会在这一列存在之后才被预编译。
+  - 控制台和管理后台里读整行的查询（登录、会话校验、读单个用户、等级配置）是 `v0.1.49` 原有的写法，这次没有动：主节点迁移的那一刻它们各失败一次再恢复，以前每次给 `users` 加列的发布都是这样。
+  - **新增的验证手段**：`pg-server.mjs` 起本地的 PostgreSQL；联调工具设了 `E2E_PG_DSN`、`E2E_PG_QUERY` 就改连它；`scenario_pg_rolling.py` 专门测主节点迁移的那一刻另一个实例上哪些请求会失败；`model/pg_concurrency_test.go` 是只在设置了 `TEST_PG_DSN` 时运行的并发测试（没有设置时跳过，`go test ./...` 不需要数据库）。`scenario_fresh.py` 顺带加了管理员按差额改余额的 5 项。
+- **验证**（PostgreSQL 16.13）:
+  - 并发测试 8 个，带 `-race` 连跑多遍通过：席位、划拨和回收与扣费同时进行、按差额改余额、同一笔订单的退款事件同时到达、同一个邀请人的几笔返现同时冲正、退款的同时在划拨、删除成员的同时在划拨、加列前后转发路径上的查询不失败。
+  - 行锁的变异检查 8 处（去掉一处行锁，或者把一处查询改回读整行），对应的测试全部失败。另有 1 处去掉之后仍然通过（划拨时成员行的锁：对成员余额的每次写入都带着读到的余额作条件，去掉它只会让并发的操作报“余额刚变了，请重试”）。
+  - `scenario_fresh.py` 103 项、`scenario_rollout.py` 69 项（含回滚到 `v0.1.49` 和再次升级）、`scenario_pg_rolling.py` 两种升级顺序 23 项和 22 项，全部通过。主节点迁移之后，一直在运行的那个实例上 API 转发一个都没有失败，失败过的是 4 种控制台请求，各一次；余额加已用正好等于充进去的数。
+  - SQLite 上：两个联调脚本 103 项、67 项通过；点名列的变异检查 11 处，对应的测试全部失败。`go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过，`model`、`controller`、`middleware`、`router` 另外带 `-race` 跑过。
+- **没有验证的部分**: MySQL（本机没有，线上是 PostgreSQL）。线上的 PolarDB 经过读写分离的代理地址，代理对预编译语句和 `SELECT ... FOR UPDATE` 的转发没有验证过（现有的充值入账已经在线上用同样的写法加锁）。多实例之间的 Redis 缓存。高并发下读整行的控制台查询失效之后要多久恢复，只在测试里看过最坏情况（64 个协程同时打同一条语句时，有小概率拖到连接被换掉，线上默认是 60 秒）。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`（2.11 和第 4 节）
+
+---
+
 ## 2026-12-01
 
 ### fix(topup): 退款时重算入账的额度，旧版本入账的订单不会多扣

@@ -97,6 +97,13 @@ func TestSubUserAccessFollowsParentStatus(t *testing.T) {
 // 这里故意让子用户自己行上的分组与主用户不同，确认用到的是主用户的。
 func TestSubUserRequestsUseParentGroupChannels(t *testing.T) {
 	env := newRoutingEnv(t)
+	// 选渠用的环境只建了转发要用的表。子用户的归属只在表结构全部就绪之后才读（就绪之前库里不可能有
+	// 子用户，见 model.SubUserSchemaReady），所以把另外两处也建上，并让就绪的探测立即重新进行。
+	require.NoError(t, env.db.AutoMigrate(&model.GroupConfig{}, &model.SubUserTransfer{}))
+	oldInterval := model.SubUserSchemaProbeInterval
+	model.SubUserSchemaProbeInterval = 0
+	t.Cleanup(func() { model.SubUserSchemaProbeInterval = oldInterval })
+	require.True(t, model.SubUserSchemaReady())
 	// env.user 在 routingGroup，这个分组下有渠道 1、3、5（各来源优先级最高的）；
 	// "other-group" 下只有渠道 6。
 	member := model.User{

@@ -161,21 +161,43 @@ func IsAccountUsable(user *User) (bool, error) {
 	return parent.Status == common.UserStatusEnabled, nil
 }
 
-// billingOwner 返回计价时要看的那个账号：子用户看主用户，主用户看自己。
+// relayUserColumns 返回“每个 API 请求都要读的用户查询”该点名的列：调用方要用的几列，
+// 表结构就绪之后再加上 parent_id。
 //
-// 读整行而不是点名几列：要用到 parent_id，而这一列在发布期间可能还不存在，
-// SELECT * 不依赖它（这时读到的 ParentId 是 0，按主用户处理）。
+// 这些查询必须点名要读的列，不能读整行（SELECT *）。后端开着预编译语句，而 PostgreSQL 上
+// 表加了列之后，已经预编译的 SELECT * 再执行会报 "cached plan must not change result type"
+// （这条语句的结果多了一列），直到重新预编译。滚动发布时一直在运行的实例上，每条这样的语句
+// 都会失败，至少一次：鉴权那一条让一个 API 请求返回 500；计价那一条更糟，读取失败时折扣按 1.0 算
+// （见 ResolveUserChannelRatio），那个请求会按没有折扣的价格扣费，而且没有任何报错。
+// 点名的列不受加列影响。SQLite 没有这个现象，在它上面的测试只能检查发出去的 SQL
+// （TestRelayUserQueriesNameTheirColumns）；真实的 PostgreSQL 上的行为见
+// TestPGRelayUserQueriesSurviveAddColumn 和 scripts/sub-user-e2e/scenario_pg_rolling.py。
+//
+// parent_id 在发布期间可能还不存在（见 subUserSchemaReady），没有就绪时不读它：读到的 ParentId
+// 是 0，按主用户处理，这时库里也不可能有子用户。就绪前后是两条不同的语句，带 parent_id 的那一条
+// 只会在这一列存在之后才被预编译。
+func relayUserColumns(columns ...string) []string {
+	if subUserSchemaReady() {
+		columns = append(columns, "parent_id")
+	}
+	return columns
+}
+
+// billingOwner 返回计价时要看的那个账号：子用户看主用户，主用户看自己。
+// 只读计价用到的几列（id、等级分组、渠道折扣），理由见 relayUserColumns。
 // 用户不存在时返回一个零值的 User，不报错，与原来按列读取时的行为一致。
 func billingOwner(userId int) (*User, error) {
 	var user User
-	if err := DB.Where("id = ?", userId).Limit(1).Find(&user).Error; err != nil {
+	if err := DB.Select(relayUserColumns("id", "group", "channel_ratios")).
+		Where("id = ?", userId).Limit(1).Find(&user).Error; err != nil {
 		return nil, err
 	}
 	if user.ParentId <= 0 {
 		return &user, nil
 	}
 	var parent User
-	if err := DB.Where("id = ?", user.ParentId).Limit(1).Find(&parent).Error; err != nil {
+	if err := DB.Select([]string{"id", "group", "channel_ratios"}).
+		Where("id = ?", user.ParentId).Limit(1).Find(&parent).Error; err != nil {
 		return nil, err
 	}
 	if parent.Id == 0 {

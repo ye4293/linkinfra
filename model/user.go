@@ -669,9 +669,9 @@ func IsUserEnabled(userId int) (bool, error) {
 	if userId == 0 {
 		return false, errors.New("user id is empty")
 	}
-	// 读整行：要用到 parent_id，而这一列在发布期间可能还不存在，SELECT * 不依赖它。
+	// 只读要用的列，不读整行，理由见 relayUserColumns。
 	var user User
-	err := DB.Where("id = ?", userId).Limit(1).Find(&user).Error
+	err := DB.Select(relayUserColumns("status")).Where("id = ?", userId).Limit(1).Find(&user).Error
 	if err != nil {
 		return false, err
 	}

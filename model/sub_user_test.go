@@ -3,6 +3,8 @@ package model
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -303,6 +305,150 @@ func TestSubUserCannotBeInviter(t *testing.T) {
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 	_, err = GetUserIdByAffCode("")
 	require.Error(t, err)
+}
+
+// 每个 API 请求都要跑的读用户的查询（鉴权、取等级分组、取渠道折扣）必须点名要读的列，不能读整行。
+// 理由见 relayUserColumns：PostgreSQL 上表加了列之后，已经预编译的 SELECT * 会失败，直到重新预编译。
+// SQLite 没有这个现象，所以这里检查的是发出去的 SQL；真实的 PostgreSQL 上的行为见
+// TestPGRelayUserQueriesSurviveAddColumn（只在有 PostgreSQL 时运行）。
+func TestRelayUserQueriesNameTheirColumns(t *testing.T) {
+	selectList := regexp.MustCompile("^SELECT (.+) FROM `users` ")
+	// capture 运行 fn，返回期间对 users 表发出的每条查询点名的列。
+	capture := func(t *testing.T, db *gorm.DB, fn func()) [][]string {
+		t.Helper()
+		var statements []string
+		require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:capture", func(tx *gorm.DB) {
+			statements = append(statements, tx.Statement.SQL.String())
+		}))
+		fn()
+		require.NoError(t, db.Callback().Query().Remove("test:capture"))
+		var lists [][]string
+		for _, statement := range statements {
+			match := selectList.FindStringSubmatch(statement)
+			require.NotNil(t, match, "unexpected statement: %s", statement)
+			require.NotContains(t, match[1], "*", "this query must name its columns: %s", statement)
+			lists = append(lists, strings.Split(strings.ReplaceAll(match[1], "`", ""), ","))
+		}
+		return lists
+	}
+	seed := func(t *testing.T, db *gorm.DB) (parentId int, childId int) {
+		t.Helper()
+		parent := addTestUser(t, db, 1, "owner", func(u *User) { u.Group, u.ChannelRatios = "Scale", `{"48":0.9}` })
+		child := addTestUser(t, db, 2, "member", childOf(parent.Id), func(u *User) { u.Group, u.ChannelRatios = "Start", `{"48":0.5}` })
+		return parent.Id, child.Id
+	}
+	ratioOf := func(t *testing.T, userId int) float64 {
+		t.Helper()
+		ratios, err := fetchUserChannelRatiosFromDB(userId)
+		require.NoError(t, err)
+		ratio, _ := ratios.Resolve(48, "")
+		return ratio
+	}
+
+	t.Run("表结构就绪", func(t *testing.T) {
+		db := newSubUserTestDB(t)
+		_, childId := seed(t, db)
+		require.True(t, subUserSchemaReady())
+
+		// 鉴权：先读自己的状态和归属，再读主用户的状态。
+		require.Equal(t, [][]string{{"status", "parent_id"}, {"status"}}, capture(t, db, func() {
+			enabled, err := IsUserEnabled(childId)
+			require.NoError(t, err)
+			require.True(t, enabled)
+		}))
+		// 计价：先读自己，再读主用户，用的是主用户的值。
+		billing := [][]string{{"id", "group", "channel_ratios", "parent_id"}, {"id", "group", "channel_ratios"}}
+		require.Equal(t, billing, capture(t, db, func() {
+			group, err := GetUserGroup(childId)
+			require.NoError(t, err)
+			require.Equal(t, "Scale", group)
+		}))
+		require.Equal(t, billing, capture(t, db, func() {
+			require.Equal(t, 0.9, ratioOf(t, childId))
+		}))
+	})
+
+	// 等级分组的列名 group 在三种数据库里都是保留字。线上版本（v0.1.49）读它的时候按数据库各写各的引号，
+	// 现在交给 GORM 加。SQLite 和 PostgreSQL 实际执行过；这里把 PostgreSQL 和 MySQL 上生成的语句钉住
+	// （只生成 SQL，不连接数据库）。
+	t.Run("PostgreSQL 和 MySQL 上的写法", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			dialector gorm.Dialector
+			billing   string
+			enabled   string
+		}{
+			{
+				"postgres",
+				postgres.New(postgres.Config{DSN: "host=127.0.0.1 port=1 user=u dbname=d sslmode=disable", PreferSimpleProtocol: true}),
+				`SELECT "id","group","channel_ratios","parent_id" FROM "users" WHERE id = $1 LIMIT `,
+				`SELECT "status","parent_id" FROM "users" WHERE id = $1 LIMIT `,
+			},
+			{
+				"mysql",
+				mysql.New(mysql.Config{DSN: "u:p@tcp(127.0.0.1:1)/d", SkipInitializeWithVersion: true}),
+				"SELECT `id`,`group`,`channel_ratios`,`parent_id` FROM `users` WHERE id = ? LIMIT ",
+				"SELECT `status`,`parent_id` FROM `users` WHERE id = ? LIMIT ",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := gorm.Open(tc.dialector, &gorm.Config{
+					DryRun: true, DisableAutomaticPing: true,
+					Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+				})
+				require.NoError(t, err)
+				var statements []string
+				require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:capture", func(tx *gorm.DB) {
+					statements = append(statements, tx.Statement.SQL.String())
+				}))
+				// 把全局的连接换成它，并标成表结构已经就绪（没有连接，探测不了）。
+				origDB, origReady := DB, subUserSchemaReadyFor.Load()
+				DB = db
+				subUserSchemaReadyFor.Store(db)
+				t.Cleanup(func() {
+					DB = origDB
+					subUserSchemaReadyFor.Store(origReady)
+				})
+
+				// 不执行的查询读不到行：分组是空串，账号不可用，都不报错。
+				group, err := GetUserGroup(7)
+				require.NoError(t, err)
+				require.Empty(t, group)
+				enabled, err := IsUserEnabled(7)
+				require.NoError(t, err)
+				require.False(t, enabled)
+				require.Len(t, statements, 2)
+				require.True(t, strings.HasPrefix(statements[0], tc.billing), statements[0])
+				require.True(t, strings.HasPrefix(statements[1], tc.enabled), statements[1])
+			})
+		}
+	})
+
+	t.Run("主节点加列之前", func(t *testing.T) {
+		db := newSubUserTestDB(t)
+		oldInterval := SubUserSchemaProbeInterval
+		SubUserSchemaProbeInterval = time.Hour
+		t.Cleanup(func() { SubUserSchemaProbeInterval = oldInterval })
+		_, childId := seed(t, db)
+		dropSubUserColumns(t, db)
+		require.False(t, subUserSchemaReady())
+
+		// 这时不读 parent_id（这一列还不存在），每个账号都按主用户处理：只有一条查询，用自己行上的值。
+		require.Equal(t, [][]string{{"status"}}, capture(t, db, func() {
+			enabled, err := IsUserEnabled(childId)
+			require.NoError(t, err)
+			require.True(t, enabled)
+		}))
+		require.Equal(t, [][]string{{"id", "group", "channel_ratios"}}, capture(t, db, func() {
+			group, err := GetUserGroup(childId)
+			require.NoError(t, err)
+			require.Equal(t, "Start", group)
+		}))
+		require.Equal(t, [][]string{{"id", "group", "channel_ratios"}}, capture(t, db, func() {
+			require.Equal(t, 0.5, ratioOf(t, childId))
+		}))
+	})
 }
 
 // 发布期间新版本的实例可能先于主节点启动：这时 users 表还没有 parent_id 和 sub_user_seats，
