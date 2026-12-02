@@ -8,6 +8,14 @@
 
 ## 2026-12-02
 
+### release: v0.1.50 子用户（团队成员）管理、管理员按差额改余额、Checkout 退款自动扣回
+- **分支**: `main`（自 `sub-user` 快进）
+- **类型**: release
+- **涉及文件**: `VERSION`、`docs/CHANGELOG.md`、`docs/releases/v0.1.50-sub-user-management.md`、`docs/plans/2026-11-30-sub-user-management.md`
+- **说明**: 发布子用户管理、管理员按差额改余额、Checkout 充值的退款自动扣回，以及发布前代码审查修掉的问题。包含 `f75931c` 到 `7f9e43f` 共 24 个提交。主节点升级时自动迁移：`users` 加 2 列和 1 个索引，`group_configs` 加 1 列，新增 `sub_user_transfers`、`top_up_refunds` 两张表，给四个等级写入默认席位。前端 `ye4293/linkinfra-web` 的 `ee38f53` 到 `e2141bf`（10 个提交，标签 `v0.1.50`）在同一天推送到 `main`，先于后端实例的升级：新前端配 `v0.1.49` 后端验证过，现有页面不变，没有团队入口。线上后端是 `v0.1.49`。升级顺序（先非主节点、后主节点、再把前者重启一遍）和 Stripe 事件的订阅见发布文档的“上线注意”。
+- **验证**: 见发布文档。
+- **关联计划**: `docs/plans/2026-11-30-sub-user-management.md`、`docs/plans/2026-12-01-admin-quota-delta-and-checkout-refund.md`
+
 发布前请审查者把后端的全部改动只读地过了一遍，报了 15 个问题。每一个都先用测试或真实的二进制复现再改，分成下面四条（`3a53edc`、`1b485d4`、`64b1c56`、`5a35daa`）。四次提交合起来的验证写在这里，不在每一条里重复：
 
 - `go build ./...`、`go vet ./...`、`go test ./... -count=1`（27 个包）通过，`model`、`controller`、`middleware`、`router` 另外带 `-race`。四次提交各自的代码树都单独编译并跑过全量测试。
