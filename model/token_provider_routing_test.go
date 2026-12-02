@@ -309,3 +309,23 @@ func TestTokenCacheCarriesProviderRoutingAndIsInvalidated(t *testing.T) {
 	_, err = ValidateUserToken("batchkey")
 	require.Error(t, err)
 }
+
+func TestPublicRoutingWireFormat(t *testing.T) {
+	for _, raw := range []string{
+		`{"order":[{"source":"low"}]}`, `{"ignore":[{"provider_group":"openai","soruce":"low"}]}`,
+		`{"order":[{"provider_group":"openai","source":null}]}`, `{"order":[{"provider_group":"a/b","source":"c"}]}`,
+	} {
+		_, err := ParseTokenProviderRouting([]byte(raw))
+		require.Error(t, err, raw)
+	}
+	// 即使旧来源名长得像新选择器，也继续按旧字符串匹配。
+	raw := `{"order":["G:OpenAI",{"provider_group":"OpenAI"},{"provider_group":"OpenAI","source":"LOW"}],"only":true}`
+	r, err := ParseTokenProviderRouting([]byte(raw))
+	require.NoError(t, err)
+	value, err := r.Value()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"order":["g:openai",{"provider_group":"openai"},{"provider_group":"openai","source":"low"}],"ignore":[],"only":true}`, value.(string))
+	var loaded TokenProviderRouting
+	require.NoError(t, loaded.Scan(value))
+	require.True(t, loaded.Equal(r))
+}

@@ -213,6 +213,10 @@ func AddChannel(c *gin.Context) {
 		})
 		return
 	}
+	if err := model.ValidateChannelClassification(channel.Config); err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
 
 	logger.Info(c.Request.Context(), fmt.Sprintf("AddChannel: Received request for channel type %d", channel.Type))
 	logger.Info(c.Request.Context(), fmt.Sprintf("AddChannel: Comparing with VertexAI type %d. Is VertexAI? %v", common.ChannelTypeVertexAI, channel.Type == common.ChannelTypeVertexAI))
@@ -692,6 +696,10 @@ func UpdateChannel(c *gin.Context) {
 			"success": false,
 			"message": invalidChannelProviderMessage,
 		})
+		return
+	}
+	if err := model.ValidateChannelClassification(channel.Config); rawBody["config"] != nil && err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
 		return
 	}
 

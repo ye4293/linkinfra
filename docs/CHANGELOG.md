@@ -6,6 +6,15 @@
 
 ---
 
+## 2026-12-03
+
+### feat(routing) 令牌按 Provider 大类和子来源选渠
+
+- 分支 `main`，类型 feat。
+- 渠道配置、令牌来源列表、选渠、失败重试和消费日志支持公开分类；旧来源字符串和 Responses 内部兼容组继续使用原语义。控制台支持编辑分类和选择大类或子来源。
+- 涉及 `model/channel*.go`、`model/token_provider_routing*.go`、`model/log.go`、`model/metrics_v2_capture.go`、`middleware/auth.go`、`middleware/distributor.go`、`controller/{channel,token,model_plaza,relay,retry_log,retry_policy,kling_video}.go`、`relay/controller/directvideo*.go`、`router/*routing_test.go`、`router/provider_interop_test.go`，前端的渠道表单、令牌表单和路由辅助函数。
+- [设计和验证](plans/2026-12-03-provider-sources.md) · [配置示例](token-provider-routing.md)
+
 ## 2026-12-02
 
 ### release: v0.1.50 子用户（团队成员）管理、管理员按差额改余额、Checkout 退款自动扣回

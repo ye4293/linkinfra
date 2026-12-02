@@ -352,4 +352,36 @@ func TestInteropRetryOrderEndToEnd(t *testing.T) {
 		require.Len(t, sequence, 2, "sequence: %v", sequence)
 		require.Equal(t, (sequence[0]-1)/2, (sequence[1]-1)/2, "两次尝试在同一个来源: %v", sequence)
 	}
+	// 同一兼容组的低价与标准价，另一个兼容组也有同名低价来源。
+	for id, cfg := range map[int]string{
+		1: `{"provider":"state-a","provider_group":"openai","source":"低价"}`,
+		2: `{"provider":"state-a","provider_group":"openai","source":"标准价"}`,
+		3: `{"provider":"state-b","provider_group":"azure","source":"低价"}`,
+	} {
+		require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", id).Update("config", cfg).Error)
+	}
+	parse := func(raw string) model.TokenProviderRouting {
+		t.Helper()
+		routing, err := model.ParseTokenProviderRouting([]byte(raw))
+		require.NoError(t, err)
+		return routing
+	}
+	low := parse(`{"only":true,"order":[{"provider_group":"openai","source":"低价"}]}`)
+	both := parse(`{"only":true,"order":[{"provider_group":"openai","source":"低价"},{"provider_group":"openai","source":"标准价"},{"provider_group":"azure"}]}`)
+	require.Equal(t, []int{1}, order(low))
+	status, sequence, _ = attempt(both, 3)
+	require.Equal(t, 529, status)
+	require.Equal(t, []int{1, 2}, sequence, "Key 同时选中 Azure 也不会扩大内部重试范围")
+	status, sequence, requestID = attempt(both, 2, 3)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, []int{1, 2}, sequence)
+	var charged model.Log
+	require.NoError(t, db.Where("x_request_id = ? AND type = ?", requestID, model.LogTypeConsume).First(&charged).Error)
+	require.Equal(t, 2, charged.ChannelId)
+	require.Equal(t, "openai / 标准价", charged.MetricsSourceKey, "监控关闭时也记录最终成功的来源")
+	require.NoError(t, common.UpdateProviderInteropRulesByJSONString(`[{"models":["^jev-"],"providers":["state-a","state-b"]}]`))
+	status, sequence, _ = attempt(low, 2, 3)
+	require.Equal(t, 529, status)
+	require.Equal(t, []int{1}, sequence, "兼容组互通时也不会使用同名的 Azure 子来源")
+
 }

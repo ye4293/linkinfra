@@ -81,6 +81,7 @@ func FillLogSources(logs []*Log) {
 	}
 	sources := make(map[int]string, len(channels))
 	for _, channel := range channels {
+		// 无快照的旧日志只能还原旧来源，不能用今天的子来源推断当时的价格分类。
 		sources[channel.Id] = ChannelSource(channel)
 	}
 	for _, log := range logs {
@@ -183,6 +184,7 @@ func RecordConsumeLogWithOtherAndRequestID(ctx context.Context, userId int, chan
 		CachedTokens:     cachedTokens,
 		Quota:            int(quota),
 		ChannelId:        channelId,
+		MetricsSourceKey: selectedSourceForLog(ctx, channelId),
 		Duration:         duration,
 		Title:            title,
 		HttpReferer:      httpReferer,
@@ -213,17 +215,18 @@ func RecordErrorLogWithRequestID(ctx context.Context, userId int, channelId int,
 	logger.Info(ctx, fmt.Sprintf("record error log: userId=%d, channelId=%d, modelName=%s, content=%s, xRequestID=%s", userId, channelId, modelName, content, xRequestID))
 
 	log := &Log{
-		UserId:     userId,
-		Username:   GetUsernameById(userId),
-		CreatedAt:  helper.GetTimestamp(),
-		Type:       LogTypeError,
-		Content:    content,
-		TokenName:  tokenName,
-		ModelName:  modelName,
-		ChannelId:  channelId,
-		Duration:   duration,
-		Other:      other,
-		XRequestID: xRequestID,
+		UserId:           userId,
+		Username:         GetUsernameById(userId),
+		CreatedAt:        helper.GetTimestamp(),
+		Type:             LogTypeError,
+		Content:          content,
+		TokenName:        tokenName,
+		ModelName:        modelName,
+		ChannelId:        channelId,
+		MetricsSourceKey: selectedSourceForLog(ctx, channelId),
+		Duration:         duration,
+		Other:            other,
+		XRequestID:       xRequestID,
 	}
 	writeMetricsLog(ctx, log, func(entry *Log) {
 		if err := LOG_DB.Create(entry).Error; err != nil {
@@ -679,6 +682,7 @@ func RecordVideoConsumeLog(ctx context.Context, userId int, channelId int, promp
 		ModelName:        modelName,
 		Quota:            int(quota),
 		ChannelId:        channelId,
+		MetricsSourceKey: selectedSourceForLog(ctx, channelId),
 		Duration:         duration,
 		Title:            title,
 		HttpReferer:      httpReferer,

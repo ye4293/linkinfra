@@ -287,6 +287,10 @@ func TokenAuth() func(c *gin.Context) {
 		// 令牌的来源路由先放在 gin 上下文里，是否适用于本次请求由分发中间件决定。
 		if !token.ProviderRouting.IsEmpty() {
 			c.Set(tokenProviderRoutingKey, token.ProviderRouting)
+			// 已有资源上的新操作也必须遵守显式选择，即使接口不经过 Distribute。
+			if c.Request.Method == http.MethodPost && token.ProviderRouting.HasPublicSelectors() {
+				c.Request = c.Request.WithContext(model.WithTokenProviderRouting(c.Request.Context(), token.ProviderRouting))
+			}
 		}
 		if len(parts) > 1 {
 			if model.IsAdmin(token.UserId) {

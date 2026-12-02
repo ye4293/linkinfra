@@ -747,7 +747,7 @@ func handleRunwayImageBilling(c *gin.Context, meta *util.RelayMeta, modelName st
 		// 导致 Runway 图像生成的扣费日志把成本显示为实际的 1/10。
 		// 同文件 Runway 视频那段（"Runway Video Generation"）一直是正确的 500000。
 		logContent := fmt.Sprintf("Runway Image Generation  model: %s, mode: %s, image count: %d, total cost: $%.6f", modelName, mode, n, float64(quota)/500000)
-		dbmodel.RecordConsumeLogWithRequestID(context.Background(), meta.UserId, meta.ChannelId, 0, 0, modelName, tokenName, quota, logContent, 0, title, referer, false, 0.0, xRequestID)
+		dbmodel.RecordConsumeLogWithRequestID(context.WithoutCancel(c.Request.Context()), meta.UserId, meta.ChannelId, 0, 0, modelName, tokenName, quota, logContent, 0, title, referer, false, 0.0, xRequestID)
 		dbmodel.UpdateUserUsedQuotaAndRequestCount(meta.UserId, quota)
 		channelId := c.GetInt("channel_id")
 		dbmodel.UpdateChannelUsedQuota(channelId, quota)
@@ -780,7 +780,7 @@ func handleRunwayVideoBilling(c *gin.Context, meta *util.RelayMeta, modelName st
 		logContent := fmt.Sprintf("Runway Video Generation   model: %s, mode: %s, duration: %s, total cost: $%.6f", modelName, mode, duration, float64(quota)/500000)
 
 		// 使用视频消费日志记录（包含taskId）
-		dbmodel.RecordVideoConsumeLog(context.Background(), meta.UserId, meta.ChannelId, 0, 0, modelName, tokenName, quota, logContent, 0, title, referer, taskId)
+		dbmodel.RecordVideoConsumeLog(context.WithoutCancel(c.Request.Context()), meta.UserId, meta.ChannelId, 0, 0, modelName, tokenName, quota, logContent, 0, title, referer, taskId)
 		dbmodel.UpdateUserUsedQuotaAndRequestCount(meta.UserId, quota)
 		channelId := c.GetInt("channel_id")
 		dbmodel.UpdateChannelUsedQuota(channelId, quota)
@@ -1463,7 +1463,7 @@ func handleSoraVideoBilling(c *gin.Context, meta *util.RelayMeta, modelName stri
 		tokenName := c.GetString("token_name")
 		logContent := fmt.Sprintf("Sora Video Generation model: %s, seconds: %s, total cost: $%.6f", modelName, seconds, float64(quota)/500000)
 
-		dbmodel.RecordVideoConsumeLog(context.Background(), meta.UserId, meta.ChannelId, 0, 0, modelName, tokenName, quota, logContent, 0, title, referer, videoId)
+		dbmodel.RecordVideoConsumeLog(context.WithoutCancel(c.Request.Context()), meta.UserId, meta.ChannelId, 0, 0, modelName, tokenName, quota, logContent, 0, title, referer, videoId)
 		dbmodel.UpdateUserUsedQuotaAndRequestCount(meta.UserId, quota)
 		channelId := c.GetInt("channel_id")
 		dbmodel.UpdateChannelUsedQuota(channelId, quota)
@@ -1913,6 +1913,11 @@ func DirectRelaySoraVideoRemix(c *gin.Context, originalVideoId string) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get channel info"})
 		return
 	}
+	if err := dbmodel.CheckBoundSource(ctx, channel); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	c.Request = c.Request.WithContext(dbmodel.WithSelectedLogSource(ctx, channel.Id, dbmodel.PublicChannelSource(channel)))
 
 	if channel.Key == "" {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "channel key is empty"})
@@ -2100,7 +2105,7 @@ func handleSoraRemixBilling(c *gin.Context, meta *util.RelayMeta, modelName stri
 		tokenName := c.GetString("token_name")
 		logContent := fmt.Sprintf("Sora Video Remix model: %s, seconds: %s, total cost: $%.6f", modelName, seconds, float64(quota)/500000)
 
-		dbmodel.RecordVideoConsumeLog(context.Background(), meta.UserId, meta.ChannelId, 0, 0, modelName, tokenName, quota, logContent, 0, title, referer, videoId)
+		dbmodel.RecordVideoConsumeLog(context.WithoutCancel(c.Request.Context()), meta.UserId, meta.ChannelId, 0, 0, modelName, tokenName, quota, logContent, 0, title, referer, videoId)
 		dbmodel.UpdateUserUsedQuotaAndRequestCount(meta.UserId, quota)
 		dbmodel.UpdateChannelUsedQuota(meta.ChannelId, quota)
 	}
@@ -2188,6 +2193,11 @@ func DirectRelaySoraVideoEdit(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get channel info"})
 		return
 	}
+	if err := dbmodel.CheckBoundSource(ctx, channel); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	c.Request = c.Request.WithContext(dbmodel.WithSelectedLogSource(ctx, channel.Id, dbmodel.PublicChannelSource(channel)))
 
 	if channel.Key == "" {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "channel key is empty"})
@@ -2390,6 +2400,11 @@ func DirectRelaySoraVideoExtension(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get channel info"})
 		return
 	}
+	if err := dbmodel.CheckBoundSource(ctx, channel); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	c.Request = c.Request.WithContext(dbmodel.WithSelectedLogSource(ctx, channel.Id, dbmodel.PublicChannelSource(channel)))
 
 	if channel.Key == "" {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "channel key is empty"})

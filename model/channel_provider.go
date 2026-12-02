@@ -79,8 +79,8 @@ func HasInvalidChannelProvider(channel *Channel) bool {
 	return len(strings.TrimSpace(provider)) > providerNameMaxLength
 }
 
-// ChannelSource 返回渠道的「来源」名，与模型广场的 source_key 一致：
-// config.provider 填了就用它，没填就用渠道类型的名称，统一小写。令牌的来源路由按这个名字比较。
+// ChannelSource 返回旧版字符串选择器使用的来源名：优先取内部 provider，留空时按渠道类型回退。
+// 公开大类和子来源单独匹配，避免修改分类时改变旧 Key 的范围。
 func ChannelSource(channel *Channel) string {
 	if channel == nil {
 		return ""
@@ -177,6 +177,8 @@ func ListChannelProviders() ([]ChannelProviderUsage, error) {
 
 // TokenSource 是用户可以在令牌的来源路由里选择的一个来源，以及它当前可用的模型。
 type TokenSource struct {
+	ProviderGroup string `json:"provider_group,omitempty"`
+	Source        string `json:"source,omitempty"`
 	// Name 是来源名（小写），令牌路由的 order / ignore 里填它。
 	Name string `json:"name"`
 	// DisplayName 是与模型广场一致的显示名。
@@ -187,6 +189,15 @@ type TokenSource struct {
 
 // ListTokenSources 汇总指定分组下启用的渠道提供的来源和模型，供令牌表单列出可选项。
 func ListTokenSources(group string) ([]TokenSource, error) {
+	return listTokenSources(group, false)
+}
+
+// ListPublicTokenSources 同时返回兼容旧规则的来源名和公开分类。
+func ListPublicTokenSources(group string) ([]TokenSource, error) {
+	return listTokenSources(group, true)
+}
+
+func listTokenSources(group string, public bool) ([]TokenSource, error) {
 	groupEq := clause.Eq{Column: clause.Column{Table: "abilities", Name: "group"}, Value: group}
 
 	var channels []*Channel
@@ -213,17 +224,22 @@ func ListTokenSources(group string) ([]TokenSource, error) {
 		}
 	}
 
-	displayNames := make(map[string]string)
-	modelSets := make(map[string]map[string]bool)
+	displayNames := make(map[channelRoute]string)
+	modelSets := make(map[channelRoute]map[string]bool)
 	for _, channel := range channels {
 		models := channelModels[channel.Id]
 		if len(models) == 0 {
 			continue
 		}
-		source := ChannelSource(channel)
+		var source channelRoute
+		if public {
+			source = channelRouteFor(channel)
+		} else {
+			source.legacy = ChannelSource(channel)
+		}
 		if modelSets[source] == nil {
 			modelSets[source] = make(map[string]bool)
-			displayNames[source] = common.GetCatalogProvider(channel.Type, ChannelProvider(channel))
+			displayNames[source] = common.GetCatalogProvider(channel.Type, source.legacy)
 		}
 		for _, name := range models {
 			modelSets[source][name] = true
@@ -237,8 +253,17 @@ func ListTokenSources(group string) ([]TokenSource, error) {
 			models = append(models, name)
 		}
 		sort.Strings(models)
-		sources = append(sources, TokenSource{Name: source, DisplayName: displayNames[source], Models: models})
+		sources = append(sources, TokenSource{Name: source.legacy, ProviderGroup: source.group, Source: source.source, DisplayName: displayNames[source], Models: models})
 	}
-	sort.Slice(sources, func(i, j int) bool { return sources[i].Name < sources[j].Name })
+	sort.Slice(sources, func(i, j int) bool {
+		a, b := sources[i], sources[j]
+		if a.ProviderGroup != b.ProviderGroup {
+			return a.ProviderGroup < b.ProviderGroup
+		}
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		return a.Name < b.Name
+	})
 	return sources, nil
 }

@@ -65,7 +65,7 @@ func applyTokenProviderRouting(c *gin.Context) model.TokenProviderRouting {
 	if routing.IsEmpty() {
 		return model.TokenProviderRouting{}
 	}
-	if _, ok := c.Get("specific_channel_id"); ok {
+	if _, ok := c.Get("specific_channel_id"); ok && !routing.HasPublicSelectors() {
 		return model.TokenProviderRouting{}
 	}
 	path := c.Request.URL.Path
@@ -93,10 +93,12 @@ func responsesHistoryRoutingConflict(c *gin.Context, routing model.TokenProvider
 		}
 		return ""
 	}
-	if provider := model.RetryProvider(ctx); provider != "" && !routing.Allows(provider) {
-		return fmt.Sprintf("This request requires the provider %q (from the Responses history or the X-Linkinfra-Provider header), which is excluded by the provider routing of this API key. %s",
-			provider, advice)
+
+	// 旧来源名和兼容组同名，可以立即判冲突；公开分类需检查实际候选渠道。
+	if provider := model.RetryProvider(ctx); provider != "" && !routing.HasPublicSelectors() && !routing.Allows(provider) {
+		return fmt.Sprintf("This request requires the provider %q (from the Responses history or the X-Linkinfra-Provider header), which is excluded by the provider routing of this API key. %s", provider, advice)
 	}
+
 	return ""
 }
 
@@ -136,6 +138,10 @@ func Distribute() func(c *gin.Context) {
 			channel, err = model.GetChannelById(id, true)
 			if err != nil {
 				abortWithMessage(c, http.StatusBadRequest, "Invalid channel Id")
+				return
+			}
+			if !routing.AllowsChannel(channel) {
+				abortWithMessage(c, http.StatusForbidden, "Designated channel is excluded by the provider routing of this API key")
 				return
 			}
 			if channel.Status != common.ChannelStatusEnabled {
@@ -214,6 +220,10 @@ func Distribute() func(c *gin.Context) {
 					if err != nil {
 						message := fmt.Sprintf("There are no channels available for model %s under the current group %s", modelRequest.Model, userGroup)
 						if errors.Is(err, model.ErrTokenProviderRoutingNoChannel) {
+							if provider := model.RetryProvider(c.Request.Context()); boundByHistory && provider != "" {
+								abortWithMessage(c, http.StatusConflict, fmt.Sprintf("This request requires the provider %q, which has no channel allowed by the provider routing of this API key.", provider))
+								return
+							}
 							// 有可用渠道，但都在这个令牌的来源路由之外：说明原因，不换到路由之外的来源。
 							message = fmt.Sprintf("There are no channels available for model %s within the provider routing of this API key (%s). Providers outside the routing are not used; change the provider routing of the API key to allow them.",
 								modelRequest.Model, routing)
@@ -348,7 +358,9 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool) {
 }
 
 func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) {
-	c.Set("metrics_source", common.GetCatalogProvider(channel.Type, model.ChannelProvider(channel)))
+	source := model.PublicChannelSource(channel)
+	c.Set("metrics_source", source)
+	c.Request = c.Request.WithContext(model.WithSelectedLogSource(c.Request.Context(), channel.Id, source))
 	// 当前渠道的 provider。每次选渠都替换（包括空值），重试后不会沿用上一渠道的值；
 	// Responses 状态在互通规则扩大了重试范围时按它记录来源。
 	c.Set(service.ChannelProviderContextKey, model.ChannelProvider(channel))

@@ -13,7 +13,7 @@ import (
 )
 
 // 令牌的来源路由：用户在 API key 上决定请求可以使用哪些上游来源、先后顺序，
-// 以及永不使用的来源。来源名与模型广场的 source_key 相同（见 ChannelSource）。
+// 以及永不使用的来源。字符串选择原来源，结构化条目选择公开大类或子来源。
 //
 // 没有设置路由（空值）时，选渠和重试与引入这个功能之前完全一致。
 const providerRoutingMaxEntries = 32
@@ -41,6 +41,21 @@ func (r TokenProviderRouting) IsEmpty() bool {
 	return len(r.Order) == 0 && !r.Only && len(r.Ignore) == 0
 }
 
+// HasPublicSelectors 区分分层路由与历史令牌对已绑定资源的例外。
+func (r TokenProviderRouting) HasPublicSelectors() bool {
+	return slices.ContainsFunc(r.Order, isPublicSelector) || slices.ContainsFunc(r.Ignore, isPublicSelector)
+}
+
+var ErrBoundSourceExcluded = errors.New("the original resource belongs to a source excluded by this API key")
+
+func CheckBoundSource(ctx context.Context, channel *Channel) error {
+	routing := TokenProviderRoutingFrom(ctx)
+	if routing.HasPublicSelectors() && !routing.AllowsChannel(channel) {
+		return ErrBoundSourceExcluded
+	}
+	return nil
+}
+
 // Equal 判断两份路由的内容是否相同（空列表和 nil 视为相同）。用于比较规范化后的路由。
 func (r TokenProviderRouting) Equal(other TokenProviderRouting) bool {
 	return r.Only == other.Only && slices.Equal(r.Order, other.Order) && slices.Equal(r.Ignore, other.Ignore)
@@ -48,20 +63,7 @@ func (r TokenProviderRouting) Equal(other TokenProviderRouting) bool {
 
 // Allows 判断来源是否在允许范围内（ignore 优先，其次 only）。不涉及先后顺序。
 func (r TokenProviderRouting) Allows(source string) bool {
-	for _, ignored := range r.Ignore {
-		if ignored == source {
-			return false
-		}
-	}
-	if !r.Only {
-		return true
-	}
-	for _, selected := range r.Order {
-		if selected == source {
-			return true
-		}
-	}
-	return false
+	return r.layerOf(source) >= 0
 }
 
 // AllowsChannel 判断渠道的来源是否在允许范围内。没有设置路由时不读取渠道配置。
@@ -69,7 +71,7 @@ func (r TokenProviderRouting) AllowsChannel(channel *Channel) bool {
 	if r.IsEmpty() {
 		return true
 	}
-	return r.Allows(ChannelSource(channel))
+	return channel != nil && r.layerFor(channelRouteFor(channel)) >= 0
 }
 
 // layerCount 返回选渠时依次尝试的层数：Order 里每个来源一层；
@@ -83,28 +85,121 @@ func (r TokenProviderRouting) layerCount() int {
 
 // layerOf 返回来源所在的层，不允许使用时为 -1。前面的层没有可选渠道才轮到后面的层。
 func (r TokenProviderRouting) layerOf(source string) int {
-	if !r.Allows(source) {
-		return -1
+	return r.layerFor(channelRoute{legacy: source, group: source})
+}
+
+func (r TokenProviderRouting) layerFor(route channelRoute) int {
+	for _, ignored := range r.Ignore {
+		if route.matches(ignored) {
+			return -1
+		}
 	}
 	for i, selected := range r.Order {
-		if selected == source {
+		if route.matches(selected) {
 			return i
 		}
 	}
-	// 不在 Order 里又被允许：没有 Order 时是唯一的一层，否则是 Only 为 false 时的后备层。
+	if r.Only {
+		return -1
+	}
 	return len(r.Order)
 }
 
 // String 用于日志和报错信息。
 func (r TokenProviderRouting) String() string {
-	return fmt.Sprintf("order=%v only=%t ignore=%v", r.Order, r.Only, r.Ignore)
+	display := func(names []string) []string {
+		result := make([]string, len(names))
+		for i, name := range names {
+			if isPublicSelector(name) {
+				name = name[2:]
+			}
+			result[i] = name
+		}
+		return result
+	}
+	return fmt.Sprintf("order=%v only=%t ignore=%v", display(r.Order), r.Only, display(r.Ignore))
 }
 
 // tokenProviderRoutingJSON 是 TokenProviderRouting 的 JSON 形式，不带方法，编解码时用它避免递归。
 type tokenProviderRoutingJSON struct {
-	Order  []string `json:"order"`
-	Only   bool     `json:"only"`
-	Ignore []string `json:"ignore"`
+	Order  routingSelectors `json:"order"`
+	Only   bool             `json:"only"`
+	Ignore routingSelectors `json:"ignore"`
+}
+
+// 旧字符串始终表示原兼容来源。结构化选择器在内存使用大写前缀，
+// 与已规范为小写的旧名字区分；持久化为对象，旧节点无法误读为放宽的规则。
+type routingSelectors []string
+
+func isPublicSelector(name string) bool {
+	return strings.HasPrefix(name, "G:") || strings.HasPrefix(name, "S:")
+}
+
+type publicSelector struct {
+	Group  string `json:"provider_group"`
+	Source string `json:"source,omitempty"`
+}
+
+func (names routingSelectors) MarshalJSON() ([]byte, error) {
+	values := make([]any, 0, len(names))
+	for _, name := range names {
+		switch {
+		case strings.HasPrefix(name, "G:"):
+			values = append(values, publicSelector{Group: name[2:]})
+		case strings.HasPrefix(name, "S:"):
+			group, source, _ := strings.Cut(name[2:], "/")
+			values = append(values, publicSelector{group, source})
+		default:
+			values = append(values, name)
+		}
+	}
+	return json.Marshal(values)
+}
+
+func (names *routingSelectors) UnmarshalJSON(data []byte) error {
+	var entries []json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return err
+	}
+	var result routingSelectors
+	for _, entry := range entries {
+		if entry[0] == '"' {
+			var legacy string
+			if err := json.Unmarshal(entry, &legacy); err != nil {
+				return err
+			}
+			result = append(result, strings.ToLower(strings.TrimSpace(legacy)))
+			continue
+		}
+		var sel struct {
+			Group  string          `json:"provider_group"`
+			Source json.RawMessage `json:"source"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(entry))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&sel); err != nil {
+			return err
+		}
+		group := strings.ToLower(strings.TrimSpace(sel.Group))
+		if group == "" || len(group) > providerNameMaxLength {
+			return errors.New("invalid provider_group in routing")
+		}
+		if sel.Source == nil {
+			result = append(result, "G:"+group)
+			continue
+		}
+		var source string
+		if err := json.Unmarshal(sel.Source, &source); err != nil {
+			return err
+		}
+		source = strings.ToLower(strings.TrimSpace(source))
+		if source == "" || !validSourcePart(group) || !validSourcePart(source) {
+			return errors.New("invalid source in routing")
+		}
+		result = append(result, "S:"+group+"/"+source)
+	}
+	*names = result
+	return nil
 }
 
 // routing 转成内存里的形式：空列表统一为 nil，同样的设置只有一种表示。
@@ -190,11 +285,13 @@ func normalizeProviderSourceList(field string, names []string) ([]string, error)
 	seen := make(map[string]bool, len(names))
 	for _, name := range names {
 		source := strings.ToLower(strings.TrimSpace(name))
+		if isPublicSelector(name) {
+			source = name // 对象已在反序列化时校验，各段长度分别计算。
+		} else if len(source) > providerNameMaxLength {
+			return nil, fmt.Errorf("provider routing %q contains a provider name longer than %d characters", field, providerNameMaxLength)
+		}
 		if source == "" {
 			return nil, fmt.Errorf("provider routing %q contains an empty provider name", field)
-		}
-		if len(source) > providerNameMaxLength {
-			return nil, fmt.Errorf("provider routing %q contains a provider name longer than %d characters", field, providerNameMaxLength)
 		}
 		if seen[source] {
 			return nil, fmt.Errorf("provider routing %q lists the provider %q more than once", field, source)

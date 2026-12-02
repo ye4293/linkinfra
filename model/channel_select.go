@@ -253,14 +253,15 @@ func (s *channelSelector) tier(priority int) (*channelTier, error) {
 				continue
 			}
 			layer, source := 0, ""
-			if needSources {
-				source = ChannelSource(channel)
-			}
 			if !s.routing.IsEmpty() {
-				if layer = s.routing.layerOf(source); layer < 0 {
+				route := channelRouteFor(channel)
+				source = route.legacy
+				if layer = s.routing.layerFor(route); layer < 0 {
 					s.routingBlocked = true
 					continue
 				}
+			} else if s.descendPerSource {
+				source = ChannelSource(channel)
 			}
 			tier.candidates = append(tier.candidates, *channel)
 			tier.layers = append(tier.layers, layer)

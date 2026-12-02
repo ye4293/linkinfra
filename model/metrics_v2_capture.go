@@ -102,7 +102,9 @@ func (c *MetricsCapture) enrich(log *Log) {
 	if log.MetricsModelName == "" {
 		log.MetricsModelName = log.ModelName
 	}
-	log.MetricsSourceKey = last.Source
+	if log.MetricsSourceKey == "" && log.ChannelId == last.Channel {
+		log.MetricsSourceKey = last.Source
+	}
 	// 预算溢出形成显式坏样本，worker报告并停止该桶，不能静默少算仍显示健康。
 	log.MetricsAttempts = `{"incomplete":true}`
 	if c.overflow {

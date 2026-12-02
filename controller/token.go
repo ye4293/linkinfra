@@ -156,7 +156,11 @@ func GetTokenSources(c *gin.Context) {
 		})
 		return
 	}
-	sources, err := model.ListTokenSources(group)
+	listSources := model.ListTokenSources
+	if c.Query("hierarchy") == "1" {
+		listSources = model.ListPublicTokenSources
+	}
+	sources, err := listSources(group)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,

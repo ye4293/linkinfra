@@ -55,8 +55,8 @@ func TestCountTokensFollowsTokenProviderRouting(t *testing.T) {
 		priority int64
 	}{
 		{1, `{"provider":"vertex-proxy"}`, 100},
-		{2, `{"provider":"anthropic","support_count_tokens":true}`, 90},
-		{3, `{"provider":"partner","support_count_tokens":true}`, 80},
+		{2, `{"provider":"anthropic","provider_group":"claude","source":"standard","support_count_tokens":true}`, 90},
+		{3, `{"provider":"partner","provider_group":"claude","source":"low","support_count_tokens":true}`, 80},
 	} {
 		id := spec.id
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +116,7 @@ func TestCountTokensFollowsTokenProviderRouting(t *testing.T) {
 		"不设置：支持计数的渠道里优先级最高的": {model.TokenProviderRouting{}, 2},
 		"忽略 anthropic": {model.TokenProviderRouting{Ignore: []string{"anthropic"}}, 3},
 		"partner 排在前面": {model.TokenProviderRouting{Order: []string{"partner", "anthropic"}}, 3},
+		"只用大类里的低价来源":   {model.TokenProviderRouting{Order: []string{"S:claude/low"}, Only: true}, 3},
 		"只用 partner":   {model.TokenProviderRouting{Order: []string{"partner"}, Only: true}, 3},
 		"选中的来源不支持计数，落到后备的来源": {model.TokenProviderRouting{Order: []string{"vertex-proxy"}}, 2},
 	} {

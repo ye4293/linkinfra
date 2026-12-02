@@ -644,3 +644,80 @@ func TestChannelProviderValidatedOnSave(t *testing.T) {
 	_, body = env.call("PUT", "/api/channel/", adminAuth, map[string]interface{}{"id": 4, "config": `{"provider":123}`})
 	require.Contains(t, body, "Provider must be a string")
 }
+
+func TestPublicProviderSourceSelection(t *testing.T) {
+	env := newRoutingEnv(t)
+	configure := func(id int, provider, group, source string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"provider":%q,"provider_group":%q,"source":%q}`, provider, group, source)
+		_, response := env.call("PUT", "/api/channel/", "Bearer "+env.admin.AccessToken, map[string]interface{}{"id": id, "config": body})
+		require.Contains(t, response, `"success":true`)
+	}
+	configure(1, "state-a", "openai", "low")
+	configure(2, "state-a", "openai", "standard")
+	configure(3, "state-b", "azure", "low")
+	configure(4, "state-b", "azure", "standard")
+	_, invalid := env.call("PUT", "/api/channel/", "Bearer "+env.admin.AccessToken, map[string]interface{}{"id": 2, "config": `{"source":"orphan"}`})
+	require.Contains(t, invalid, `"success":false`)
+
+	_, list := env.call("GET", "/api/token/sources?hierarchy=1", "Bearer "+env.user.AccessToken, nil)
+	require.Contains(t, list, `"provider_group":"openai"`)
+	require.Contains(t, list, `"source":"standard"`)
+	require.NotContains(t, list, "arn:aws")
+	low, id := env.newToken(env.user, `{"only":true,"order":[{"provider_group":"OpenAI","source":"LOW"}]}`)
+	require.Equal(t, []int{1}, env.selections(low, "/v1/chat/completions", chatBody))
+	// 内部兼容组名称可以和公开大类不同。
+	require.Equal(t, []int{1}, env.selections(low, "/v1/responses", `{"model":"claude-test","input":"hello"}`, "X-Linkinfra-Provider", "state-a"))
+	status, _ := env.call("POST", "/v1/responses", low, `{"model":"claude-test","input":"hello"}`, "X-Linkinfra-Provider", "state-b")
+	require.Equal(t, http.StatusConflict, status)
+	// 同一个兼容组里的另一子来源可以持有独占资源。previous_response_id 必须核对原渠道。
+	origin, _ := gin.CreateTestContext(httptest.NewRecorder())
+	origin.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	origin.Request = origin.Request.WithContext(model.WithRetryProvider(origin.Request.Context(), "state-a"))
+	origin.Set("id", env.user.Id)
+	origin.Set("channel_id", 2)
+	origin.Set("key_index", 0)
+	origin.Set("actual_key", "upstream-key-2")
+	require.NoError(t, service.RememberResponsesState(origin, []byte(`{"id":"resp_public_standard","output":[]}`), false))
+	status, _ = env.call("POST", "/v1/responses", low, `{"model":"claude-test","previous_response_id":"resp_public_standard","input":"next"}`)
+	require.Equal(t, http.StatusConflict, status)
+	_, read := env.call("GET", fmt.Sprintf("/api/token/%d", id), "Bearer "+env.user.AccessToken, nil)
+	require.Contains(t, read, `{"provider_group":"openai","source":"low"}`)
+	group, _ := env.newToken(env.user, `{"only":true,"order":[{"provider_group":"openai"}],"ignore":[{"provider_group":"openai","source":"low"}]}`)
+	require.Equal(t, []int{2}, env.selections(group, "/v1/chat/completions", chatBody))
+	legacy, _ := env.newToken(env.user, `{"only":true,"order":["state-a"]}`)
+	require.Equal(t, []int{1}, env.selections(legacy, "/v1/chat/completions", chatBody))
+	require.NoError(t, env.db.Model(&model.Channel{}).Where("id = ?", 1).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	status, _ = env.call("POST", "/v1/chat/completions", low, chatBody)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	require.Equal(t, []int{2}, env.selections(legacy, "/v1/chat/completions", chatBody))
+}
+
+func TestPublicSourceBoundVideoOperations(t *testing.T) {
+	env := newRoutingEnv(t)
+	auth, _ := env.newToken(env.user, `{"only":true,"order":[{"provider_group":"openai","source":"low"}]}`)
+	require.NoError(t, env.db.AutoMigrate(&model.Video{}))
+	require.NoError(t, env.db.Create(&model.Video{TaskId: "video-source-test", UserId: env.user.Id, ChannelId: 1}).Error)
+	r := gin.New()
+	r.Use(sessions.Sessions("source-test", cookie.NewStore([]byte("local-source-test"))))
+	SetRelayRouter(r)
+	server := httptest.NewServer(r)
+	t.Cleanup(server.Close)
+	env.gateway = server
+	for _, endpoint := range []string{"/v1/videos/video-source-test/remix", "/v1/videos/edits", "/v1/videos/extensions"} {
+		status, body := env.call("POST", endpoint, auth, `{"video":{"id":"video-source-test"}}`)
+		require.Equal(t, http.StatusConflict, status, endpoint+" "+body)
+		require.Contains(t, body, "source excluded")
+	}
+	require.NoError(t, env.db.Model(&model.Channel{}).Where("id = ?", 8).Update("config", `{"provider":"kling-direct","provider_group":"kling","source":"low"}`).Error)
+	require.NoError(t, env.db.Model(&model.User{}).Where("id = ?", env.user.Id).Update("quota", 1000000000).Error)
+	// 复用带有公开选择器的令牌，在真实鉴权和分发后引用其他来源的资源。
+	klingRoute, err := model.ParseTokenProviderRouting([]byte(`{"order":[{"provider_group":"kling","source":"low"}],"only":true}`))
+	require.NoError(t, err)
+	klingToken := model.Token{UserId: env.user.Id, Key: "boundkling", Status: common.TokenStatusEnabled, UnlimitedQuota: true, ExpiredTime: -1, ProviderRouting: klingRoute}
+	require.NoError(t, klingToken.Insert())
+	status, body := env.call("POST", "/kling/v1/videos/text2video", "Bearer sk-boundkling", `{"model_name":"kling-v1","element_id":"video-source-test","prompt":"test"}`)
+	require.Equal(t, http.StatusConflict, status, body)
+	require.Contains(t, body, "source excluded")
+
+}

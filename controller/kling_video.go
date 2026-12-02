@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -112,6 +113,9 @@ func parseKlingRequest(c *gin.Context, requestType string) (*klingRequest, error
 	// 资源感知渠道覆盖：当请求携带 element_id 或 voice_id 时，
 	// 自动路由到创建该资源的渠道，避免多渠道场景下资源不存在的错误
 	if boundChannel := resolveChannelForBoundResource(requestParams, meta.UserId); boundChannel != nil {
+		if err := dbmodel.CheckBoundSource(c.Request.Context(), boundChannel); err != nil {
+			return nil, err
+		}
 		if boundChannel.Id != channel.Id {
 			logger.Info(c, fmt.Sprintf("Channel override for bound resource: original_channel=%d, bound_channel=%d",
 				channel.Id, boundChannel.Id))
@@ -254,7 +258,10 @@ func RelayKlingVideo(c *gin.Context) {
 	if err != nil {
 		errType := "invalid_request"
 		statusCode := http.StatusBadRequest
-		if strings.Contains(err.Error(), "quota") {
+		if errors.Is(err, dbmodel.ErrBoundSourceExcluded) {
+			errType = "source_excluded"
+			statusCode = http.StatusConflict
+		} else if strings.Contains(err.Error(), "quota") {
 			errType = "insufficient_quota"
 			statusCode = http.StatusPaymentRequired
 		} else if strings.Contains(err.Error(), "channel") || strings.Contains(err.Error(), "user") {
@@ -726,6 +733,10 @@ func RelayKlingTransparent(c *gin.Context) {
 			var params map[string]interface{}
 			if json.Unmarshal(bodyBytes, &params) == nil {
 				if boundChannel := resolveChannelForBoundResource(params, meta.UserId); boundChannel != nil {
+					if err := dbmodel.CheckBoundSource(c.Request.Context(), boundChannel); err != nil {
+						respondError(c, err, "source_excluded", http.StatusConflict)
+						return
+					}
 					if boundChannel.Id != channel.Id {
 						logger.Info(c, fmt.Sprintf("Transparent channel override (POST): path=%s, original_channel=%d, bound_channel=%d",
 							c.Request.URL.Path, channel.Id, boundChannel.Id))

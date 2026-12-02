@@ -151,7 +151,7 @@ func handleXaiVideoBilling(c *gin.Context, meta *util.RelayMeta, quota int64, ta
 		tokenName := c.GetString("token_name")
 		logContent := fmt.Sprintf("xAI Video Generation model: %s, total cost: $%.6f",
 			meta.BillingModelName(), float64(quota)/config.QuotaPerUnit)
-		dbmodel.RecordVideoConsumeLog(context.Background(), meta.UserId, meta.ChannelId,
+		dbmodel.RecordVideoConsumeLog(context.WithoutCancel(c.Request.Context()), meta.UserId, meta.ChannelId,
 			0, 0, meta.OriginModelName, tokenName, quota, logContent, 0, title, referer, taskId)
 		dbmodel.UpdateUserUsedQuotaAndRequestCount(meta.UserId, quota)
 		dbmodel.UpdateChannelUsedQuota(meta.ChannelId, quota)

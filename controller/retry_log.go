@@ -71,7 +71,7 @@ func recordFinalErrorLog(
 	}
 
 	dbmodel.RecordErrorLogWithRequestID(
-		ctx,
+		c.Request.Context(),
 		userId,
 		finalChannelId,
 		originalModel,

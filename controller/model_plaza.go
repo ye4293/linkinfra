@@ -307,7 +307,7 @@ func loadModelInfoFromChannels() map[modelChannelKey]*modelChannelInfo {
 		if channel.Models == "" {
 			continue
 		}
-		provider := common.GetCatalogProvider(channel.Type, model.ChannelProvider(channel))
+		provider := model.PublicChannelSource(channel)
 
 		models := strings.Split(channel.Models, ",")
 		for _, m := range models {

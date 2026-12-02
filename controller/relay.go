@@ -223,7 +223,7 @@ func Relay(c *gin.Context) {
 		currentAttempt := retryTimes - i + 1
 		channel, err := selectRetryChannel(ctx, group, originalModel, &failedChannelIds)
 		if err != nil {
-			if lastChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling: %v", err)
 				break
 			}
@@ -909,7 +909,7 @@ func RelayVideoGenerate(c *gin.Context) {
 		currentAttempt := retryTimes - i + 1
 		channel, err := selectRetryChannel(ctx, group, modelName, &failedChannelIds)
 		if err != nil {
-			if lastVideoChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastVideoChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling: %v", err)
 				break
 			}
@@ -1201,7 +1201,7 @@ func RelayRecraft(c *gin.Context) {
 		currentAttempt := retryTimes - i + 1
 		channel, err := selectRetryChannel(ctx, group, modelName, &failedChannelIds)
 		if err != nil {
-			if lastRecraftChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastRecraftChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling: %v", err)
 				break
 			}
@@ -1573,7 +1573,7 @@ func RelayImageGenerateAsync(c *gin.Context) {
 		currentAttempt := retryTimes - i + 1
 		channel, err := selectRetryChannel(ctx, group, modelName, &failedChannelIds)
 		if err != nil {
-			if lastImageChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastImageChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling: %v", err)
 				break
 			}
@@ -1731,7 +1731,7 @@ func RelayRunway(c *gin.Context) {
 
 		channel, err := selectRetryChannel(ctx, group, modelName, &failedChannelIds)
 		if err != nil {
-			if lastRunwayChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastRunwayChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling on retry %d/%d: %v", currentAttempt, retryTimes, err)
 				break
 			}
@@ -2019,7 +2019,7 @@ func relayXaiVideoWithRetry(c *gin.Context, endpoint string) {
 
 		channel, err := selectRetryChannel(ctx, group, modelName, &failedChannelIds)
 		if err != nil {
-			if lastChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "[xAI Video] no channel available after cycling on retry %d/%d", currentAttempt, retryTimes)
 				break
 			}
@@ -2420,7 +2420,7 @@ func RelaySoraVideo(c *gin.Context) {
 
 		channel, err := selectRetryChannel(ctx, group, modelName, &failedChannelIds)
 		if err != nil {
-			if lastSoraChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastSoraChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling on retry %d/%d: %v", currentAttempt, retryTimes, err)
 				break
 			}
@@ -2804,7 +2804,7 @@ func RelayGemini(c *gin.Context) {
 		currentAttempt := retryTimes - i + 1
 		channel, err := selectRetryChannel(ctx, group, originalModel, &failedChannelIds)
 		if err != nil {
-			if lastGeminiChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastGeminiChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling: %v", err)
 				break
 			}
@@ -2972,7 +2972,7 @@ func RelayClaude(c *gin.Context) {
 		currentAttempt := retryTimes - i + 1
 		channel, err := selectRetryChannel(ctx, group, originalModel, &failedChannelIds)
 		if err != nil {
-			if lastClaudeChannel == nil || dbmodel.HasRetryBoundary(ctx) {
+			if lastClaudeChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling: %v", err)
 				break
 			}

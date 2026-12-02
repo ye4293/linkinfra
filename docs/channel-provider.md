@@ -12,7 +12,9 @@
 
 Provider 只从 `config.provider` 这一项读取，不依赖 config 的其他字段解析成功（例如 Vertex 的区域映射写坏了，Provider 仍然读得出来）。保存渠道时，`provider` 必须是字符串且不超过 128 个字符，否则拒绝保存。
 
-Provider 同时是用户在 API key 上选择的来源名，也是互通规则里的名字，见 `docs/token-provider-routing.md`。改名会让引用旧名字的令牌设置和互通规则失效。
+渠道对客户显示的大类和子来源分别保存在 `config.provider_group` 和 `config.source`。例如两条渠道都可以填 `provider_group=openai`，分别填 `source=低价` 和 `source=标准价`。两项都可留空；填写子来源时须同时填写大类。每项最长 64 字节，支持中文，匹配时去除首尾空格、转小写。大类留空时沿用原来源名。
+
+`config.provider` 仍由管理员按资源兼容性设置，也是互通规则和旧版令牌字符串路由引用的名字。公开分类本身不会设置内部重试边界；要隔离 OpenAI 和 Azure，相关渠道应各自填写已核实的内部 Provider。详见 [令牌来源路由](token-provider-routing.md)。
 
 ## 行为
 - 不带上游状态的首次选渠使用原来的权限、模型、优先级、权重和亲和规则。
