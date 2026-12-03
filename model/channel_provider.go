@@ -176,9 +176,15 @@ func ListChannelProviders() ([]ChannelProviderUsage, error) {
 }
 
 // TokenSource 是用户可以在令牌的来源路由里选择的一个来源，以及它当前可用的模型。
+type ChannelDiscountRange struct {
+	Min float64 `json:"min"`
+	Max float64 `json:"max"`
+}
+
 type TokenSource struct {
-	ProviderGroup string `json:"provider_group,omitempty"`
-	Source        string `json:"source,omitempty"`
+	ChannelDiscount *ChannelDiscountRange `json:"channel_discount,omitempty"`
+	ProviderGroup   string                `json:"provider_group,omitempty"`
+	Source          string                `json:"source,omitempty"`
 	// Name 是来源名（小写），令牌路由的 order / ignore 里填它。
 	Name string `json:"name"`
 	// DisplayName 是与模型广场一致的显示名。
@@ -202,7 +208,7 @@ func listTokenSources(group string, public bool) ([]TokenSource, error) {
 
 	var channels []*Channel
 	enabledChannelIDs := DB.Model(&Ability{}).Select("channel_id").Where(groupEq).Where("enabled = ?", true)
-	err := DB.Select("id, type, config").
+	err := DB.Select("id, type, config, discount").
 		Where("status = ? AND id IN (?)", common.ChannelStatusEnabled, enabledChannelIDs).
 		Find(&channels).Error
 	if err != nil {
@@ -224,6 +230,7 @@ func listTokenSources(group string, public bool) ([]TokenSource, error) {
 		}
 	}
 
+	discounts := make(map[channelRoute]*ChannelDiscountRange)
 	displayNames := make(map[channelRoute]string)
 	modelSets := make(map[channelRoute]map[string]bool)
 	for _, channel := range channels {
@@ -234,6 +241,16 @@ func listTokenSources(group string, public bool) ([]TokenSource, error) {
 		var source channelRoute
 		if public {
 			source = channelRouteFor(channel)
+			ratio := 1.0
+			if channel.Discount != nil && *channel.Discount > 0 {
+				ratio = *channel.Discount
+			}
+			if span := discounts[source]; span != nil {
+				span.Min = min(span.Min, ratio)
+				span.Max = max(span.Max, ratio)
+			} else {
+				discounts[source] = &ChannelDiscountRange{Min: ratio, Max: ratio}
+			}
 		} else {
 			source.legacy = ChannelSource(channel)
 		}
@@ -253,7 +270,7 @@ func listTokenSources(group string, public bool) ([]TokenSource, error) {
 			models = append(models, name)
 		}
 		sort.Strings(models)
-		sources = append(sources, TokenSource{Name: source.legacy, ProviderGroup: source.group, Source: source.source, DisplayName: displayNames[source], Models: models})
+		sources = append(sources, TokenSource{ChannelDiscount: discounts[source], Name: source.legacy, ProviderGroup: source.group, Source: source.source, DisplayName: displayNames[source], Models: models})
 	}
 	sort.Slice(sources, func(i, j int) bool {
 		a, b := sources[i], sources[j]

@@ -8,6 +8,11 @@
 
 ## 2026-12-03
 
+### feat(token) 分组多选弹窗展示渠道折扣
+
+- 分支 `main`，类型 feat。层级来源接口按当前分组的可用渠道返回渠道折扣范围；控制台支持厂商三态选择、搜索批量操作及子来源折扣展示。
+- 涉及 `model/channel_provider.go`、`router/token_provider_routing_test.go`、`docs/token-provider-routing.md`，前端来源选择组件、路由辅助函数、类型、译文与测试。[设计与验证](plans/2026-12-03-source-picker.md)
+
 ### feat(routing) 令牌按 Provider 大类和子来源选渠
 
 - 分支 `main`，类型 feat。

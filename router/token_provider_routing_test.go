@@ -693,6 +693,24 @@ func TestPublicProviderSourceSelection(t *testing.T) {
 	require.Equal(t, []int{2}, env.selections(legacy, "/v1/chat/completions", chatBody))
 }
 
+func TestPublicSourceDiscountRange(t *testing.T) {
+	env := newRoutingEnv(t)
+	for id, discount := range map[int]float64{1: 0.53, 2: 1, 6: 0.1, 7: 0.2} {
+		require.NoError(t, env.db.Model(&model.Channel{}).Where("id = ?", id).Updates(map[string]interface{}{"discount": discount, "config": `{"provider":"state-a","provider_group":"openai","source":"direct"}`}).Error)
+	}
+	status, body := env.call("GET", "/api/token/sources?hierarchy=1", "Bearer "+env.user.AccessToken, nil)
+	require.Equal(t, http.StatusOK, status)
+	var response struct{ Data []model.TokenSource }
+	require.NoError(t, json.Unmarshal([]byte(body), &response))
+	for _, source := range response.Data {
+		if source.ProviderGroup == "openai" && source.Source == "direct" {
+			require.Equal(t, &model.ChannelDiscountRange{Min: 0.53, Max: 1}, source.ChannelDiscount)
+			return
+		}
+	}
+	t.Fatal("missing source")
+}
+
 func TestPublicSourceBoundVideoOperations(t *testing.T) {
 	env := newRoutingEnv(t)
 	auth, _ := env.newToken(env.user, `{"only":true,"order":[{"provider_group":"openai","source":"low"}]}`)
