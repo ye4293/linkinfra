@@ -739,3 +739,68 @@ func TestPublicSourceBoundVideoOperations(t *testing.T) {
 	require.Contains(t, body, "source excluded")
 
 }
+
+func TestTokenSourcesEffectiveDiscountByAccount(t *testing.T) {
+	env := newRoutingEnv(t)
+	require.NoError(t, env.db.AutoMigrate(&model.GroupConfig{}, &model.SubUserTransfer{}))
+	for id, source := range map[int]string{1: "a", 2: "b"} {
+		config := fmt.Sprintf(`{"provider_group":"openai","source":%q,"billing_tag":%q}`, source, source)
+		base := 1.0
+		if source == "a" {
+			base = 0.8
+		}
+		require.NoError(t, env.db.Model(&model.Channel{}).Where("id = ?", id).Updates(map[string]interface{}{"config": config, "discount": base}).Error)
+	}
+	getPrices := func(user model.User) map[string]*model.ChannelDiscountRange {
+		t.Helper()
+		_, body := env.call("GET", "/api/token/sources?hierarchy=1", "Bearer "+user.AccessToken, nil)
+		var result struct {
+			Success bool
+			Data    []model.TokenSource
+		}
+		require.NoError(t, json.Unmarshal([]byte(body), &result))
+		require.True(t, result.Success)
+		prices := map[string]*model.ChannelDiscountRange{}
+		for _, s := range result.Data {
+			if s.ProviderGroup == "openai" {
+				prices[s.Source] = s.EffectiveDiscount
+			}
+		}
+		return prices
+	}
+	for _, tc := range []struct {
+		user   model.User
+		ratios string
+		a, b   float64
+	}{
+		{env.user, fmt.Sprintf(`{"%d":0.9,"tag:a":0.75,"tag:b":1}`, common.ChannelTypeAnthropic), 0.6, 1},
+		{env.admin, `{"tag:a":0.625,"tag:b":1}`, 0.5, 1},
+		{env.root, fmt.Sprintf(`{"%d":0.9}`, common.ChannelTypeAnthropic), 0.72, 0.9},
+	} {
+		require.NoError(t, env.db.Model(&model.User{}).Where("id = ?", tc.user.Id).Update("channel_ratios", tc.ratios).Error)
+		prices := getPrices(tc.user)
+		for source, want := range map[string]float64{"a": tc.a, "b": tc.b} {
+			require.NotNil(t, prices[source])
+			require.InDelta(t, want, prices[source].Min, 1e-10)
+			require.InDelta(t, want, prices[source].Max, 1e-10)
+		}
+	}
+
+	// A has two visible models, one with a discounted billing alias.
+	oldGroups, oldModels := common.GroupRatio2JSONString(), common.ModelDiscountsJSON()
+	t.Cleanup(func() {
+		require.NoError(t, common.UpdateGroupRatioByJSONString(oldGroups))
+		require.NoError(t, common.UpdateModelDiscounts(oldModels))
+	})
+	require.NoError(t, common.UpdateGroupRatioByJSONString(`{"routing-e2e":0.5}`))
+	require.NoError(t, common.UpdateModelDiscounts(`{"actual":0.5,"arn:internal":0.01}`))
+	require.NoError(t, env.db.Model(&model.Channel{}).Where("id = ?", 1).Update("model_mapping", `{"claude-direct-only":"actual"}`).Error)
+	require.NoError(t, env.db.Create(&model.Ability{ChannelId: 1, Group: routingGroup, Model: "arn:internal", Enabled: true}).Error)
+	require.NoError(t, env.db.Model(&model.User{}).Where("id = ?", env.other.Id).Update("parent_id", env.user.Id).Error)
+	for _, account := range []model.User{env.user, env.other} {
+		price := getPrices(account)["a"]
+		require.NotNil(t, price)
+		require.InDelta(t, 0.15, price.Min, 1e-10)
+		require.InDelta(t, 0.3, price.Max, 1e-10)
+	}
+}

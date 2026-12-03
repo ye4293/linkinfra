@@ -155,3 +155,8 @@ func GetModelProvider(modelName string, channelType int) string {
 	// 非聚合渠道：直接用渠道类型
 	return GetProviderByChannelType(channelType)
 }
+
+// IsPublicCatalogModel excludes internal model identifiers from user-facing lists.
+func IsPublicCatalogModel(name string) bool {
+	return name != "" && !strings.HasPrefix(name, "arn:") && !strings.Contains(name, "/")
+}

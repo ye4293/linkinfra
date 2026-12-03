@@ -181,10 +181,20 @@ type ChannelDiscountRange struct {
 	Max float64 `json:"max"`
 }
 
+func (r *ChannelDiscountRange) include(value float64) *ChannelDiscountRange {
+	if r == nil {
+		return &ChannelDiscountRange{Min: value, Max: value}
+	}
+	r.Min = min(r.Min, value)
+	r.Max = max(r.Max, value)
+	return r
+}
+
 type TokenSource struct {
-	ChannelDiscount *ChannelDiscountRange `json:"channel_discount,omitempty"`
-	ProviderGroup   string                `json:"provider_group,omitempty"`
-	Source          string                `json:"source,omitempty"`
+	EffectiveDiscount *ChannelDiscountRange `json:"effective_discount,omitempty"`
+	ChannelDiscount   *ChannelDiscountRange `json:"channel_discount,omitempty"`
+	ProviderGroup     string                `json:"provider_group,omitempty"`
+	Source            string                `json:"source,omitempty"`
 	// Name 是来源名（小写），令牌路由的 order / ignore 里填它。
 	Name string `json:"name"`
 	// DisplayName 是与模型广场一致的显示名。
@@ -195,20 +205,24 @@ type TokenSource struct {
 
 // ListTokenSources 汇总指定分组下启用的渠道提供的来源和模型，供令牌表单列出可选项。
 func ListTokenSources(group string) ([]TokenSource, error) {
-	return listTokenSources(group, false)
+	return listTokenSources(group, nil)
 }
 
 // ListPublicTokenSources 同时返回兼容旧规则的来源名和公开分类。
-func ListPublicTokenSources(group string) ([]TokenSource, error) {
-	return listTokenSources(group, true)
+func ListPublicTokenSources(group string, userID int) ([]TokenSource, error) {
+	ratios, err := CacheGetUserChannelRatios(userID)
+	if err != nil {
+		return nil, err
+	}
+	return listTokenSources(group, &ratios)
 }
 
-func listTokenSources(group string, public bool) ([]TokenSource, error) {
+func listTokenSources(group string, ratios *UserChannelRatios) ([]TokenSource, error) {
 	groupEq := clause.Eq{Column: clause.Column{Table: "abilities", Name: "group"}, Value: group}
 
 	var channels []*Channel
 	enabledChannelIDs := DB.Model(&Ability{}).Select("channel_id").Where(groupEq).Where("enabled = ?", true)
-	err := DB.Select("id, type, config, discount").
+	err := DB.Select("id, type, config, discount, model_mapping").
 		Where("status = ? AND id IN (?)", common.ChannelStatusEnabled, enabledChannelIDs).
 		Find(&channels).Error
 	if err != nil {
@@ -225,11 +239,16 @@ func listTokenSources(group string, public bool) ([]TokenSource, error) {
 	}
 	channelModels := make(map[int][]string, len(channels))
 	for _, ability := range abilities {
-		if name := strings.TrimSpace(ability.Model); name != "" {
+		if name := strings.TrimSpace(ability.Model); common.IsPublicCatalogModel(name) {
 			channelModels[ability.ChannelId] = append(channelModels[ability.ChannelId], name)
 		}
 	}
 
+	groupRatio := 1.0
+	if ratios != nil {
+		groupRatio = common.GetGroupRatio(group)
+	}
+	effective := make(map[channelRoute]*ChannelDiscountRange)
 	discounts := make(map[channelRoute]*ChannelDiscountRange)
 	displayNames := make(map[channelRoute]string)
 	modelSets := make(map[channelRoute]map[string]bool)
@@ -239,17 +258,22 @@ func listTokenSources(group string, public bool) ([]TokenSource, error) {
 			continue
 		}
 		var source channelRoute
-		if public {
+		if ratios != nil {
 			source = channelRouteFor(channel)
 			ratio := 1.0
 			if channel.Discount != nil && *channel.Discount > 0 {
 				ratio = *channel.Discount
 			}
-			if span := discounts[source]; span != nil {
-				span.Min = min(span.Min, ratio)
-				span.Max = max(span.Max, ratio)
-			} else {
-				discounts[source] = &ChannelDiscountRange{Min: ratio, Max: ratio}
+			discounts[source] = discounts[source].include(ratio)
+			userRatio, _ := ratios.Resolve(channel.Type, ChannelBillingTag(channel))
+			base := groupRatio * ratio * userRatio
+			mapping := channel.GetModelMapping()
+			for _, name := range models {
+				effective[source] = effective[source].include(base * common.GetModelDiscount(name))
+				// Relay endpoints may bill using the requested name or the mapped name.
+				if mapped := mapping[name]; mapped != "" && mapped != name {
+					effective[source] = effective[source].include(base * common.GetModelDiscount(mapped))
+				}
 			}
 		} else {
 			source.legacy = ChannelSource(channel)
@@ -270,7 +294,7 @@ func listTokenSources(group string, public bool) ([]TokenSource, error) {
 			models = append(models, name)
 		}
 		sort.Strings(models)
-		sources = append(sources, TokenSource{ChannelDiscount: discounts[source], Name: source.legacy, ProviderGroup: source.group, Source: source.source, DisplayName: displayNames[source], Models: models})
+		sources = append(sources, TokenSource{EffectiveDiscount: effective[source], ChannelDiscount: discounts[source], Name: source.legacy, ProviderGroup: source.group, Source: source.source, DisplayName: displayNames[source], Models: models})
 	}
 	sort.Slice(sources, func(i, j int) bool {
 		a, b := sources[i], sources[j]

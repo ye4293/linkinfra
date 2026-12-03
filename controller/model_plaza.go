@@ -316,7 +316,7 @@ func loadModelInfoFromChannels() map[modelChannelKey]*modelChannelInfo {
 				continue
 			}
 			// 过滤掉内部标识符（AWS ARN、UUID、超长名称等）
-			if shouldSkipModel(modelName) {
+			if !common.IsPublicCatalogModel(modelName) {
 				continue
 			}
 
@@ -328,19 +328,6 @@ func loadModelInfoFromChannels() map[modelChannelKey]*modelChannelInfo {
 	}
 
 	return result
-}
-
-// shouldSkipModel 判断模型名是否应被过滤（不在模型广场展示）
-func shouldSkipModel(name string) bool {
-	// AWS ARN 格式
-	if strings.HasPrefix(name, "arn:") {
-		return true
-	}
-	// 包含 "/" 的内部路径标识符（如 accounts/xxx/models/yyy）
-	if strings.Contains(name, "/") {
-		return true
-	}
-	return false
 }
 
 // buildPriceMap 构建模型名 → 价格信息的 map

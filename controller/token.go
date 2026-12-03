@@ -156,11 +156,12 @@ func GetTokenSources(c *gin.Context) {
 		})
 		return
 	}
-	listSources := model.ListTokenSources
+	var sources []model.TokenSource
 	if c.Query("hierarchy") == "1" {
-		listSources = model.ListPublicTokenSources
+		sources, err = model.ListPublicTokenSources(group, c.GetInt("id"))
+	} else {
+		sources, err = model.ListTokenSources(group)
 	}
-	sources, err := listSources(group)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -168,25 +169,11 @@ func GetTokenSources(c *gin.Context) {
 		})
 		return
 	}
-	// 与模型广场一致，不展示内部标识符（ARN、带路径的名称）；过滤后没有模型的来源不列出。
-	visible := make([]model.TokenSource, 0, len(sources))
-	for _, source := range sources {
-		models := make([]string, 0, len(source.Models))
-		for _, name := range source.Models {
-			if !shouldSkipModel(name) {
-				models = append(models, name)
-			}
-		}
-		if len(models) == 0 {
-			continue
-		}
-		source.Models = models
-		visible = append(visible, source)
-	}
+	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    visible,
+		"data":    sources,
 	})
 }
 
