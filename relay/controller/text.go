@@ -53,7 +53,7 @@ func RelayTextHelper(c *gin.Context) *model.ErrorWithStatusCode {
 	// 有模型重定向时使用实际调用的模型名计费
 	billingModelName := meta.BillingModelName()
 	modelRatio := common.GetModelRatio(billingModelName)
-	// groupRatio 现在是"融合后的总折扣" = 等级折扣 × 渠道折扣 × 用户渠道折扣
+	// groupRatio 现在是"融合后的总折扣" = 等级折扣 × 渠道折扣 × 计费标签折扣
 	groupRatio := meta.CombinedGroupRatio()
 	ratio := modelRatio * groupRatio
 	// pre-consume quota

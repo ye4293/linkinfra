@@ -84,7 +84,7 @@ func TestSubUserSchemaProbeFailure(t *testing.T) {
 		// 出错之后很久才再查：这期间一直按已经就绪处理。
 		useSchemaProbeIntervals(t, time.Hour, time.Hour)
 		owner := addTestUser(t, db, 1, "owner", func(u *User) {
-			u.Status, u.Group, u.ChannelRatios = common.UserStatusDisabled, "Scale", `{"48":0.85}`
+			u.Status, u.Group, u.BillingTagDiscountConfig = common.UserStatusDisabled, "Scale", `{"tag:relay-test":0.85}`
 		})
 		member := addTestUser(t, db, 2, "member", childOf(owner.Id))
 		failing := failNextQueries(t, db, transient)
@@ -102,9 +102,9 @@ func TestSubUserSchemaProbeFailure(t *testing.T) {
 		group, err := GetUserGroup(member.Id)
 		require.NoError(t, err)
 		require.Equal(t, "Scale", group)
-		ratios, err := fetchUserChannelRatiosFromDB(member.Id)
+		ratios, err := fetchBillingTagDiscountsFromDB(member.Id)
 		require.NoError(t, err)
-		ratio, _ := ratios.Resolve(48, "")
+		ratio, _ := ratios.Resolve("relay-test")
 		require.Equal(t, 0.85, ratio)
 		require.False(t, subUserSchemaReadyFor.Load() == db, "间隔之内没有再探测")
 
@@ -299,7 +299,7 @@ func TestUserCachesIgnoreValuesWrittenByOlderVersions(t *testing.T) {
 	db := newSubUserTestDB(t)
 	fake := redistest.Use(t)
 	owner := addTestUser(t, db, 1, "owner", func(u *User) {
-		u.Status, u.Group, u.ChannelRatios = common.UserStatusDisabled, "Scale", `{"48":0.85}`
+		u.Status, u.Group, u.BillingTagDiscountConfig = common.UserStatusDisabled, "Scale", `{"tag:relay-test":0.85}`
 	})
 	member := addTestUser(t, db, 2, "member", childOf(owner.Id), func(u *User) { u.Group = "Start" })
 	// 旧版本（不认识子用户）给这个成员写的缓存：自己是启用的，自己行上的分组，自己没有折扣。
@@ -320,7 +320,7 @@ func TestUserCachesIgnoreValuesWrittenByOlderVersions(t *testing.T) {
 	group, err := CacheGetUserGroup(member.Id)
 	require.NoError(t, err)
 	require.Equal(t, "Scale", group, "成员按主用户的分组计价")
-	ratio, _ := ResolveUserChannelRatio(member.Id, 48, "")
+	ratio, _ := ResolveBillingTagDiscount(member.Id, "relay-test")
 	require.Equal(t, 0.85, ratio, "成员按主用户的折扣计价")
 
 	// 新版本写的是自己的 key。
@@ -329,9 +329,9 @@ func TestUserCachesIgnoreValuesWrittenByOlderVersions(t *testing.T) {
 		require.True(t, ok, key)
 		require.Equal(t, want, cached, key)
 	}
-	cached, ok := fake.Get("user_channel_ratios:v3:2")
+	cached, ok := fake.Get("billing_tag_discounts:v1:2")
 	require.True(t, ok)
-	require.JSONEq(t, `{"48":0.85}`, cached)
+	require.JSONEq(t, `{"relay-test":0.85}`, cached)
 	// 旧的 key 新版本不改写：旧版本的实例还在用它们，里面是它们自己那个意思的值。
 	for key, value := range legacy {
 		cached, ok := fake.Get(key)
@@ -349,15 +349,15 @@ func TestUserCachesIgnoreValuesWrittenByOlderVersions(t *testing.T) {
 	require.NoError(t, err)
 	_, err = CacheGetUserGroup(owner.Id)
 	require.NoError(t, err)
-	ResolveUserChannelRatio(owner.Id, 48, "")
+	ResolveBillingTagDiscount(owner.Id, "relay-test")
 	InvalidateUserEnabledCache(owner.Id)
 	InvalidateUserGroupCache(owner.Id)
-	InvalidateUserChannelRatiosCache(owner.Id)
+	InvalidateBillingTagDiscountCache(owner.Id)
 	for _, id := range []string{"1", "2"} {
 		for _, key := range []string{
 			"user_enabled:v2:", "user_enabled:",
 			"user_group:v2:", "user_group:",
-			"user_channel_ratios:v3:", "user_channel_ratios:v2:", "user_channel_ratios:",
+			"billing_tag_discounts:v1:", "user_channel_ratios:v2:", "user_channel_ratios:",
 		} {
 			_, ok := fake.Get(key + id)
 			require.False(t, ok, "%s%s 应当被清除", key, id)
@@ -451,7 +451,7 @@ func TestRelayReadsCorrectThemselvesWhenReadinessWasGuessed(t *testing.T) {
 	// 猜的结论在测试期间一直有效（不会因为间隔到了而重新探测）。
 	useSchemaProbeIntervals(t, time.Hour, time.Hour)
 	owner := addTestUser(t, db, 1, "owner", func(u *User) {
-		u.Group, u.ChannelRatios, u.AffCode = "Scale", `{"48":0.9}`, "aff-owner"
+		u.Group, u.BillingTagDiscountConfig, u.AffCode = "Scale", `{"tag:relay-test":0.9}`, "aff-owner"
 	})
 	dropSubUserColumns(t, db)
 	failing := failNextQueries(t, db, errors.New("unexpected EOF"))
@@ -479,7 +479,7 @@ func TestRelayReadsCorrectThemselvesWhenReadinessWasGuessed(t *testing.T) {
 			require.Equal(t, "Scale", group)
 		}},
 		{"计价：渠道折扣", "`id`,`group`,`channel_ratios`", func(t *testing.T) {
-			ratio, _ := ResolveUserChannelRatio(owner.Id, 48, "")
+			ratio, _ := ResolveBillingTagDiscount(owner.Id, "relay-test")
 			require.Equal(t, 0.9, ratio, "折扣没有因为读取出错而按 1.0 算")
 		}},
 		{"按邀请码找邀请人", "`id`", func(t *testing.T) {

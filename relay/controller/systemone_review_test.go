@@ -227,7 +227,7 @@ func TestSystemOneReviewDecimalBilling(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 63, quota)
 	meta.ChannelDiscount = 0.8
-	meta.UserChannelRatio = 0.9
+	meta.BillingTagDiscount = 0.9
 	tariff, err = newSystemOneTariff(meta)
 	require.NoError(t, err)
 	quota, err = tariff.quota(100000, 0)

@@ -210,14 +210,14 @@ func ListTokenSources(group string) ([]TokenSource, error) {
 
 // ListPublicTokenSources 同时返回兼容旧规则的来源名和公开分类。
 func ListPublicTokenSources(group string, userID int) ([]TokenSource, error) {
-	ratios, err := CacheGetUserChannelRatios(userID)
+	ratios, err := CacheGetBillingTagDiscounts(userID)
 	if err != nil {
 		return nil, err
 	}
-	return listTokenSources(group, &ratios)
+	return listTokenSources(group, ratios)
 }
 
-func listTokenSources(group string, ratios *UserChannelRatios) ([]TokenSource, error) {
+func listTokenSources(group string, discountsByTag BillingTagDiscounts) ([]TokenSource, error) {
 	groupEq := clause.Eq{Column: clause.Column{Table: "abilities", Name: "group"}, Value: group}
 
 	var channels []*Channel
@@ -245,7 +245,7 @@ func listTokenSources(group string, ratios *UserChannelRatios) ([]TokenSource, e
 	}
 
 	groupRatio := 1.0
-	if ratios != nil {
+	if discountsByTag != nil {
 		groupRatio = common.GetGroupRatio(group)
 	}
 	effective := make(map[channelRoute]*ChannelDiscountRange)
@@ -258,15 +258,15 @@ func listTokenSources(group string, ratios *UserChannelRatios) ([]TokenSource, e
 			continue
 		}
 		var source channelRoute
-		if ratios != nil {
+		if discountsByTag != nil {
 			source = channelRouteFor(channel)
 			ratio := 1.0
 			if channel.Discount != nil && *channel.Discount > 0 {
 				ratio = *channel.Discount
 			}
 			discounts[source] = discounts[source].include(ratio)
-			userRatio, _ := ratios.Resolve(channel.Type, ChannelBillingTag(channel))
-			base := groupRatio * ratio * userRatio
+			tagDiscount, _ := discountsByTag.Resolve(ChannelBillingTag(channel))
+			base := groupRatio * ratio * tagDiscount
 			mapping := channel.GetModelMapping()
 			for _, name := range models {
 				effective[source] = effective[source].include(base * common.GetModelDiscount(name))

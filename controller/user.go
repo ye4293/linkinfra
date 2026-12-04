@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -317,7 +318,10 @@ func GetUser(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    user,
+		"data": struct {
+			*model.User
+			BillingTagDiscounts model.BillingTagDiscounts `json:"billing_tag_discounts"`
+		}{user, user.BillingTagDiscounts()},
 	})
 	return
 }
@@ -420,8 +424,6 @@ func GetSelf(c *gin.Context) {
 			user.AffCode = affCode
 		}
 	}
-	// 计费标签是管理端的内部分组名，不随用户本人的资料返回；渠道类型折扣保持原样。
-	user.ChannelRatios = model.StripBillingTagRatios(user.ChannelRatios)
 	self := selfProfile{User: user}
 	if user.ParentId != 0 {
 		// 子用户按主用户的等级计价，这里返回的也是主用户的分组，不是它自己行上的那个。
@@ -462,9 +464,13 @@ type selfProfile struct {
 
 func UpdateUser(c *gin.Context) {
 	var updatedUser model.User
+	request := struct {
+		*model.User
+		Discounts json.RawMessage `json:"billing_tag_discounts"`
+	}{User: &updatedUser}
 	body, err := io.ReadAll(c.Request.Body)
 	if err == nil {
-		err = json.NewDecoder(bytes.NewReader(body)).Decode(&updatedUser)
+		err = json.NewDecoder(bytes.NewReader(body)).Decode(&request)
 	}
 	if err != nil || updatedUser.Id == 0 {
 		c.JSON(http.StatusOK, gin.H{
@@ -473,11 +479,9 @@ func UpdateUser(c *gin.Context) {
 		})
 		return
 	}
-	// 请求里没有 channel_ratios 字段（或它的值是 null）时不动已有折扣，例如只改额度的局部更新；
-	// 显式提交空串才表示清空。字段名和解析请求体时一样不区分大小写。
-	// sub_user_seats（子用户席位）同样处理：没有提交或者是 null 时不动。
+	// sub_user_seats（子用户席位）在省略或提交 null 时保持原值。
 	// quota_delta（按差额改余额）不在 model.User 里，从请求体里单独取；提交了它就不再用 quota。
-	ratiosSubmitted, seatsSubmitted := false, false
+	seatsSubmitted := false
 	deltaSubmitted, deltaValid := false, true
 	var quotaDelta int64
 	var submitted map[string]json.RawMessage
@@ -488,7 +492,8 @@ func UpdateUser(c *gin.Context) {
 			}
 			switch {
 			case strings.EqualFold(key, "channel_ratios"):
-				ratiosSubmitted = true
+				c.JSON(http.StatusOK, gin.H{"success": false, "message": "Use billing_tag_discounts to update billing tag discounts."})
+				return
 			case strings.EqualFold(key, "sub_user_seats"):
 				seatsSubmitted = true
 			case strings.EqualFold(key, "quota_delta"):
@@ -520,11 +525,6 @@ func UpdateUser(c *gin.Context) {
 	submittedSeats := updatedUser.SubUserSeats
 	updatedUser.ParentId = 0
 	updatedUser.SubUserSeats = 0
-	if !ratiosSubmitted {
-		// 判为未提交时结构体里仍可能有值：同一个 key 重复出现且后一次是 null 时，null 不会清掉先解析出的值。
-		// 清空后下面的 Update 不写这一列（按非零字段更新），该列保持原值，也不会绕过校验。
-		updatedUser.ChannelRatios = ""
-	}
 	if updatedUser.Password == "" {
 		updatedUser.Password = "$I_LOVE_U" // make Validator happy :)
 	}
@@ -561,17 +561,23 @@ func UpdateUser(c *gin.Context) {
 	if updatedUser.Password == "$I_LOVE_U" {
 		updatedUser.Password = "" // rollback to what it should be
 	}
-	// channel_ratios 只在有改动时校验：写坏的内容在计费时会静默失效（一项不是数字，全部折扣作废），
-	// 所以在保存时拒绝；没改这个字段的更新（改额度、改分组等）不受已有数据影响。
-	ratiosChanged := ratiosSubmitted && updatedUser.ChannelRatios != originUser.ChannelRatios
-	if ratiosChanged {
-		if err := model.ValidateUserChannelRatios(updatedUser.ChannelRatios); err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": "Invalid channel discounts: " + err.Error(),
-			})
+	// 省略或传 null 时保留已有设置；空对象清空折扣。
+	var discounts model.BillingTagDiscounts
+	if request.Discounts != nil {
+		if err := json.Unmarshal(request.Discounts, &discounts); err != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": "billing_tag_discounts must map tags to numbers."})
 			return
 		}
+	}
+	discountsChanged := discounts != nil && !maps.Equal(discounts, originUser.BillingTagDiscounts())
+	if discountsChanged {
+		encoded, err := model.EncodeBillingTagDiscounts(discounts)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		// 空对象也有非零存储值，和其他用户字段在同一条 UPDATE 中保存。
+		updatedUser.BillingTagDiscountConfig = encoded
 	}
 	// 席位：提交了并且与已保存的不同才算修改。表单原样带回读到的值时不写这一列，
 	// 发布期间这一列还不存在时（读到的是 0）也就不会因此保存失败。
@@ -589,7 +595,7 @@ func UpdateUser(c *gin.Context) {
 			denied = model.ErrSubUserChangedSinceLoaded
 		case updatedUser.Role > common.RoleCommonUser:
 			denied = model.ErrSubUserCannotBeAdmin
-		case groupChanged || ratiosChanged:
+		case groupChanged || discountsChanged:
 			denied = model.ErrSubUserInheritsBilling
 		case seatsChanged:
 			denied = model.ErrSubUserHasNoSeats
@@ -623,20 +629,16 @@ func UpdateUser(c *gin.Context) {
 	if originUser.ParentId != 0 {
 		update = updatedUser.UpdateUnlessRemoved
 	}
-	if err := update(updatePassword); err != nil {
+	err = update(updatePassword)
+	if discountsChanged {
+		model.InvalidateBillingTagDiscountCache(updatedUser.Id)
+	}
+	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),
 		})
 		return
-	}
-	// ChannelRatios 可能需要清空（''），GORM Updates(struct) 会跳过零值字段，
-	// 所以若前后值不同则直接按列更新一次。
-	if ratiosChanged {
-		if err := model.DB.Model(&model.User{}).Where("id = ?", updatedUser.Id).Update("channel_ratios", updatedUser.ChannelRatios).Error; err != nil {
-			logger.Error(c.Request.Context(), "failed to update channel_ratios: "+err.Error())
-		}
-		model.InvalidateUserChannelRatiosCache(updatedUser.Id)
 	}
 	if groupChanged {
 		// 新的分组立即用于计价（原来要等分组缓存过期）；名下的子用户跟着主用户走。

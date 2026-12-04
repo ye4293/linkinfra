@@ -29,18 +29,18 @@ func TestAsyncBillingGroupRatioUsesBillingTag(t *testing.T) {
 	})
 
 	channelType := common.ChannelTypeFlux
-	user := model.User{Username: "async-tag", ChannelRatios: fmt.Sprintf(`{"%d":0.9,"tag:flux-pro":0.7}`, channelType)}
+	user := model.User{Username: "async-tag", BillingTagDiscountConfig: fmt.Sprintf(`{"%d":0.9,"tag:flux-pro":0.7}`, channelType)}
 	require.NoError(t, db.Create(&user).Error)
 	discount := 0.5
 	require.NoError(t, db.Create(&model.Channel{Id: 1, Type: channelType, Discount: &discount, Config: `{"billing_tag":"Flux-Pro"}`}).Error)
 	require.NoError(t, db.Create(&model.Channel{Id: 2, Type: channelType}).Error)
 
-	// 渠道有标签且用户配置了该标签：标签折扣覆盖类型折扣。
-	require.InDelta(t, 0.8*0.5*0.7, GetAsyncBillingGroupRatio("test", user.Id, 1, channelType, "unconfigured"), 1e-12)
-	// 渠道无标签：类型折扣。
-	require.InDelta(t, 0.8*0.9, GetAsyncBillingGroupRatio("test", user.Id, 2, channelType, "unconfigured"), 1e-12)
-	// 渠道已删除：取不到标签，回落类型折扣，不阻塞计费。
-	require.InDelta(t, 0.8*0.9, GetAsyncBillingGroupRatio("test", user.Id, 404, channelType, "unconfigured"), 1e-12)
+	// 渠道有标签且用户配置了该标签：命中标签折扣。
+	require.InDelta(t, 0.8*0.5*0.7, GetAsyncBillingGroupRatio("test", user.Id, 1, "unconfigured"), 1e-12)
+	// 渠道无标签时使用默认倍率。
+	require.InDelta(t, 0.8, GetAsyncBillingGroupRatio("test", user.Id, 2, "unconfigured"), 1e-12)
+	// 渠道已删除时使用默认倍率。
+	require.InDelta(t, 0.8, GetAsyncBillingGroupRatio("test", user.Id, 404, "unconfigured"), 1e-12)
 	// 没有配置任何折扣的用户不受影响。
-	require.InDelta(t, 0.8*0.5, GetAsyncBillingGroupRatio("test", 0, 1, channelType, "unconfigured"), 1e-12)
+	require.InDelta(t, 0.8*0.5, GetAsyncBillingGroupRatio("test", 0, 1, "unconfigured"), 1e-12)
 }

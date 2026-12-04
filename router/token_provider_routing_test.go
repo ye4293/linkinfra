@@ -775,7 +775,7 @@ func TestTokenSourcesEffectiveDiscountByAccount(t *testing.T) {
 	}{
 		{env.user, fmt.Sprintf(`{"%d":0.9,"tag:a":0.75,"tag:b":1}`, common.ChannelTypeAnthropic), 0.6, 1},
 		{env.admin, `{"tag:a":0.625,"tag:b":1}`, 0.5, 1},
-		{env.root, fmt.Sprintf(`{"%d":0.9}`, common.ChannelTypeAnthropic), 0.72, 0.9},
+		{env.root, fmt.Sprintf(`{"%d":0.9}`, common.ChannelTypeAnthropic), 0.8, 1},
 	} {
 		require.NoError(t, env.db.Model(&model.User{}).Where("id = ?", tc.user.Id).Update("channel_ratios", tc.ratios).Error)
 		prices := getPrices(tc.user)

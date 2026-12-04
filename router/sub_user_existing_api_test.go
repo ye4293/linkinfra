@@ -252,7 +252,7 @@ func TestAdminUpdateSubUserRestrictions(t *testing.T) {
 		"提升为管理员":   {`{"id":%d,"display_name":"X","role":10}`, "Team member accounts cannot be administrators."},
 		"提升为超级管理员": {`{"id":%d,"display_name":"X","role":100}`, "Team member accounts cannot be administrators."},
 		"改分组":      {`{"id":%d,"display_name":"X","group":"Enterprise"}`, inherits},
-		"改渠道折扣":    {`{"id":%d,"display_name":"X","channel_ratios":"{\"48\":0.5}"}`, inherits},
+		"改渠道折扣":    {`{"id":%d,"display_name":"X","billing_tag_discounts":{"vertex":0.5}}`, inherits},
 	} {
 		rejected := put(tc[0], member.Id)
 		require.False(t, rejected.Success, "%s: %s", name, rejected.Raw)
@@ -261,7 +261,7 @@ func TestAdminUpdateSubUserRestrictions(t *testing.T) {
 	}
 
 	// 带回来的分组、折扣和角色与已保存的相同时不算修改；余额、显示名可以改。
-	saved := put(`{"id":%d,"display_name":"Member One","group":"Scale","channel_ratios":"","role":1,"quota":250}`, member.Id)
+	saved := put(`{"id":%d,"display_name":"Member One","group":"Scale","billing_tag_discounts":{},"role":1,"quota":250}`, member.Id)
 	require.True(t, saved.Success, saved.Raw)
 	after := env.reload(member.Id)
 	require.Equal(t, "Member One", after.DisplayName)
@@ -280,10 +280,10 @@ func TestAdminUpdateSubUserRestrictions(t *testing.T) {
 	require.Equal(t, "Enterprise", env.reload(gone.Id).Group)
 	require.Equal(t, "Start", env.reload(stranger.Id).Group)
 	// 主用户自己的折扣和角色照常可以改。
-	saved = put(`{"id":%d,"channel_ratios":"{\"48\":0.5}","role":10}`, owner.Id)
+	saved = put(`{"id":%d,"billing_tag_discounts":{"vertex":0.5},"role":10}`, owner.Id)
 	require.True(t, saved.Success, saved.Raw)
 	require.Equal(t, common.RoleAdminUser, env.reload(owner.Id).Role)
-	require.JSONEq(t, `{"48":0.5}`, env.reload(owner.Id).ChannelRatios)
+	require.JSONEq(t, `{"tag:vertex":0.5}`, env.reload(owner.Id).BillingTagDiscountConfig)
 }
 
 // 还有成员的主用户不能删除；管理员删除子用户后，它的余额立即回到主用户；子用户不能被提升为管理员。

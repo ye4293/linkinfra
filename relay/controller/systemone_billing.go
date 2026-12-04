@@ -16,19 +16,19 @@ import (
 
 type systemOneTariff struct {
 	input, output, fixed, group, tier, discount float64
-	channel, user                               float64
+	channel, tagDiscount                        float64
 }
 
 func newSystemOneTariff(meta *util.RelayMeta) (systemOneTariff, error) {
 	name := meta.BillingModelName()
-	t := systemOneTariff{input: common.GetModelRatio(name), output: common.GetCompletionRatio(name), fixed: common.GetModelPrice(name, false), group: meta.CombinedGroupRatio(), tier: common.GetGroupRatio(meta.Group), discount: common.GetModelDiscount(name), channel: meta.ChannelDiscount, user: meta.UserChannelRatio}
+	t := systemOneTariff{input: common.GetModelRatio(name), output: common.GetCompletionRatio(name), fixed: common.GetModelPrice(name, false), group: meta.CombinedGroupRatio(), tier: common.GetGroupRatio(meta.Group), discount: common.GetModelDiscount(name), channel: meta.ChannelDiscount, tagDiscount: meta.BillingTagDiscount}
 	if t.channel <= 0 {
 		t.channel = 1
 	}
-	if t.user <= 0 {
-		t.user = 1
+	if t.tagDiscount <= 0 {
+		t.tagDiscount = 1
 	}
-	for _, value := range []float64{t.input, t.output, t.group, t.tier, t.discount, t.channel, t.user} {
+	for _, value := range []float64{t.input, t.output, t.group, t.tier, t.discount, t.channel, t.tagDiscount} {
 		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 			return t, fmt.Errorf("invalid systemone price")
 		}
@@ -54,7 +54,7 @@ func (t systemOneTariff) quota(input, output int) (int64, error) {
 	if t.fixed != -1 {
 		value.Mul(decimal(t.fixed), big.NewRat(500000, 1))
 	}
-	for _, factor := range []float64{t.tier, t.discount, t.channel, t.user} {
+	for _, factor := range []float64{t.tier, t.discount, t.channel, t.tagDiscount} {
 		value.Mul(value, decimal(factor))
 	}
 	whole, remainder := new(big.Int), new(big.Int)
@@ -71,10 +71,11 @@ func (t systemOneTariff) quota(input, output int) (int64, error) {
 func recordSystemOneConsumption(ctx context.Context, c *gin.Context, meta *util.RelayMeta, usage *model.Usage, tariff systemOneTariff, quota int64, duration float64) {
 	details := map[string]interface{}{
 		"group_ratio": tariff.group, "tier_ratio": tariff.tier, "model_discount": tariff.discount,
-		"channel_discount": meta.ChannelDiscount, "user_channel_ratio": meta.UserChannelRatio,
+		"channel_discount": meta.ChannelDiscount,
 	}
 	if meta.MatchedBillingTag != "" {
 		details["billing_tag"] = meta.MatchedBillingTag
+		details["billing_tag_discount"] = tariff.tagDiscount
 	}
 	if meta.IsMultiKey && meta.KeyIndex != nil {
 		details["is_multi_key"] = true

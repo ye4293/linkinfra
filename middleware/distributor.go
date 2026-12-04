@@ -376,9 +376,9 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 		channelDiscount = *channel.Discount
 	}
 	c.Set("channel_discount", channelDiscount)
-	// 用户针对本渠道的额外折扣：计费标签折扣优先，其次渠道类型折扣，未设置或 ≤0 视为 1.0
-	userChannelRatio, matchedBillingTag := model.ResolveUserChannelRatio(c.GetInt("id"), channel.Type, model.ChannelBillingTag(channel))
-	c.Set("user_channel_ratio", userChannelRatio)
+	// 从本次选中的渠道标签查找用户额外折扣。
+	billingTagDiscount, matchedBillingTag := model.ResolveBillingTagDiscount(c.GetInt("id"), model.ChannelBillingTag(channel))
+	c.Set("billing_tag_discount", billingTagDiscount)
 	// 折扣来自计费标签时记录该标签；每次选渠都替换（包括空值），避免重试后沿用上一渠道的标签。
 	c.Set("billing_tag", matchedBillingTag)
 	// 每次选渠都替换，包括空配置，避免重试继承上一渠道的鉴权头。

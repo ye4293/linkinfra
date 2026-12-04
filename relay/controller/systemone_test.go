@@ -152,7 +152,7 @@ func TestSystemOneRelayBillingAndRefunds(t *testing.T) {
 			c.Set("model_mapping", map[string]string{"test-alias": "jev-latest"})
 			c.Set("headers_override", map[string]string{"X-Channel": "present"})
 			c.Set("channel_discount", tc.discount)
-			c.Set("user_channel_ratio", tc.discount)
+			c.Set("billing_tag_discount", tc.discount)
 			c.Set("admin_channel_history", []int{9503})
 			apiErr := RelaySystemOneHelper(c)
 			success := tc.quota > 0

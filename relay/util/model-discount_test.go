@@ -19,10 +19,10 @@ func TestModelDiscountBillingFactors(t *testing.T) {
 	common.GroupRatio = map[string]float64{"test": 0.8}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Set("channel_discount", 0.6)
-	c.Set("user_channel_ratio", 0.7)
+	c.Set("billing_tag_discount", 0.7)
 	require.InDelta(t, 0.8*0.6*0.7*0.5, GetBillingGroupRatio(c, "test", "actual"), 1e-12)
-	meta := &RelayMeta{Group: "test", OriginModelName: "alias", ActualModelName: "actual", ChannelDiscount: 0.6, UserChannelRatio: 0.7}
+	meta := &RelayMeta{Group: "test", OriginModelName: "alias", ActualModelName: "actual", ChannelDiscount: 0.6, BillingTagDiscount: 0.7}
 	require.InDelta(t, 0.8*0.6*0.7*0.5, meta.CombinedGroupRatio(), 1e-12)
-	require.InDelta(t, 0.8*0.5, GetAsyncBillingGroupRatio("test", 0, 0, 0, "actual"), 1e-12)
+	require.InDelta(t, 0.8*0.5, GetAsyncBillingGroupRatio("test", 0, 0, "actual"), 1e-12)
 	require.InDelta(t, 0.8*0.6*0.7, GetBillingGroupRatio(c, "test", "unconfigured"), 1e-12)
 }

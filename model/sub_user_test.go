@@ -73,14 +73,14 @@ func TestSubUserBillingFollowsParent(t *testing.T) {
 	db := newSubUserTestDB(t)
 	parent := addTestUser(t, db, 1, "owner", func(u *User) {
 		u.Group = "Scale"
-		u.ChannelRatios = `{"48":0.9,"tag:vertex-claude":0.85}`
+		u.BillingTagDiscountConfig = `{"tag:relay-test":0.9,"tag:vertex-claude":0.85}`
 	})
 	child := addTestUser(t, db, 2, "member", childOf(parent.Id), func(u *User) {
 		// 子用户行上的值与主用户不同，用来确认它们没有被用到。
 		u.Group = "Start"
-		u.ChannelRatios = `{"48":0.5}`
+		u.BillingTagDiscountConfig = `{"tag:relay-test":0.5}`
 	})
-	other := addTestUser(t, db, 3, "solo", func(u *User) { u.ChannelRatios = `{"48":0.7}` })
+	other := addTestUser(t, db, 3, "solo", func(u *User) { u.BillingTagDiscountConfig = `{"tag:relay-test":0.7}` })
 
 	group := func(id int) string {
 		t.Helper()
@@ -93,27 +93,27 @@ func TestSubUserBillingFollowsParent(t *testing.T) {
 	require.Equal(t, "Start", group(other.Id))
 	require.Empty(t, group(999), "用户不存在时返回空串")
 
-	ratio, tag := ResolveUserChannelRatio(child.Id, 48, "vertex-claude")
+	ratio, tag := ResolveBillingTagDiscount(child.Id, "vertex-claude")
 	require.Equal(t, 0.85, ratio)
 	require.Equal(t, "vertex-claude", tag)
-	ratio, tag = ResolveUserChannelRatio(child.Id, 48, "")
+	ratio, tag = ResolveBillingTagDiscount(child.Id, "relay-test")
 	require.Equal(t, 0.9, ratio)
-	require.Empty(t, tag)
-	ratio, _ = ResolveUserChannelRatio(other.Id, 48, "")
+	require.Equal(t, "relay-test", tag)
+	ratio, _ = ResolveBillingTagDiscount(other.Id, "relay-test")
 	require.Equal(t, 0.7, ratio)
 
 	// 主用户的分组和折扣被直接改掉（管理员编辑、等级改名的迁移脚本）：子用户不需要任何同步。
 	require.NoError(t, db.Model(&User{}).Where("id = ?", parent.Id).
 		Updates(map[string]interface{}{"group": "Enterprise", "channel_ratios": ""}).Error)
 	require.Equal(t, "Enterprise", group(child.Id))
-	ratio, tag = ResolveUserChannelRatio(child.Id, 48, "vertex-claude")
+	ratio, tag = ResolveBillingTagDiscount(child.Id, "vertex-claude")
 	require.Equal(t, 1.0, ratio, "主用户没有折扣时子用户也没有，不会退回子用户自己行上的值")
 	require.Empty(t, tag)
 
 	// 主用户的行不在了（只可能来自直接改库）：退回子用户自己的值，不报错。
 	require.NoError(t, db.Exec("DELETE FROM users WHERE id = ?", parent.Id).Error)
 	require.Equal(t, "Start", group(child.Id))
-	ratio, _ = ResolveUserChannelRatio(child.Id, 48, "")
+	ratio, _ = ResolveBillingTagDiscount(child.Id, "relay-test")
 	require.Equal(t, 0.5, ratio)
 }
 
@@ -126,7 +126,7 @@ func TestSubUserBillingCachesFollowParent(t *testing.T) {
 		{GroupKey: "Start", DisplayName: "Start", Discount: 1, SortOrder: 0, UpgradeThreshold: 0},
 		{GroupKey: "Scale", DisplayName: "Scale", Discount: 1, SortOrder: 1, UpgradeThreshold: 1000},
 	}).Error)
-	parent := addTestUser(t, db, 1, "owner", func(u *User) { u.ChannelRatios = `{"48":0.9}` })
+	parent := addTestUser(t, db, 1, "owner", func(u *User) { u.BillingTagDiscountConfig = `{"tag:relay-test":0.9}` })
 	child := addTestUser(t, db, 2, "member", childOf(parent.Id))
 	gone := addTestUser(t, db, 3, "removed", childOf(parent.Id), func(u *User) { u.Status = common.UserStatusDeleted })
 	stranger := addTestUser(t, db, 4, "solo")
@@ -135,12 +135,12 @@ func TestSubUserBillingCachesFollowParent(t *testing.T) {
 		group, err := CacheGetUserGroup(id)
 		require.NoError(t, err)
 		require.Equal(t, "Start", group)
-		_, err = CacheGetUserChannelRatios(id)
+		_, err = CacheGetBillingTagDiscounts(id)
 		require.NoError(t, err)
 	}
-	cached, ok := fake.Get("user_channel_ratios:v3:2")
+	cached, ok := fake.Get("billing_tag_discounts:v1:2")
 	require.True(t, ok)
-	require.JSONEq(t, `{"48":0.9}`, cached, "子用户缓存的是主用户的折扣")
+	require.JSONEq(t, `{"relay-test":0.9}`, cached, "子用户缓存的是主用户的折扣")
 
 	// 主用户充值达到门槛：升级。
 	require.NoError(t, db.Model(&User{}).Where("id = ?", parent.Id).Update("topup_quota", 5000).Error)
@@ -161,14 +161,14 @@ func TestSubUserBillingCachesFollowParent(t *testing.T) {
 	require.Equal(t, "Start", reloadTestUser(t, db, stranger.Id).Group)
 
 	// 折扣缓存：现在的 key 和旧版本用过的两个 key，主用户和子用户的都清。
-	fake.Set("user_channel_ratios:2", `{"48":0.9}`)
+	fake.Set("user_channel_ratios:2", `{"tag:relay-test":0.9}`)
 	fake.Set("user_channel_ratios:v2:2", "")
-	InvalidateUserChannelRatiosCache(parent.Id)
-	for _, key := range []string{"user_channel_ratios:v3:1", "user_channel_ratios:v3:2", "user_channel_ratios:v3:3", "user_channel_ratios:v2:2", "user_channel_ratios:2"} {
+	InvalidateBillingTagDiscountCache(parent.Id)
+	for _, key := range []string{"billing_tag_discounts:v1:1", "billing_tag_discounts:v1:2", "billing_tag_discounts:v1:3", "user_channel_ratios:v2:2", "user_channel_ratios:2"} {
 		_, ok := fake.Get(key)
 		require.False(t, ok, "%s 应当被清除", key)
 	}
-	_, ok = fake.Get("user_channel_ratios:v3:4")
+	_, ok = fake.Get("billing_tag_discounts:v1:4")
 	require.True(t, ok)
 
 	// 清子用户自己的缓存不会波及主用户和别的子用户。
@@ -335,9 +335,9 @@ func TestRelayUserQueriesNameTheirColumns(t *testing.T) {
 	seed := func(t *testing.T, db *gorm.DB) (parentId int, childId int) {
 		t.Helper()
 		parent := addTestUser(t, db, 1, "owner", func(u *User) {
-			u.Group, u.ChannelRatios, u.AffCode, u.UserRemindThreshold = "Scale", `{"48":0.9}`, "aff-owner", 777
+			u.Group, u.BillingTagDiscountConfig, u.AffCode, u.UserRemindThreshold = "Scale", `{"tag:relay-test":0.9}`, "aff-owner", 777
 		})
-		child := addTestUser(t, db, 2, "member", childOf(parent.Id), func(u *User) { u.Group, u.ChannelRatios = "Start", `{"48":0.5}` })
+		child := addTestUser(t, db, 2, "member", childOf(parent.Id), func(u *User) { u.Group, u.BillingTagDiscountConfig = "Start", `{"tag:relay-test":0.5}` })
 		return parent.Id, child.Id
 	}
 	// 另外两条同样不能读整行的查询：注册时按邀请码找邀请人（出错会被当成没有邀请人，邀请关系悄悄丢掉），
@@ -359,9 +359,9 @@ func TestRelayUserQueriesNameTheirColumns(t *testing.T) {
 	}
 	ratioOf := func(t *testing.T, userId int) float64 {
 		t.Helper()
-		ratios, err := fetchUserChannelRatiosFromDB(userId)
+		ratios, err := fetchBillingTagDiscountsFromDB(userId)
 		require.NoError(t, err)
-		ratio, _ := ratios.Resolve(48, "")
+		ratio, _ := ratios.Resolve("relay-test")
 		return ratio
 	}
 
@@ -494,7 +494,7 @@ func TestUserQueriesBeforeSubUserColumnsExist(t *testing.T) {
 	require.NotZero(t, registered.Id)
 	require.Equal(t, SubUserSeatsFollowTier, registered.SubUserSeats)
 	require.NoError(t, db.Model(&User{}).Where("id = ?", registered.Id).
-		Updates(map[string]interface{}{"channel_ratios": `{"48":0.9}`, "topup_quota": 5000}).Error)
+		Updates(map[string]interface{}{"channel_ratios": `{"tag:relay-test":0.9}`, "topup_quota": 5000}).Error)
 
 	// 读用户：单个和列表，都不带密码。
 	loaded, err := GetUserById(registered.Id, false)
@@ -534,7 +534,7 @@ func TestUserQueriesBeforeSubUserColumnsExist(t *testing.T) {
 	group, err := CacheGetUserGroup(registered.Id)
 	require.NoError(t, err)
 	require.Equal(t, "Start", group)
-	ratio, _ := ResolveUserChannelRatio(registered.Id, 48, "")
+	ratio, _ := ResolveBillingTagDiscount(registered.Id, "relay-test")
 	require.Equal(t, 0.9, ratio)
 	enabled, err := CacheIsUserEnabled(registered.Id)
 	require.NoError(t, err)
@@ -555,7 +555,7 @@ func TestUserQueriesBeforeSubUserColumnsExist(t *testing.T) {
 	require.Equal(t, "Scale", reloadTestUser(t, db, registered.Id).Group)
 	_, ok := fake.Get("user_group:v2:1")
 	require.False(t, ok)
-	InvalidateUserChannelRatiosCache(registered.Id)
+	InvalidateBillingTagDiscountCache(registered.Id)
 	seats, err := EffectiveSubUserSeats(full)
 	require.NoError(t, err)
 	require.Zero(t, seats, "列不存在时读到的席位是 0")

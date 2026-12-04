@@ -336,7 +336,7 @@ func IsAccountUsable(user *User) (bool, error) {
 // 表加了列之后，已经预编译的 SELECT * 再执行会报 "cached plan must not change result type"
 // （这条语句的结果多了一列），直到重新预编译。滚动发布时一直在运行的实例上，每条这样的语句
 // 都会失败，至少一次：鉴权那一条让一个 API 请求返回 500；计价那一条更糟，读取失败时折扣按 1.0 算
-// （见 ResolveUserChannelRatio），那个请求会按没有折扣的价格扣费，而且没有任何报错。
+// （见 ResolveBillingTagDiscount），那个请求会按没有折扣的价格扣费，而且没有任何报错。
 // 点名的列不受加列影响。SQLite 没有这个现象，在它上面的测试只能检查发出去的 SQL
 // （TestRelayUserQueriesNameTheirColumns）；真实的 PostgreSQL 上的行为见
 // TestPGRelayUserQueriesSurviveAddColumn 和 scripts/sub-user-e2e/scenario_pg_rolling.py。

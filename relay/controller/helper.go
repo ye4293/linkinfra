@@ -173,7 +173,7 @@ func preConsumeQuota(ctx context.Context, textRequest *relaymodel.GeneralOpenAIR
 	modelPrice := common.GetModelPrice(billingModelName, false)
 	if modelPrice != -1 {
 		// 使用固定价格计费（按次计费）
-		// groupRatio 已融合 等级折扣 × 渠道折扣 × 用户渠道折扣
+		// groupRatio 已融合 等级折扣 × 渠道折扣 × 计费标签折扣
 		groupRatio := meta.CombinedGroupRatio()
 		preConsumedQuota = int64(modelPrice * 500000 * groupRatio)
 	} else {
@@ -262,13 +262,13 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 	// 预先获取计费参数，避免后续重复调用
 	modelPrice := common.GetModelPrice(billingModelName, false)
 	completionRatio := common.GetCompletionRatio(billingModelName)
-	// groupRatio 此处已是"融合后的组合折扣" = 等级折扣 × 渠道折扣 × 用户渠道折扣
+	// groupRatio 此处已是"融合后的组合折扣" = 等级折扣 × 渠道折扣 × 计费标签折扣
 	// 直接从 meta 取三个分量，用于日志/账单分项展示（比用除法反推更稳定）。
 	tierRatio := common.GetGroupRatio(meta.Group)
 	if modelPrice != -1 {
 		// 使用固定价格计费（按次计费）
 		quota = int64(modelPrice * 500000 * groupRatio)
-		logContent = fmt.Sprintf("模型固定价格 %.2f$，等级折扣 %.2f，渠道折扣 %.2f，用户渠道折扣 %.2f", modelPrice, tierRatio, meta.ChannelDiscount, meta.UserChannelRatio)
+		logContent = fmt.Sprintf("模型固定价格 %.2f$，等级折扣 %.2f，渠道折扣 %.2f，计费标签折扣 %.2f", modelPrice, tierRatio, meta.ChannelDiscount, meta.BillingTagDiscount)
 	} else {
 		// 使用基于token的倍率计费
 		if cachedTokens > 0 || cacheWriteTokens > 0 {
@@ -295,7 +295,7 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 			// we cannot just return, because we may have to return the pre-consumed quota
 			quota = 0
 		}
-		logContent = fmt.Sprintf("模型倍率 %.2f，等级折扣 %.2f，渠道折扣 %.2f，用户渠道折扣 %.2f，补全倍率 %.2f", modelRatio, tierRatio, meta.ChannelDiscount, meta.UserChannelRatio, completionRatio)
+		logContent = fmt.Sprintf("模型倍率 %.2f，等级折扣 %.2f，渠道折扣 %.2f，计费标签折扣 %.2f，补全倍率 %.2f", modelRatio, tierRatio, meta.ChannelDiscount, meta.BillingTagDiscount, completionRatio)
 	}
 
 	quotaDelta := quota - preConsumedQuota
@@ -314,15 +314,14 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 		otherInfo = appendModelMappingInfo(otherInfo, meta.OriginModelName, meta.ActualModelName)
 		// 追加计费详情
 		billingDetails := map[string]interface{}{
-			"group_ratio":        groupRatio,
-			"tier_ratio":         tierRatio,
-			"model_discount":     common.GetModelDiscount(billingModelName),
-			"channel_discount":   meta.ChannelDiscount,
-			"user_channel_ratio": meta.UserChannelRatio,
+			"group_ratio":      groupRatio,
+			"tier_ratio":       tierRatio,
+			"model_discount":   common.GetModelDiscount(billingModelName),
+			"channel_discount": meta.ChannelDiscount,
 		}
-		// 用户渠道折扣来自计费标签时，记录命中的标签
 		if meta.MatchedBillingTag != "" {
 			billingDetails["billing_tag"] = meta.MatchedBillingTag
+			billingDetails["billing_tag_discount"] = meta.BillingTagDiscount
 		}
 		// 多 Key 渠道：记录本次实际使用的 Key 索引
 		if meta.IsMultiKey && meta.KeyIndex != nil {
@@ -435,22 +434,21 @@ func enrichBillingDetailsFromContext(c *gin.Context, details map[string]interfac
 	if v := c.GetFloat64("channel_discount"); v > 0 {
 		channelDiscount = v
 	}
-	userChannelRatio := 1.0
-	if v := c.GetFloat64("user_channel_ratio"); v > 0 {
-		userChannelRatio = v
+	billingTagDiscount := 1.0
+	if v := c.GetFloat64("billing_tag_discount"); v > 0 {
+		billingTagDiscount = v
 	}
 	details["channel_discount"] = channelDiscount
-	details["user_channel_ratio"] = userChannelRatio
-	// 用户渠道折扣来自计费标签时，记录命中的标签
 	if tag := c.GetString("billing_tag"); tag != "" {
 		details["billing_tag"] = tag
+		details["billing_tag_discount"] = billingTagDiscount
 	}
 	// 若调用方已填入 group_ratio（组合后的），反推一下 tier_ratio 方便前端显示。
-	if gr, ok := details["group_ratio"].(float64); ok && channelDiscount > 0 && userChannelRatio > 0 {
+	if gr, ok := details["group_ratio"].(float64); ok && channelDiscount > 0 && billingTagDiscount > 0 {
 		tierRatio := common.GetGroupRatio(c.GetString("group"))
 		details["tier_ratio"] = tierRatio
 		if tierRatio > 0 {
-			details["model_discount"] = gr / (tierRatio * channelDiscount * userChannelRatio)
+			details["model_discount"] = gr / (tierRatio * channelDiscount * billingTagDiscount)
 		}
 	}
 	if c.GetBool("is_multi_key") {

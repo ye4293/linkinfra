@@ -6,6 +6,14 @@
 
 ---
 
+## 2026-12-05
+
+### refactor(billing) 用户额外折扣统一按 Billing Tag 配置
+
+- 分支 `main`，类型 refactor。
+- 涉及 `model/channel_billing_tag.go`、`model/cache.go`、`model/channel_provider.go`、`controller/user.go`、`middleware/distributor.go`、`relay/util/`、`relay/controller/`、Flux 异步结算、前端用户表单和账单明细。
+- 移除按渠道类型配置用户折扣的入口和计费规则。已有标签折扣沿用原存储，未匹配标签时使用 1.0。[实现计划](plans/2026-12-05-billing-tag-only-discounts.md) · [配置说明](billing-tag.md)
+
 ## 2026-12-03
 
 ### feat(token) 分组多选弹窗展示渠道折扣

@@ -33,12 +33,12 @@ type User struct {
 	UsedQuota        int64  `json:"used_quota" gorm:"type:bigint;default:0;column:used_quota"` // used quota
 	RequestCount     int    `json:"request_count" gorm:"type:int;default:0;"`                  // request number
 	// 保留原默认值 tag，避免滚动发布时 AutoMigrate 修改 users 列；实际默认值由 BeforeCreate 按配置填入。
-	Group               string `json:"group" gorm:"type:varchar(32);default:'Lv1"`
-	AffCode             string `json:"aff_code" gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
-	InviterId           int    `json:"inviter_id" gorm:"type:int;column:inviter_id;index"`
-	UserRemindThreshold int64  `json:"user_remind_threshold"`
-	UserLastNoticeTime  int64  `json:"user_last_notice_time" gorm:"default:0"`
-	ChannelRatios       string `json:"channel_ratios" gorm:"type:text"`
+	Group                    string `json:"group" gorm:"type:varchar(32);default:'Lv1"`
+	AffCode                  string `json:"aff_code" gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
+	InviterId                int    `json:"inviter_id" gorm:"type:int;column:inviter_id;index"`
+	UserRemindThreshold      int64  `json:"user_remind_threshold"`
+	UserLastNoticeTime       int64  `json:"user_last_notice_time" gorm:"default:0"`
+	BillingTagDiscountConfig string `json:"-" gorm:"column:channel_ratios;type:text"`
 	// GiftQuota 累计获赠总额（注册奖励 + 邀请返现），只增不减；
 	// 退款冲正是唯一例外。这是累计量，不是可用余额——可用余额始终是 Quota。
 	GiftQuota int64 `json:"gift_quota" gorm:"type:bigint;default:0;column:gift_quota"`
@@ -54,9 +54,6 @@ type User struct {
 	// 要把席位设成 0，只能在创建之后单独更新这一列（见 SetUserSubUserSeats）。
 	SubUserSeats int `json:"sub_user_seats" gorm:"type:int;default:-1;column:sub_user_seats"`
 }
-
-// ChannelRatios 的解析和取值见 channel_billing_tag.go：UserChannelRatios.Resolve 是取值顺序的唯一定义，
-// 这里不再保留只认渠道类型的读写方法（它们读不到计费标签折扣，回写还会把标签项抹掉）。
 
 // BeforeCreate 覆盖注册、OAuth、管理员建用户和根账号，显式指定的分组不变。
 func (user *User) BeforeCreate(tx *gorm.DB) error {

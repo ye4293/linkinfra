@@ -44,8 +44,8 @@ func TestTextConsumeLogRecordsMatchedBillingTag(t *testing.T) {
 	require.NoError(t, db.Create(&model.Token{Id: 1, UserId: 1, Key: "tag-text", RemainQuota: 100000}).Error)
 	require.NoError(t, db.Create(&model.Channel{Id: 1, Name: "tag-text"}).Error)
 
-	// 模型倍率 1、等级折扣 1、渠道折扣 1：组合折扣就是用户渠道折扣，1000 个输入 token 计 1000 × 折扣。
-	consume := func(requestID, matchedTag string, userChannelRatio float64) model.Log {
+	// 模型倍率 1、等级折扣 1、渠道折扣 1：组合折扣就是计费标签折扣，1000 个输入 token 计 1000 × 折扣。
+	consume := func(requestID, matchedTag string, billingTagDiscount float64) model.Log {
 		t.Helper()
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
@@ -53,11 +53,11 @@ func TestTextConsumeLogRecordsMatchedBillingTag(t *testing.T) {
 		meta := &util.RelayMeta{
 			UserId: 1, TokenId: 1, ChannelId: 1, Group: group,
 			OriginModelName: modelName, ActualModelName: modelName,
-			ChannelDiscount: 1, UserChannelRatio: userChannelRatio, MatchedBillingTag: matchedTag,
+			ChannelDiscount: 1, BillingTagDiscount: billingTagDiscount, MatchedBillingTag: matchedTag,
 		}
 		usage := &relaymodel.Usage{PromptTokens: 1000, TotalTokens: 1000}
 		request := &relaymodel.GeneralOpenAIRequest{Model: modelName}
-		postConsumeQuota(context.Background(), c, usage, meta, request, userChannelRatio, 0, 1, userChannelRatio, 1, "", "", 0)
+		postConsumeQuota(context.Background(), c, usage, meta, request, billingTagDiscount, 0, 1, billingTagDiscount, 1, "", "", 0)
 		var logs []model.Log
 		require.NoError(t, db.Where("x_request_id = ? AND type = ?", requestID, model.LogTypeConsume).Find(&logs).Error)
 		require.Len(t, logs, 1)
@@ -67,28 +67,27 @@ func TestTextConsumeLogRecordsMatchedBillingTag(t *testing.T) {
 	hit := consume("billing-tag-text-hit", "vertex-claude", 0.85)
 	require.Equal(t, 850, hit.Quota)
 	require.Contains(t, hit.Other, `"billing_tag":"vertex-claude"`)
-	require.Contains(t, hit.Other, `"user_channel_ratio":0.85`)
+	require.Contains(t, hit.Other, `"billing_tag_discount":0.85`)
 
-	// 折扣来自渠道类型（没有命中标签）时不带标签。
-	miss := consume("billing-tag-text-miss", "", 0.9)
-	require.Equal(t, 900, miss.Quota)
+	// 未命中时按原价计费，明细省略标签折扣。
+	miss := consume("billing-tag-text-miss", "", 1.0)
+	require.Equal(t, 1000, miss.Quota)
 	require.NotContains(t, miss.Other, "billing_tag")
-	require.Contains(t, miss.Other, `"user_channel_ratio":0.9`)
 }
 
 func TestEnrichBillingDetailsRecordsMatchedBillingTag(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Set("channel_discount", 1.0)
-	c.Set("user_channel_ratio", 0.85)
+	c.Set("billing_tag_discount", 0.85)
 	c.Set("billing_tag", "vertex-claude")
 	details := enrichBillingDetailsFromContext(c, map[string]interface{}{"billing_type": "token"})
 	require.Equal(t, "vertex-claude", details["billing_tag"])
-	require.Equal(t, 0.85, details["user_channel_ratio"])
+	require.Equal(t, 0.85, details["billing_tag_discount"])
 
 	// 重试换到没有命中标签的渠道后，选渠会把 billing_tag 置空，明细不再带标签。
-	c.Set("user_channel_ratio", 0.9)
+	c.Set("billing_tag_discount", 1.0)
 	c.Set("billing_tag", "")
 	details = enrichBillingDetailsFromContext(c, map[string]interface{}{"billing_type": "token"})
 	require.NotContains(t, details, "billing_tag")
-	require.Equal(t, 0.9, details["user_channel_ratio"])
+	require.NotContains(t, details, "billing_tag_discount")
 }

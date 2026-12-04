@@ -52,9 +52,9 @@ type RelayMeta struct {
 	ChannelCreateTime int64
 	// 渠道折扣倍率（来自 Channel.Discount），默认 1.0
 	ChannelDiscount float64
-	// 当前用户对当前渠道的额外折扣倍率（计费标签折扣优先，其次渠道类型折扣），默认 1.0
-	UserChannelRatio float64
-	// UserChannelRatio 来自计费标签折扣时为命中的标签，否则为空。
+	// 当前用户命中的计费标签折扣倍率，默认 1.0
+	BillingTagDiscount float64
+	// 命中用户折扣的计费标签。
 	// 渠道自己的标签在 Config.BillingTag（未规范化的原值，用户没配该标签折扣时也有值），两者不要混用。
 	MatchedBillingTag string
 }
@@ -71,7 +71,7 @@ func (m *RelayMeta) SetFirstResponseTime() {
 	}
 }
 
-// CombinedGroupRatio 返回计费用的组合折扣 = 等级折扣 × 渠道折扣 × 用户渠道折扣 × 模型折扣。
+// CombinedGroupRatio 返回计费用的组合折扣 = 等级折扣 × 渠道折扣 × 计费标签折扣 × 模型折扣。
 // 所有通过 meta 计费的 controller 都直接用它，避免 14 处重复表达式。
 func (m *RelayMeta) CombinedGroupRatio(modelNames ...string) float64 {
 	modelName := m.BillingModelName()
@@ -82,11 +82,11 @@ func (m *RelayMeta) CombinedGroupRatio(modelNames ...string) float64 {
 	if channelDiscount <= 0 {
 		channelDiscount = 1.0
 	}
-	userChannelRatio := m.UserChannelRatio
-	if userChannelRatio <= 0 {
-		userChannelRatio = 1.0
+	billingTagDiscount := m.BillingTagDiscount
+	if billingTagDiscount <= 0 {
+		billingTagDiscount = 1.0
 	}
-	return common.GetGroupRatio(m.Group) * channelDiscount * userChannelRatio * common.GetModelDiscount(modelName)
+	return common.GetGroupRatio(m.Group) * channelDiscount * billingTagDiscount * common.GetModelDiscount(modelName)
 }
 
 // GetFirstWordLatency 获取首字延迟（秒）
@@ -179,14 +179,14 @@ func GetRelayMeta(c *gin.Context) *RelayMeta {
 
 	// 计费所需：渠道折扣 + 用户针对当前渠道的额外折扣
 	// 这两项由 middleware/distributor 在选中渠道时写入 c，缺省 1.0；
-	// 用户渠道折扣来自计费标签时，命中的标签也一并写入（缺省为空）。
+	// 同时写入命中折扣的标签。
 	meta.ChannelDiscount = 1.0
 	if v := c.GetFloat64("channel_discount"); v > 0 {
 		meta.ChannelDiscount = v
 	}
-	meta.UserChannelRatio = 1.0
-	if v := c.GetFloat64("user_channel_ratio"); v > 0 {
-		meta.UserChannelRatio = v
+	meta.BillingTagDiscount = 1.0
+	if v := c.GetFloat64("billing_tag_discount"); v > 0 {
+		meta.BillingTagDiscount = v
 	}
 	meta.MatchedBillingTag = c.GetString("billing_tag")
 	return &meta

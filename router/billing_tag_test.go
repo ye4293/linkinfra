@@ -51,7 +51,7 @@ func TestBillingTagDiscountFollowsFinalChannel(t *testing.T) {
 
 	// 备用渠道类型（Custom）折扣 0.9，标签 ts-primary 折扣 0.5。
 	ratios := fmt.Sprintf(`{"%d":0.9,"tag:ts-primary":0.5}`, common.ChannelTypeCustom)
-	admin := model.User{Username: "tag-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AccessToken: "billing-tag-admin-access", Group: group, Quota: 100000, ChannelRatios: ratios}
+	admin := model.User{Username: "tag-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AccessToken: "billing-tag-admin-access", Group: group, Quota: 100000, BillingTagDiscountConfig: ratios}
 	require.NoError(t, db.Create(&admin).Error)
 	member := model.User{Username: "tag-member", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AccessToken: "billing-tag-member-access", AffCode: "member", Group: group}
 	require.NoError(t, db.Create(&member).Error)
@@ -187,17 +187,15 @@ func TestBillingTagDiscountFollowsFinalChannel(t *testing.T) {
 	require.Equal(t, primaryID, direct.ChannelId)
 	require.Equal(t, 11, direct.Quota)
 	require.Contains(t, direct.Other, `"billing_tag":"ts-primary"`)
-	require.Contains(t, direct.Other, `"user_channel_ratio":0.5`)
+	require.Contains(t, direct.Other, `"billing_tag_discount":0.5`)
 
-	// 首选渠道失败后重试到无标签的备用渠道：按备用渠道的类型折扣 0.9，21 × 0.9 向上取整为 19，
-	// 日志不再带上一渠道的标签。
+	// 重试到无标签的备用渠道，按原价扣 21，日志清除上一渠道的折扣。
 	retried := relay("retry", "billing-tag-retry")
 	require.Equal(t, fallbackID, retried.ChannelId)
-	require.Equal(t, 19, retried.Quota)
+	require.Equal(t, 21, retried.Quota)
 	require.Contains(t, retried.Other, "retryHistory:")
 	require.NotContains(t, retried.Other, "billing_tag")
-	require.Contains(t, retried.Other, `"user_channel_ratio":0.9`)
 
 	require.NoError(t, db.First(&admin, admin.Id).Error)
-	require.EqualValues(t, 100000-11-19, admin.Quota)
+	require.EqualValues(t, 100000-11-21, admin.Quota)
 }

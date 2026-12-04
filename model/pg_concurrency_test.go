@@ -568,7 +568,7 @@ func TestPGRelayUserQueriesSurviveAddColumn(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB.SetConnMaxLifetime(2 * time.Second)
 	owner := addTestUser(t, db, 0, "owner", func(u *User) {
-		u.Group, u.ChannelRatios, u.AffCode = "Scale", `{"48":0.9}`, "aff-relay-owner"
+		u.Group, u.BillingTagDiscountConfig, u.AffCode = "Scale", `{"tag:relay-test":0.9}`, "aff-relay-owner"
 	})
 	plain := addTestUser(t, db, 0, "plain")
 	// 两个等级：Scale 的门槛很高，下面重算等级时谁的等级都不会变（没有写入）。
@@ -593,9 +593,9 @@ func TestPGRelayUserQueriesSurviveAddColumn(t *testing.T) {
 				}
 			}
 			if err == nil {
-				var ratios UserChannelRatios
-				if ratios, err = fetchUserChannelRatiosFromDB(userId); err == nil {
-					if ratio, _ := ratios.Resolve(48, ""); ratio != wantRatio {
+				var ratios BillingTagDiscounts
+				if ratios, err = fetchBillingTagDiscountsFromDB(userId); err == nil {
+					if ratio, _ := ratios.Resolve("relay-test"); ratio != wantRatio {
 						err = fmt.Errorf("channel ratio %v", ratio)
 					}
 				}
@@ -709,7 +709,7 @@ func TestPGRelayUserQueriesSurviveAddColumn(t *testing.T) {
 	// ---- 第二段：以后的发布再给 users 加列。这时已经有成员了，成员走的是带 parent_id 的那几条语句。
 	member := addTestUser(t, db, 0, "member", childOf(owner.Id), func(u *User) {
 		// 成员行上的值与主用户不同：计价用的是主用户的。
-		u.Group, u.ChannelRatios = "Start", `{"48":0.5}`
+		u.Group, u.BillingTagDiscountConfig = "Start", `{"tag:relay-test":0.5}`
 	})
 	for round := 0; round < 3; round++ {
 		require.Empty(t, relay(member.Id, "Scale", 0.9))
@@ -730,7 +730,7 @@ func TestPGRelayReadsCorrectThemselvesWhenReadinessWasGuessed(t *testing.T) {
 	db := newPGTestDB(t, &User{}, &GroupConfig{}, &SubUserTransfer{}, &Log{}, &Option{})
 	useSchemaProbeIntervals(t, time.Hour, time.Hour)
 	owner := addTestUser(t, db, 0, "owner", func(u *User) {
-		u.Group, u.ChannelRatios, u.AffCode = "Scale", `{"48":0.9}`, "aff-guess-owner"
+		u.Group, u.BillingTagDiscountConfig, u.AffCode = "Scale", `{"tag:relay-test":0.9}`, "aff-guess-owner"
 	})
 	dropSubUserColumns(t, db)
 	failing := failNextQueries(t, db, errors.New("unexpected EOF"))
@@ -747,7 +747,7 @@ func TestPGRelayReadsCorrectThemselvesWhenReadinessWasGuessed(t *testing.T) {
 			}
 		}
 		if err == nil {
-			if ratio, _ := ResolveUserChannelRatio(owner.Id, 48, ""); ratio != 0.9 {
+			if ratio, _ := ResolveBillingTagDiscount(owner.Id, "relay-test"); ratio != 0.9 {
 				err = fmt.Errorf("channel ratio %v", ratio)
 			}
 		}
@@ -764,7 +764,7 @@ func TestPGRelayReadsCorrectThemselvesWhenReadinessWasGuessed(t *testing.T) {
 		func() error { _, err := IsUserEnabled(owner.Id); return err },
 		func() error { _, err := GetUserGroup(owner.Id); return err },
 		func() error {
-			if ratio, _ := ResolveUserChannelRatio(owner.Id, 48, ""); ratio != 0.9 {
+			if ratio, _ := ResolveBillingTagDiscount(owner.Id, "relay-test"); ratio != 0.9 {
 				return fmt.Errorf("channel ratio %v", ratio)
 			}
 			return nil

@@ -18,11 +18,11 @@ import (
 )
 
 var (
-	TokenCacheSeconds                = config.SyncFrequency
-	UserId2GroupCacheSeconds         = config.SyncFrequency
-	UserId2QuotaCacheSeconds         = config.SyncFrequency
-	UserId2StatusCacheSeconds        = config.SyncFrequency
-	UserId2ChannelRatiosCacheSeconds = config.SyncFrequency
+	TokenCacheSeconds              = config.SyncFrequency
+	UserId2GroupCacheSeconds       = config.SyncFrequency
+	UserId2QuotaCacheSeconds       = config.SyncFrequency
+	UserId2StatusCacheSeconds      = config.SyncFrequency
+	BillingTagDiscountCacheSeconds = config.SyncFrequency
 )
 
 type responsesRetryDiagnosticKey struct{}
@@ -110,20 +110,20 @@ func InvalidateTokenCache(key string) {
 // “自己和主用户都是启用状态”。不认识子用户的旧版本按子用户自己那一行算，写进去的是另一个意思的值。
 // key 不换的话，新旧版本同时在线（滚动发布）或者回滚之后再升级时，新版本会读到旧版本写的值：
 // 主用户已被禁用的子用户照常可用，子用户按没有主用户折扣的价格扣费，而且没有任何报错。
-// 所以内容的含义变了就换 key（分组和是否可用加上 v2，折扣从 v2 换成 v3），新版本只读写新的 key。
+// 内容的含义变了就换 key；用户折扣现按计费标签缓存，新版本只读写新的 key。
 //
 // 旧的 key 新版本不读也不写，只在清缓存时一并删掉：这期间在新版本上做的修改，旧版本的实例也要立即重新读库。
 const (
-	userGroupCacheKeyFormat         = "user_group:v2:%d"
-	userEnabledCacheKeyFormat       = "user_enabled:v2:%d"
-	userChannelRatiosCacheKeyFormat = "user_channel_ratios:v3:%d"
+	userGroupCacheKeyFormat          = "user_group:v2:%d"
+	userEnabledCacheKeyFormat        = "user_enabled:v2:%d"
+	billingTagDiscountCacheKeyFormat = "billing_tag_discounts:v1:%d"
 )
 
 var (
 	legacyUserGroupCacheKeyFormats   = []string{"user_group:%d"}
 	legacyUserEnabledCacheKeyFormats = []string{"user_enabled:%d"}
 	// v2 起缓存内容包含计费标签折扣；更早的版本不含。
-	legacyUserChannelRatiosCacheKeyFormats = []string{"user_channel_ratios:v2:%d", "user_channel_ratios:%d"}
+	legacyBillingTagDiscountCacheKeyFormats = []string{"user_channel_ratios:v3:%d", "user_channel_ratios:v2:%d", "user_channel_ratios:%d"}
 )
 
 // deleteUserCacheKeys 把一个用户在某个缓存里的 key 都删掉：现在用的，和旧版本用的。
@@ -154,50 +154,52 @@ func CacheGetUserGroup(id int) (group string, err error) {
 	return group, err
 }
 
-// CacheGetUserChannelRatios 读取用户的渠道折扣（按渠道类型和按计费标签）。
+// CacheGetBillingTagDiscounts 读取用户的计费标签折扣。
 // 未开 Redis 或缓存 miss 时回落 DB。查询失败返回空配置。
-func CacheGetUserChannelRatios(id int) (UserChannelRatios, error) {
+func CacheGetBillingTagDiscounts(id int) (BillingTagDiscounts, error) {
 	if id <= 0 {
-		return UserChannelRatios{}, nil
+		return BillingTagDiscounts{}, nil
 	}
 	if !common.RedisEnabled {
-		return fetchUserChannelRatiosFromDB(id)
+		return fetchBillingTagDiscountsFromDB(id)
 	}
-	redisKey := fmt.Sprintf(userChannelRatiosCacheKeyFormat, id)
+	redisKey := fmt.Sprintf(billingTagDiscountCacheKeyFormat, id)
 	cached, err := common.RedisGet(redisKey)
 	if err == nil {
 		// 缓存命中
 		if cached == "" {
-			return UserChannelRatios{}, nil
+			return BillingTagDiscounts{}, nil
 		}
-		if m, parseErr := decodeChannelRatiosJSON(cached); parseErr == nil {
-			return m, nil
+		var discounts BillingTagDiscounts
+		if parseErr := json.Unmarshal([]byte(cached), &discounts); parseErr == nil && discounts != nil {
+			return discounts, nil
 		} else {
 			// 缓存内容损坏，主动清除，避免下次请求再读到同样的脏数据
-			logger.SysError("user channel ratios cache corrupted, dropping key: " + parseErr.Error())
+			logger.SysError("billing tag discounts cache corrupted, dropping key")
 			_ = common.RedisDel(redisKey)
 		}
 	}
-	ratios, dbErr := fetchUserChannelRatiosFromDB(id)
+	ratios, dbErr := fetchBillingTagDiscountsFromDB(id)
 	if dbErr != nil {
 		return ratios, dbErr
 	}
 	// 写缓存（即使为空也写，避免反复穿透）
-	if setErr := common.RedisSet(redisKey, ratios.encode(), time.Duration(UserId2ChannelRatiosCacheSeconds)*time.Second); setErr != nil {
-		logger.SysError("Redis set user channel ratios error: " + setErr.Error())
+	encoded, _ := json.Marshal(ratios)
+	if setErr := common.RedisSet(redisKey, string(encoded), time.Duration(BillingTagDiscountCacheSeconds)*time.Second); setErr != nil {
+		logger.SysError("Redis set billing tag discounts error: " + setErr.Error())
 	}
 	return ratios, nil
 }
 
-// InvalidateUserChannelRatiosCache 清除指定用户的渠道折扣缓存。
+// InvalidateBillingTagDiscountCache 清除指定用户的计费标签折扣缓存。
 // 旧版本实例使用的 key 一并清除：滚动发布期间在新版本上改了折扣，旧版本实例也要重新读库。
 // 子用户用的是主用户的折扣，所以名下子用户的缓存一并清除。
-func InvalidateUserChannelRatiosCache(id int) {
+func InvalidateBillingTagDiscountCache(id int) {
 	if id <= 0 || !common.RedisEnabled {
 		return
 	}
 	for _, userId := range append([]int{id}, subUserIds(id)...) {
-		deleteUserCacheKeys(userId, userChannelRatiosCacheKeyFormat, legacyUserChannelRatiosCacheKeyFormats, "user channel ratios")
+		deleteUserCacheKeys(userId, billingTagDiscountCacheKeyFormat, legacyBillingTagDiscountCacheKeyFormats, "billing tag discounts")
 	}
 }
 
@@ -214,30 +216,21 @@ func InvalidateUserGroupCache(id int) {
 	}
 }
 
-// decodeChannelRatiosJSON 把 JSON 字符串解析为用户渠道折扣（渠道类型 + 计费标签），过滤非法值。
-func decodeChannelRatiosJSON(s string) (UserChannelRatios, error) {
-	raw := map[string]float64{}
-	if err := json.Unmarshal([]byte(s), &raw); err != nil {
-		return UserChannelRatios{}, err
-	}
-	return parseUserChannelRatios(raw), nil
-}
-
-// fetchUserChannelRatiosFromDB 读取计费用的渠道折扣。子用户用主用户的折扣（含计费标签折扣），
+// fetchBillingTagDiscountsFromDB 读取计费用的计费标签折扣。子用户用主用户的折扣，
 // 读取时取主用户当前的值。
-func fetchUserChannelRatiosFromDB(id int) (UserChannelRatios, error) {
+func fetchBillingTagDiscountsFromDB(id int) (BillingTagDiscounts, error) {
 	owner, err := billingOwner(id)
 	if err != nil {
-		return UserChannelRatios{}, err
+		return BillingTagDiscounts{}, err
 	}
-	if owner.ChannelRatios == "" {
-		return UserChannelRatios{}, nil
+	if owner.BillingTagDiscountConfig == "" {
+		return BillingTagDiscounts{}, nil
 	}
-	m, parseErr := decodeChannelRatiosJSON(owner.ChannelRatios)
+	m, parseErr := decodeStoredBillingTagDiscounts(owner.BillingTagDiscountConfig)
 	if parseErr != nil {
 		// DB 里的数据破了，返回空配置不阻塞计费，同时上报
 		logger.SysError(fmt.Sprintf("user %d channel_ratios in DB is not valid JSON: %s", owner.Id, parseErr.Error()))
-		return UserChannelRatios{}, nil
+		return BillingTagDiscounts{}, nil
 	}
 	return m, nil
 }
