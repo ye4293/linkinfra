@@ -26,4 +26,4 @@
 - 后端编译、静态分析和全量测试通过。流式和非流式用例都检查了调用方模型名、上游完整 ID、消费日志和实际扣费。
 - 前端 TypeScript 类型检查通过。界面从后端渠道选项获取 Vercel 类型和默认 Base URL，支持开启 Token 计数及配置 Beta 过滤。
 - 模型拉取返回 Vercel 的完整 Claude ID，保留实时 `fast` 型号，过滤 `batch` 和其他厂商模型。巡检以实际发送的 ID 判断已配置的别名，避免将可用别名误判为已删除。
-- 使用公开目录及本地模拟上游验证，尚未使用真实 Vercel Key 发起推理。
+- 使用真实 Vercel API Key 通过本地 linkinfra 二进制联调。模型拉取返回 19 个实时 Claude ID。Haiku 4.5 的短名、完整 ID 和显式别名分别通过原生 Messages、SSE、Token 计数和 OpenAI Chat Completions 验证。SSE 收到 `message_stop`，计数返回 12，三条推理消费日志均记录调用方模型名并完成扣费。
