@@ -42,6 +42,7 @@ var ChannelTypeToProvider = map[int]string{
 	ChannelTypeMinimax:        "Minimax",
 	ChannelTypeMimo:           "MiMo",
 	ChannelTypeTypesafe:       "TypeSafe",
+	ChannelTypeVercel:         "Vercel",
 	ChannelTypeMistral:        "Mistral",
 	ChannelTypeLingYiWanWu:    "01.AI",
 	ChannelTypeCoze:           "Coze",

@@ -90,6 +90,7 @@ const (
 	ChannelTypeVertexAI
 	ChannelTypeMimo
 	ChannelTypeTypesafe
+	ChannelTypeVercel
 	ChannelTypeDummy
 )
 
@@ -145,7 +146,8 @@ var ChannelBaseURLs = []string{
 	"",                                          // 48 ChannelTypeVertexAI
 	"https://api.xiaomimimo.com",                // 49 ChannelTypeMimo
 	"https://api.typesafe.ai",                   // 50 ChannelTypeTypesafe
-	"",                                          // 51 ChannelTypeDummy
+	"https://ai-gateway.vercel.sh",              // 51 ChannelTypeVercel
+	"",                                          // 52 ChannelTypeDummy
 }
 
 const (

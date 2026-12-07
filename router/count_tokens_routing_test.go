@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,9 +25,9 @@ import (
 // count_tokens 接口自己选一个支持计数的渠道。它使用和正式请求同一套令牌路由（包括顺序），
 // 被忽略的来源不会用来计数；路由之内没有支持计数的渠道时报错并说明原因。
 //
-// 渠道（都是 Anthropic 类型，各有一个本地模拟上游）：
+// 每个渠道各有一个本地模拟上游。
 //
-//	#1 vertex-proxy（优先级 100，不支持计数）、#2 anthropic（90，支持）、#3 partner（80，支持）
+// #1 vertex-proxy（优先级 100，不支持计数）、#2 anthropic（90，支持）、#3 Vercel partner（80，支持）。
 func TestCountTokensFollowsTokenProviderRouting(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
 	require.NoError(t, err)
@@ -60,13 +61,28 @@ func TestCountTokensFollowsTokenProviderRouting(t *testing.T) {
 	} {
 		id := spec.id
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
+			var body map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
 			mu.Lock()
 			hits = append(hits, id)
 			mu.Unlock()
 			if r.URL.Path != "/v1/messages/count_tokens" || r.Header.Get("x-api-key") != fmt.Sprintf("upstream-key-%d", id) {
 				w.WriteHeader(http.StatusTeapot)
 				return
+			}
+			if id == 3 {
+				if string(body["model"]) != `"anthropic/claude-haiku-4.5"` ||
+					string(body["extension"]) != "9007199254740993" ||
+					r.URL.RawQuery != "beta=true" ||
+					r.Header.Get("anthropic-version") != "2023-06-01" ||
+					r.Header.Get("anthropic-beta") != "test-beta" ||
+					r.Header.Get("Authorization") != "" {
+					t.Error("Vercel count_tokens request did not preserve protocol fields or normalize the mapped model")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"input_tokens":%d}`, 100+id)
@@ -75,6 +91,12 @@ func TestCountTokensFollowsTokenProviderRouting(t *testing.T) {
 		weight, baseURL := uint(1), server.URL
 		channel := model.Channel{Id: id, Name: fmt.Sprintf("count-%d", id), Type: common.ChannelTypeAnthropic, Key: fmt.Sprintf("upstream-key-%d", id), BaseURL: &baseURL,
 			Status: common.ChannelStatusEnabled, Models: "claude-test", Group: group, Priority: &spec.priority, Weight: &weight, Config: spec.config}
+		if id == 3 {
+			channel.Type = common.ChannelTypeVercel
+			baseURL += "/v1/"
+			mapping := `{"claude-test":"claude-haiku-4-5-20251001"}`
+			channel.ModelMapping = &mapping
+		}
 		require.NoError(t, db.Create(&channel).Error)
 		require.NoError(t, db.Create(&model.Ability{ChannelId: id, Group: group, Model: "claude-test", Enabled: true, Priority: &spec.priority}).Error)
 	}
@@ -95,10 +117,11 @@ func TestCountTokensFollowsTokenProviderRouting(t *testing.T) {
 		mu.Lock()
 		hits = nil
 		mu.Unlock()
-		req, err := http.NewRequest("POST", gateway.URL+"/v1/messages/count_tokens", strings.NewReader(`{"model":"claude-test","messages":[{"role":"user","content":"hi"}]}`))
+		req, err := http.NewRequest("POST", gateway.URL+"/v1/messages/count_tokens?beta=true", strings.NewReader(`{"model":"claude-test","messages":[{"role":"user","content":"hi"}],"extension":9007199254740993}`))
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-api-key", "sk-"+token.Key)
+		req.Header.Set("anthropic-beta", "test-beta")
 		res, err := gateway.Client().Do(req)
 		require.NoError(t, err)
 		defer res.Body.Close()

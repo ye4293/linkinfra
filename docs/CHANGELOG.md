@@ -6,6 +6,15 @@
 
 ---
 
+## 2026-12-08
+
+### feat(channel) 新增 Vercel AI Gateway 渠道
+
+- 分支 `main`，类型 feat。
+- 涉及 `common/constants.go`、`common/model-provider.go`、`controller/` 的渠道目录、模型巡检和计数入口、`relay/channel/vercel/`、Claude 协议适配与回归测试，以及 linkinfra-web 的渠道表单。
+- 注册渠道类型 51，提供默认网关和 Claude 模型选项。支持原生 Messages、OpenAI Chat Completions 转换、Token 计数及实时模型拉取。自动转换模型 ID 只在发送上游时生效，模型巡检按转换后的 ID 比较。
+- 验证通过 `go build ./...`、`go vet ./...`、`go test ./...` 及前端 TypeScript 类型检查。本地 HTTP 上游覆盖流式、非流式、鉴权、模型转换与扣费，Vercel 公开目录用于核对模型 ID。[接入计划](plans/2026-12-08-vercel-channel.md)
+
 ## 2026-12-05
 
 ### refactor(billing) 用户额外折扣统一按 Billing Tag 配置

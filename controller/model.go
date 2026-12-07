@@ -64,6 +64,7 @@ func init() {
 		IsBlocking:         false,
 	})
 	// https://platform.openai.com/docs/models/model-endpoint-compatibility
+	listedModels := make(map[string]struct{})
 	for i := 0; i < constant.APITypeDummy; i++ {
 		adaptor := helper.GetAdaptor(i)
 		if adaptor == nil {
@@ -72,6 +73,11 @@ func init() {
 		channelName := adaptor.GetChannelName()
 		modelNames := adaptor.GetModelList()
 		for _, modelName := range modelNames {
+			// Vercel 的别名也用于其他渠道，避免覆盖已有模型的 OwnedBy。
+			if _, exists := listedModels[modelName]; i == constant.APITypeVercel && exists {
+				continue
+			}
+			listedModels[modelName] = struct{}{}
 			openAIModels = append(openAIModels, OpenAIModels{
 				Id:         modelName,
 				Object:     "model",
@@ -199,6 +205,7 @@ var channelOptions = []ChannelOption{
 	{Key: 27, Text: "MiniMax", Value: 27, Color: "red"},
 	{Key: common.ChannelTypeMimo, Text: "Xiaomi MiMo", Value: common.ChannelTypeMimo, Color: "orange"},
 	{Key: common.ChannelTypeTypesafe, Text: "TypeSafe", Value: common.ChannelTypeTypesafe, Color: "purple", BaseURL: common.ChannelBaseURLs[common.ChannelTypeTypesafe]},
+	{Key: common.ChannelTypeVercel, Text: "Vercel", Value: common.ChannelTypeVercel, Color: "black", BaseURL: common.ChannelBaseURLs[common.ChannelTypeVercel]},
 	{Key: 8, Text: "Custom Channel", Value: 8, Color: "pink"},
 	{Key: 41, Text: "可灵", Value: 41, Color: "purple"},
 	{Key: 42, Text: "Runway", Value: 42, Color: "purple"},

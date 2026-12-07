@@ -21,6 +21,7 @@ import (
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/model"
+	"github.com/songquanpeng/one-api/relay/channel/vercel"
 )
 
 // ──────────────────────────────────────────
@@ -195,13 +196,16 @@ func fetchChannelUpstreamModelList(channel *model.Channel) ([]string, error) {
 func upstreamCollectPendingChangesFromModels(
 	localModels, upstreamModels, ignoredModels []string,
 	modelMapping map[string]string,
+	channelType int,
 ) (pendingAdd, pendingRemove []string) {
 	localModels = upstreamNormalizeModelNames(localModels)
 	upstreamModels = upstreamNormalizeModelNames(upstreamModels)
 
-	localSet := make(map[string]struct{}, len(localModels))
-	for _, m := range localModels {
-		localSet[m] = struct{}{}
+	normalizeUpstreamName := func(name string) string {
+		if channelType == common.ChannelTypeVercel {
+			return vercel.UpstreamModel(name)
+		}
+		return name
 	}
 	upstreamSet := make(map[string]struct{}, len(upstreamModels))
 	for _, m := range upstreamModels {
@@ -209,19 +213,20 @@ func upstreamCollectPendingChangesFromModels(
 	}
 
 	redirectSrcSet := make(map[string]struct{}, len(modelMapping))
-	redirectTgtSet := make(map[string]struct{}, len(modelMapping))
+	covered := make(map[string]struct{}, len(localModels)+len(modelMapping))
 	for src, tgt := range modelMapping {
 		redirectSrcSet[src] = struct{}{}
-		redirectTgtSet[tgt] = struct{}{}
+		covered[normalizeUpstreamName(tgt)] = struct{}{}
 	}
 
 	// 已覆盖的上游模型 = 本地模型 ∪ redirect target
-	covered := make(map[string]struct{}, len(localSet)+len(redirectTgtSet))
-	for m := range localSet {
-		covered[m] = struct{}{}
-	}
-	for m := range redirectTgtSet {
-		covered[m] = struct{}{}
+	for _, m := range localModels {
+		if channelType == common.ChannelTypeVercel {
+			if _, mapped := redirectSrcSet[m]; mapped {
+				continue
+			}
+		}
+		covered[normalizeUpstreamName(m)] = struct{}{}
 	}
 
 	normalizedIgnored := upstreamNormalizeModelNames(ignoredModels)
@@ -266,7 +271,7 @@ func upstreamCollectPendingChangesFromModels(
 		if _, ok := redirectSrcSet[m]; ok {
 			return false // redirect source 不因上游缺失而删除
 		}
-		_, exists := upstreamSet[m]
+		_, exists := upstreamSet[normalizeUpstreamName(m)]
 		return !exists
 	})
 
@@ -287,6 +292,7 @@ func upstreamCollectPendingChanges(channel *model.Channel, settings config.Chann
 		upstream,
 		settings.UpstreamModelUpdateIgnoredModels,
 		upstreamNormalizeChannelModelMapping(channel),
+		channel.Type,
 	)
 	return add, remove, nil
 }

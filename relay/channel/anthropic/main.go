@@ -47,6 +47,11 @@ func stopReasonClaude2OpenAI(reason *string) string {
 }
 
 func ConvertRequest(textRequest model.GeneralOpenAIRequest) *Request {
+	return ConvertRequestWithCapabilities(textRequest, IsAdaptiveThinkingModel(textRequest.Model), IsNoSamplingModel(textRequest.Model))
+}
+
+// ConvertRequestWithCapabilities 使用上游支持的思考和采样参数完成协议转换。
+func ConvertRequestWithCapabilities(textRequest model.GeneralOpenAIRequest, adaptiveThinking, noSampling bool) *Request {
 	claudeTools := make([]Tool, 0, len(textRequest.Tools))
 
 	for _, tool := range textRequest.Tools {
@@ -117,7 +122,7 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *Request {
 			claudeRequest.MaxTokens = common.GetClaudeDefaultMaxTokens(textRequest.Model)
 		}
 
-		if IsAdaptiveThinkingModel(actualModel) {
+		if adaptiveThinking {
 			// 4.7+ 模型：使用 adaptive thinking（不支持 budget_tokens）
 			// display 设为 summarized，确保响应中包含思考内容（4.7 默认 omitted）
 			claudeRequest.Thinking = &ThinkingConfig{
@@ -157,7 +162,7 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *Request {
 
 	// Opus 4.7+ 模型不支持 temperature/top_p/top_k（API 会 400：temperature is deprecated for this model）
 	// 注意：4.6 走 adaptive 但仍接受 temperature，不要用 IsAdaptiveThinkingModel 判断
-	if IsNoSamplingModel(actualModel) {
+	if noSampling {
 		claudeRequest.Temperature = 0
 		claudeRequest.TopP = 0
 		claudeRequest.TopK = 0

@@ -22,6 +22,8 @@ import (
 	"github.com/songquanpeng/one-api/middleware"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/monitor"
+	"github.com/songquanpeng/one-api/relay/channel"
+	"github.com/songquanpeng/one-api/relay/channel/vercel"
 	relayconstant "github.com/songquanpeng/one-api/relay/constant"
 	controller "github.com/songquanpeng/one-api/relay/controller"
 	"github.com/songquanpeng/one-api/relay/model"
@@ -3394,8 +3396,8 @@ func RelayClaudeCountTokens(c *gin.Context) {
 
 	// 4. 根据渠道类型转发请求
 	switch channel.Type {
-	case common.ChannelTypeAnthropic:
-		relayAnthropicCountTokens(c, channel, bodyBytes)
+	case common.ChannelTypeAnthropic, common.ChannelTypeVercel:
+		relayAnthropicCountTokens(c, channel, bodyBytes, req.Model)
 	case common.ChannelTypeAwsClaude:
 		relayAwsCountTokens(c, channel, bodyBytes, req.Model)
 	default:
@@ -3410,13 +3412,27 @@ func RelayClaudeCountTokens(c *gin.Context) {
 }
 
 // relayAnthropicCountTokens 处理 Anthropic 原生 API 的 count_tokens 请求
-func relayAnthropicCountTokens(c *gin.Context, channel *dbmodel.Channel, requestBody []byte) {
+func relayAnthropicCountTokens(c *gin.Context, selected *dbmodel.Channel, requestBody []byte, mappedModel string) {
 	// 构建请求 URL
-	baseURL := channel.GetBaseURL()
+	baseURL := selected.GetBaseURL()
 	if baseURL == "" {
 		baseURL = "https://api.anthropic.com"
 	}
-	targetURL := baseURL + "/v1/messages/count_tokens"
+	path := "/v1/messages/count_tokens"
+	isVercel := selected.Type == common.ChannelTypeVercel
+	if isVercel {
+		baseURL = vercel.BaseURL(selected.GetBaseURL())
+		path = c.Request.URL.RequestURI()
+		var err error
+		requestBody, err = vercel.RewriteModel(requestBody)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"type": "error", "error": gin.H{
+				"type": "api_error", "message": "Failed to rewrite Vercel request model",
+			}})
+			return
+		}
+	}
+	targetURL := baseURL + path
 
 	// 创建代理请求
 	proxyReq, err := http.NewRequest("POST", targetURL, bytes.NewBuffer(requestBody))
@@ -3432,10 +3448,10 @@ func relayAnthropicCountTokens(c *gin.Context, channel *dbmodel.Channel, request
 	}
 
 	// 获取实际使用的 key
-	key := channel.Key
-	if channel.MultiKeyInfo.IsMultiKey {
+	key := selected.Key
+	if selected.MultiKeyInfo.IsMultiKey {
 		var keyIndex int
-		key, keyIndex, err = channel.GetNextAvailableKey()
+		key, keyIndex, err = selected.GetNextAvailableKey()
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"type": "error",
@@ -3446,13 +3462,20 @@ func relayAnthropicCountTokens(c *gin.Context, channel *dbmodel.Channel, request
 			})
 			return
 		}
-		logger.Infof(c.Request.Context(), "Using key index %d for count_tokens request on channel #%d", keyIndex, channel.Id)
+		logger.Infof(c.Request.Context(), "Using key index %d for count_tokens request on channel #%d", keyIndex, selected.Id)
 	}
 
 	// 设置请求头
 	proxyReq.Header.Set("Content-Type", "application/json")
-	proxyReq.Header.Set("x-api-key", key)
-	proxyReq.Header.Set("anthropic-version", "2023-06-01")
+	if isVercel {
+		cfg, _ := selected.LoadConfig()
+		meta := &util.RelayMeta{Mode: relayconstant.RelayModeClaude, ActualModelName: mappedModel, ActualAPIKey: key, Config: cfg, HeadersOverride: selected.GetHeaderOverride()}
+		vercel.SetMessagesHeaders(c, proxyReq, meta)
+		channel.ApplyHeadersOverride(proxyReq, meta)
+	} else {
+		proxyReq.Header.Set("x-api-key", key)
+		proxyReq.Header.Set("anthropic-version", "2023-06-01")
+	}
 
 	// 发送请求
 	client := &http.Client{Timeout: 30 * time.Second}

@@ -22,6 +22,7 @@ const (
 	APITypeMoonshot
 	APITypeMimo
 	APITypeTypesafe
+	APITypeVercel
 	APITypeDummy // this one is only for count, do not add any channel after this
 )
 
@@ -52,6 +53,8 @@ func ChannelType2APIType(channelType int) int {
 		apiType = APITypeMimo
 	case common.ChannelTypeTypesafe:
 		apiType = APITypeTypesafe
+	case common.ChannelTypeVercel:
+		apiType = APITypeVercel
 	case common.ChannelTypeXAI:
 		apiType = APITypeXAI
 	case common.ChannelTypeVertexAI:

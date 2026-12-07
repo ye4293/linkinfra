@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/channel/baidu"
+	"github.com/songquanpeng/one-api/relay/channel/vercel"
 )
 
 const invalidBillingTagMessage = "Billing tag may only contain letters, digits, '.', '_' and '-' (max 64 characters)."
@@ -1659,6 +1661,9 @@ type OpenAIModelsResponse struct {
 
 // buildModelsURL 根据渠道类型构建获取模型列表的URL
 func buildModelsURL(channelType int, baseURL string) string {
+	if channelType == common.ChannelTypeVercel {
+		return vercel.BaseURL(baseURL) + "/v1/models"
+	}
 	if baseURL == "" {
 		if channelType >= 0 && channelType < len(common.ChannelBaseURLs) {
 			baseURL = common.ChannelBaseURLs[channelType]
@@ -1828,6 +1833,9 @@ func fetchUpstreamModelList(channelType int, baseURL, key string) ([]string, err
 	url := buildModelsURL(channelType, baseURL)
 	headers := getAuthHeader(channelType, key)
 	models, err := fetchModelsFromURL(url, headers)
+	if channelType == common.ChannelTypeVercel && err == nil {
+		models = slices.DeleteFunc(models, func(name string) bool { return !vercel.IsMessagesModel(name) })
+	}
 	var statusErr *upstreamModelsStatusError
 	if channelType == common.ChannelTypeGemini && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
 		// 部分中转平台仅提供 OpenAI 模型列表；保留自定义代理路径前缀。

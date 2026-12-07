@@ -48,6 +48,12 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Request, meta *ut
 		// 非 Claude 模型：使用 Bearer 认证，避免 OpenRouter 等服务因 x-api-key 强制路由到 Anthropic
 		req.Header.Set("Authorization", "Bearer "+meta.APIKey)
 	}
+	SetProtocolHeaders(c, req, meta, IsThinkingModel(meta.ActualModelName) && !IsAdaptiveThinkingModel(meta.ActualModelName))
+	return nil
+}
+
+// SetProtocolHeaders 应用 Claude 协议头和配置中的模型专属请求头。
+func SetProtocolHeaders(c *gin.Context, req *http.Request, meta *util.RelayMeta, interleavedThinking bool) {
 	// 始终设置 anthropic-version，第三方服务需要该头识别 Claude 格式请求体
 	anthropicVersion := c.Request.Header.Get("anthropic-version")
 	if anthropicVersion == "" {
@@ -81,7 +87,7 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Request, meta *ut
 	}
 
 	// 为 thinking 模型添加 anthropic-beta header（4.7+ adaptive thinking 不需要此 header）
-	if IsThinkingModel(meta.ActualModelName) && !IsAdaptiveThinkingModel(meta.ActualModelName) {
+	if interleavedThinking {
 		// 如果已经有 anthropic-beta header，追加；否则设置新的
 		existingBeta := req.Header.Get("anthropic-beta")
 		if existingBeta != "" {
@@ -93,8 +99,6 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Request, meta *ut
 			req.Header.Set("anthropic-beta", "interleaved-thinking-2025-05-14")
 		}
 	}
-
-	return nil
 }
 
 func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.GeneralOpenAIRequest) (any, error) {
