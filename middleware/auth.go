@@ -20,7 +20,29 @@ const (
 	consoleCredentialNone consoleCredential = iota
 	consoleCredentialSession
 	consoleCredentialAccessToken
+	consoleCredentialPersonalAccessToken
 )
+
+const personalAccessTokenContextKey = "personal_access_token_auth"
+const personalAccessTokenPasswordTagContextKey = "personal_access_token_password_tag"
+
+func UsingPersonalAccessToken(c *gin.Context) bool {
+	return c.GetBool(personalAccessTokenContextKey)
+}
+
+// RequirePrimaryCredential 保护签发密钥和管理登录凭证的入口。
+func RequirePrimaryCredential(c *gin.Context) {
+	if UsingPersonalAccessToken(c) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"message": "Sign in to manage login credentials.",
+		})
+	}
+}
+
+func PersonalAccessTokenPasswordTag(c *gin.Context) string {
+	return c.GetString(personalAccessTokenPasswordTagContextKey)
+}
 
 // resolveConsoleUser 找出控制台请求对应的用户，状态和角色都是库里当前的值。
 //
@@ -57,6 +79,10 @@ func resolveConsoleUser(c *gin.Context) (user *model.User, credential consoleCre
 	if accessToken == "" {
 		return nil, consoleCredentialNone, nil
 	}
+	if token := strings.TrimPrefix(accessToken, "Bearer "); strings.HasPrefix(token, model.PersonalAccessTokenPrefix) {
+		user, err = model.ValidatePersonalAccessToken(token)
+		return user, consoleCredentialPersonalAccessToken, err
+	}
 	user = model.ValidateAccessToken(accessToken)
 	if user == nil || user.Username == "" {
 		return nil, consoleCredentialAccessToken, nil
@@ -86,7 +112,7 @@ func authHelper(c *gin.Context, minRole int) {
 	if user == nil {
 		message := "Not authorized for this operation, not logged in and no access token provided"
 		switch credential {
-		case consoleCredentialAccessToken:
+		case consoleCredentialAccessToken, consoleCredentialPersonalAccessToken:
 			message = "Not authorized to perform this operation, access token is invalid"
 		case consoleCredentialSession:
 			message = "Not authorized for this operation, the login session is no longer valid"
@@ -133,6 +159,8 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Set("username", user.Username)
 	c.Set("role", user.Role)
 	c.Set("id", user.Id)
+	c.Set(personalAccessTokenContextKey, credential == consoleCredentialPersonalAccessToken)
+	c.Set(personalAccessTokenPasswordTagContextKey, user.PersonalAccessTokenPasswordTag())
 	// 所属主用户的 id，主用户自己是 0（见 MainAccountOnly）。
 	c.Set(ctxKeyParentId, user.ParentId)
 	c.Next()
@@ -205,7 +233,7 @@ func TryUserAuth() func(c *gin.Context) {
 		case err != nil:
 			logger.Error(ctx, "TryUserAuth: failed to load the user: "+err.Error())
 		case user == nil:
-			if credential == consoleCredentialAccessToken {
+			if credential == consoleCredentialAccessToken || credential == consoleCredentialPersonalAccessToken {
 				logger.Info(ctx, "TryUserAuth: token provided but validation failed")
 			}
 		case !usable:

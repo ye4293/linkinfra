@@ -6,6 +6,14 @@
 
 ---
 
+## 2026-12-09
+
+### feat(auth) 支持多个个人访问密钥
+
+- 分支 `main`，类型 feat。
+- 涉及 `model/personal_access_token.go`、`model/main.go`、`controller/personal_access_token.go`、`controller/user.go`、`middleware/auth.go`、`router/api-router.go`、`router/personal_access_token_test.go` 及 linkinfra-web 的个人资料、接口代理和中文文案。
+- 个人资料支持命名、创建和单独撤销多把控制台访问密钥。旧系统令牌仍可使用，完整的新密钥仅在创建时显示。[实现计划](plans/2026-12-09-personal-access-tokens.md)
+
 ## 2026-12-08
 
 ### feat(channel) 新增 Vercel AI Gateway 渠道

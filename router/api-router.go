@@ -44,7 +44,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.POST("/github/login", middleware.CriticalRateLimit(), controller.GitHubLogin)
 		apiRouter.POST("/google/login", middleware.CriticalRateLimit(), controller.GoogleLogin)
 		apiRouter.POST("/oauth/provider-config", middleware.CriticalRateLimit(), controller.GetOAuthProviderConfig)
-		apiRouter.GET("/oauth/email/bind", middleware.CriticalRateLimit(), middleware.UserAuth(), controller.EmailBind)
+		apiRouter.GET("/oauth/email/bind", middleware.CriticalRateLimit(), middleware.UserAuth(), middleware.RequirePrimaryCredential, controller.EmailBind)
 
 		userRoute := apiRouter.Group("/user")
 		{
@@ -62,7 +62,11 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/models", controller.ListAvailableModels)
 				selfRoute.PUT("/self", controller.UpdateSelf)
 				selfRoute.DELETE("/self", mainOnly, controller.DeleteSelf)
-				selfRoute.GET("/token", controller.GenerateAccessToken)
+				selfRoute.GET("/token", middleware.RequirePrimaryCredential, controller.GenerateAccessToken)
+				personalTokens := selfRoute.Group("/personal-access-tokens", middleware.RequirePrimaryCredential)
+				personalTokens.GET("", controller.ListPersonalAccessTokens)
+				personalTokens.POST("", controller.CreatePersonalAccessToken)
+				personalTokens.DELETE("/:id", controller.RevokePersonalAccessToken)
 				selfRoute.GET("/aff", mainOnly, controller.GetAffCode)
 				selfRoute.GET("/aff/stats", mainOnly, controller.GetAffStats)
 				selfRoute.GET("/aff/records", mainOnly, controller.GetAffCommissionRecords)

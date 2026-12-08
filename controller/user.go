@@ -16,6 +16,7 @@ import (
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/middleware"
 	"github.com/songquanpeng/one-api/model"
 )
 
@@ -231,6 +232,11 @@ func GetAllUsers(c *gin.Context) {
 		})
 		return
 	}
+	if middleware.UsingPersonalAccessToken(c) {
+		for _, user := range users {
+			user.AccessToken = ""
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -277,6 +283,11 @@ func SearchUsers(c *gin.Context) {
 		})
 		return
 	}
+	if middleware.UsingPersonalAccessToken(c) {
+		for _, user := range users {
+			user.AccessToken = ""
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -314,6 +325,9 @@ func GetUser(c *gin.Context) {
 			"message": "Do not have the right to obtain information about users of the same level or higher",
 		})
 		return
+	}
+	if middleware.UsingPersonalAccessToken(c) {
+		user.AccessToken = ""
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -423,6 +437,9 @@ func GetSelf(c *gin.Context) {
 		if affCode, affErr := model.EnsureUserAffCode(user.Id); affErr == nil {
 			user.AffCode = affCode
 		}
+	}
+	if middleware.UsingPersonalAccessToken(c) {
+		user.AccessToken = ""
 	}
 	self := selfProfile{User: user}
 	if user.ParentId != 0 {
@@ -560,6 +577,12 @@ func UpdateUser(c *gin.Context) {
 	}
 	if updatedUser.Password == "$I_LOVE_U" {
 		updatedUser.Password = "" // rollback to what it should be
+	}
+	if middleware.UsingPersonalAccessToken(c) &&
+		(updatedUser.Password != "" || updatedUser.AccessToken != "" || updatedUser.Email != "" ||
+			updatedUser.GitHubId != "" || updatedUser.GoogleId != "") {
+		middleware.RequirePrimaryCredential(c)
+		return
 	}
 	// 省略或传 null 时保留已有设置；空对象清空折扣。
 	var discounts model.BillingTagDiscounts
@@ -735,6 +758,10 @@ func UpdateSelf(c *gin.Context) {
 		cleanUser.Password = ""
 	}
 	updatePassword := user.Password != ""
+	if updatePassword && middleware.UsingPersonalAccessToken(c) {
+		middleware.RequirePrimaryCredential(c)
+		return
+	}
 	update := cleanUser.Update
 	// 子用户（鉴权中间件把所属主用户的 id 放在上下文的 parent_id 里，主用户是 0）。
 	if c.GetInt("parent_id") != 0 {
