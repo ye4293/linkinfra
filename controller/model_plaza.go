@@ -356,7 +356,7 @@ func publicContextPricing(name string) *PublicContextPricing {
 		return nil
 	}
 	info := &PublicContextPricing{Tiers: p.Tiers, Read: common.GetCacheRatio(name)}
-	if common.GetConfiguredCreateCacheRatio(name) > 0 || p.Write12h != nil {
+	if strings.HasPrefix(name, "gpt-6") || strings.HasPrefix(name, "gpt-5.6-") || common.GetConfiguredCreateCacheRatio(name) > 0 || p.Write12h != nil {
 		write := common.GetCreateCacheRatio(name)
 		long := write * 2
 		if p.Write12h != nil {

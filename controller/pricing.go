@@ -14,22 +14,24 @@ import (
 
 // ModelPriceInfo 模型价格信息
 type ModelPriceInfo struct {
-	ModelDiscount          float64  `json:"model_discount"`
-	DurationPricePerMinute *float64 `json:"duration_price_per_minute,omitempty"`
-	ModelName              string   `json:"model_name"`
-	ModelRatio             float64  `json:"model_ratio"`
-	CompletionRatio        float64  `json:"completion_ratio"`
-	FixedPrice             float64  `json:"fixed_price"`
-	InputPrice             float64  `json:"input_price"`
-	OutputPrice            float64  `json:"output_price"`
-	PriceType              string   `json:"price_type"`
-	HasRatio               bool     `json:"has_ratio"`
-	CacheRatio             float64  `json:"cache_ratio"`
-	CreateCacheRatio       float64  `json:"create_cache_ratio"`
-	ImageInputRatio        float64  `json:"image_input_ratio"`
-	ImageOutputRatio       float64  `json:"image_output_ratio"`
-	AudioInputRatio        float64  `json:"audio_input_ratio"`
-	AudioOutputRatio       float64  `json:"audio_output_ratio"`
+	EffectiveCacheWriteRatio *float64               `json:"effective_cache_write_ratio,omitempty"`
+	ContextPricing           *common.ContextPricing `json:"context_pricing,omitempty"`
+	ModelDiscount            float64                `json:"model_discount"`
+	DurationPricePerMinute   *float64               `json:"duration_price_per_minute,omitempty"`
+	ModelName                string                 `json:"model_name"`
+	ModelRatio               float64                `json:"model_ratio"`
+	CompletionRatio          float64                `json:"completion_ratio"`
+	FixedPrice               float64                `json:"fixed_price"`
+	InputPrice               float64                `json:"input_price"`
+	OutputPrice              float64                `json:"output_price"`
+	PriceType                string                 `json:"price_type"`
+	HasRatio                 bool                   `json:"has_ratio"`
+	CacheRatio               float64                `json:"cache_ratio"`
+	CreateCacheRatio         float64                `json:"create_cache_ratio"`
+	ImageInputRatio          float64                `json:"image_input_ratio"`
+	ImageOutputRatio         float64                `json:"image_output_ratio"`
+	AudioInputRatio          float64                `json:"audio_input_ratio"`
+	AudioOutputRatio         float64                `json:"audio_output_ratio"`
 }
 
 // GetModelPrices 获取所有模型的价格信息
@@ -62,6 +64,14 @@ func GetModelPrices(c *gin.Context) {
 		// 按是否配置倍率过滤
 		if showNoRatio && price.HasRatio {
 			continue
+		}
+		if price.PriceType == "ratio" {
+			write := common.GetCreateCacheRatio(price.ModelName)
+			price.EffectiveCacheWriteRatio = &write
+			pricing := common.GetContextPricing(price.ModelName)
+			if len(pricing.Tiers) > 0 || pricing.Write12h != nil {
+				price.ContextPricing = &pricing
+			}
 		}
 		filteredPrices = append(filteredPrices, price)
 	}
@@ -651,4 +661,26 @@ func getUsedModelsFromChannels() map[string]bool {
 	}
 
 	return usedModels
+}
+
+func UpdateContextPricing(c *gin.Context) {
+	var change model.ContextPricingUpdate
+	if err := c.ShouldBindJSON(&change); err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	if !change.Remove {
+		_, priced := common.ModelRatio[change.ModelName]
+		_, duration := common.GetAudioDurationPrice(change.ModelName)
+		if !priced || duration || common.GetModelPrice(change.ModelName, false) != -1 {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": "Token pricing required"})
+			return
+		}
+	}
+	raw, err := model.UpdateModelContextPricing(change)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": raw})
 }

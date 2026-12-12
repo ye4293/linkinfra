@@ -184,6 +184,10 @@ func SyncOptions(frequency int) {
 }
 
 func UpdateOption(key string, value string) error {
+	if key == common.ContextPricingOption {
+		contextPricingMu.Lock()
+		defer contextPricingMu.Unlock()
+	}
 	if key == common.ModelDiscountOption {
 		modelDiscountUpdateMu.Lock()
 		defer modelDiscountUpdateMu.Unlock()

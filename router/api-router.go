@@ -121,8 +121,9 @@ func SetApiRouter(router *gin.Engine) {
 		pricingRoute := apiRouter.Group("/pricing")
 		pricingRoute.Use(middleware.AdminAuth())
 		{
-			pricingRoute.GET("/models", controller.GetModelPrices)              // 获取所有模型价格信息
-			pricingRoute.GET("/unset", controller.GetUnsetRatioModels)          // 获取未设置倍率的模型
+			pricingRoute.GET("/models", controller.GetModelPrices)     // 获取所有模型价格信息
+			pricingRoute.GET("/unset", controller.GetUnsetRatioModels) // 获取未设置倍率的模型
+			pricingRoute.PUT("/context", controller.UpdateContextPricing)
 			pricingRoute.PUT("/model", controller.UpdateModelRatio)             // 更新单个模型倍率
 			pricingRoute.PUT("/models/batch", controller.BatchUpdateModelRatio) // 批量更新模型倍率
 		}

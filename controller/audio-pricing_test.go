@@ -164,3 +164,55 @@ func TestAudioDurationPricingModelEndpoints(t *testing.T) {
 	request(UpdateModelRatio, `{"model_name":"existing","duration_price_per_minute":10}`, false)
 	assert.Equal(t, 0.01, common.GetAudioDurationPrices()["existing"])
 }
+
+func TestContextPricingEditorRoundTrip(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	old := config.OptionMap
+	config.OptionMap = map[string]string{}
+	t.Cleanup(func() { config.OptionMap = old; _ = common.LoadContextPricing("{}") })
+	save := func(body string, want bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("PUT", "/api/pricing/context", bytes.NewBufferString(body))
+		UpdateContextPricing(c)
+		var result struct {
+			Success bool
+			Data    string
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+		require.Equal(t, want, result.Success, w.Body.String())
+		if want {
+			var stored model.Option
+			require.NoError(t, db.First(&stored, &model.Option{Key: common.ContextPricingOption}).Error)
+			require.JSONEq(t, stored.Value, result.Data)
+		}
+	}
+	const initial = `{"tiers":[{"after":272000,"input":2,"output":1.5}]}`
+	const edited = `{"tiers":[{"after":100000,"input":1.25,"output":1.5},{"after":272000,"input":2,"output":1.5}],"write_12h_ratio":0}`
+	const request = `{"model_name":"gpt-6.3-astra","previous":` + initial + `,"pricing":` + edited + `}`
+	save(request, true)
+	w := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(w)
+	ctx.Request = httptest.NewRequest("GET", "/api/pricing/models?keyword=gpt-6.3-astra", nil)
+	GetModelPrices(ctx)
+	var catalog struct {
+		Data struct{ List []ModelPriceInfo }
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &catalog))
+	require.Len(t, catalog.Data.List, 1)
+	item := catalog.Data.List[0]
+	require.NotNil(t, item.ContextPricing)
+	require.Len(t, item.ContextPricing.Tiers, 2)
+	require.Equal(t, 1.25, *item.EffectiveCacheWriteRatio)
+	require.Zero(t, *item.ContextPricing.Write12h)
+	save(request, false)
+	save(`{"model_name":"gpt-6.3-astra","previous":`+edited+`,"pricing":{"tiers":[{"after":-1,"input":1,"output":1}]}}`, false)
+	info := publicContextPricing("gpt-6.3-astra")
+	require.Len(t, info.Tiers, 2)
+	require.Zero(t, *info.Write12h)
+	save(`{"model_name":"gpt-6.3-astra","previous":`+edited+`,"remove":true}`, true)
+	require.Nil(t, publicContextPricing("gpt-6.3-astra"))
+	require.NotNil(t, publicContextPricing("gemini-3.1-pro-preview"))
+}
