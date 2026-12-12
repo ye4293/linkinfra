@@ -17,18 +17,19 @@ import (
 
 // ModelPlazaItem 模型广场单个模型信息
 type ModelPlazaItem struct {
-	SourceKey                  string       `json:"source_key"`
-	ChannelID                  int          `json:"channel_id"`
-	ModelDiscount              float64      `json:"model_discount"`
-	BaseDurationPricePerMinute *float64     `json:"base_duration_price_per_minute,omitempty"`
-	ModelName                  string       `json:"model_name"`
-	Provider                   string       `json:"provider"`
-	PriceType                  string       `json:"price_type"` // "ratio" | "fixed"
-	BaseInputPrice             float64      `json:"base_input_price"`
-	BaseOutputPrice            float64      `json:"base_output_price"`
-	BaseFixedPrice             float64      `json:"base_fixed_price"`
-	ChannelDiscount            float64      `json:"channel_discount"`
-	GroupPrices                []GroupPrice `json:"group_prices"`
+	ContextPricing             *PublicContextPricing `json:"context_pricing,omitempty"`
+	SourceKey                  string                `json:"source_key"`
+	ChannelID                  int                   `json:"channel_id"`
+	ModelDiscount              float64               `json:"model_discount"`
+	BaseDurationPricePerMinute *float64              `json:"base_duration_price_per_minute,omitempty"`
+	ModelName                  string                `json:"model_name"`
+	Provider                   string                `json:"provider"`
+	PriceType                  string                `json:"price_type"` // "ratio" | "fixed"
+	BaseInputPrice             float64               `json:"base_input_price"`
+	BaseOutputPrice            float64               `json:"base_output_price"`
+	BaseFixedPrice             float64               `json:"base_fixed_price"`
+	ChannelDiscount            float64               `json:"channel_discount"`
+	GroupPrices                []GroupPrice          `json:"group_prices"`
 }
 
 // GroupPrice 某个等级对应的折后价格
@@ -167,6 +168,9 @@ func GetModelPlaza(c *gin.Context) {
 		}
 		if hasPriceConfig {
 			item.BaseDurationPricePerMinute = price.DurationPricePerMinute
+			if pt == "ratio" {
+				item.ContextPricing = publicContextPricing(modelName)
+			}
 		}
 
 		// 统计供应商（不受筛选影响）
@@ -337,4 +341,28 @@ func buildPriceMap() map[string]*ModelPriceInfo {
 		result[price.ModelName] = &price
 	}
 	return result
+}
+
+type PublicContextPricing struct {
+	Tiers    []common.ContextTier `json:"tiers"`
+	Read     float64              `json:"read"`
+	Write    *float64             `json:"write,omitempty"`
+	Write12h *float64             `json:"write_12h,omitempty"`
+}
+
+func publicContextPricing(name string) *PublicContextPricing {
+	p := common.GetContextPricing(name)
+	if len(p.Tiers) == 0 && p.Write12h == nil {
+		return nil
+	}
+	info := &PublicContextPricing{Tiers: p.Tiers, Read: common.GetCacheRatio(name)}
+	if common.GetConfiguredCreateCacheRatio(name) > 0 || p.Write12h != nil {
+		write := common.GetCreateCacheRatio(name)
+		long := write * 2
+		if p.Write12h != nil {
+			long = *p.Write12h
+		}
+		info.Write, info.Write12h = &write, &long
+	}
+	return info
 }

@@ -81,6 +81,8 @@ func InitOptionMap() {
 	config.OptionMap["AudioOutputRatio"] = common.AudioOutputRatio2JSONString()
 	config.OptionMap["ImageInputRatio"] = common.ImageInputRatio2JSONString()
 	config.OptionMap["ImageOutputRatio"] = common.ImageOutputRatio2JSONString()
+	config.OptionMap[common.ContextPricingOption] = common.DefaultContextPricing()
+	_ = common.LoadContextPricing(config.OptionMap[common.ContextPricingOption])
 	config.OptionMap["CacheRatio"] = common.CacheRatio2JSONString()
 	config.OptionMap["CreateCacheRatio"] = common.CreateCacheRatio2JSONString()
 	config.OptionMap["PerCallPricing"] = common.ModelPrice2JSONString()
@@ -220,6 +222,11 @@ func updateOption(key string, value string) error {
 			return err
 		}
 	}
+	if key == common.ContextPricingOption {
+		if _, err := common.ParseContextPricing(value); err != nil {
+			return err
+		}
+	}
 	// Save to database first
 	option := Option{
 		Key: key,
@@ -255,6 +262,11 @@ func updateOptionMap(key string, value string) (err error) {
 	// 旧数据库中的 false 不能重新开放无邮箱注册。
 	if key == "EmailVerificationEnabled" {
 		value = "true"
+	}
+	if key == common.ContextPricingOption {
+		if err := common.LoadContextPricing(value); err != nil {
+			return err
+		}
 	}
 	config.OptionMap[key] = value
 	if strings.HasSuffix(key, "Enabled") {

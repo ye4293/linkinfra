@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+
 	"net/http"
 	"strings"
 
@@ -155,11 +155,8 @@ func getPromptTokens(textRequest *relaymodel.GeneralOpenAIRequest, relayMode int
 }
 
 func getPreConsumedQuota(textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio float64) int64 {
-	preConsumedTokens := config.PreConsumedQuota + int64(promptTokens)
-	if textRequest.MaxTokens != 0 {
-		preConsumedTokens += int64(textRequest.MaxTokens)
-	}
-	return int64(float64(preConsumedTokens) * ratio)
+	preConsumedTokens := float64(config.PreConsumedQuota) + float64(max(0, promptTokens)) + float64(max(0, textRequest.MaxTokens))
+	return boundedQuota(preConsumedTokens * ratio)
 }
 
 func preConsumeQuota(ctx context.Context, textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio float64, meta *util.RelayMeta) (int64, *relaymodel.ErrorWithStatusCode) {
@@ -178,7 +175,7 @@ func preConsumeQuota(ctx context.Context, textRequest *relaymodel.GeneralOpenAIR
 		preConsumedQuota = int64(modelPrice * 500000 * groupRatio)
 	} else {
 		// 使用基于token的倍率计费
-		preConsumedQuota = getPreConsumedQuota(textRequest, promptTokens, ratio)
+		preConsumedQuota = getPreConsumedQuota(textRequest, promptTokens, ratio*common.GetContextPricing(billingModelName).Tier(promptTokens).Input)
 	}
 
 	userQuota, err := model.CacheGetUserQuota(ctx, meta.UserId)
@@ -253,7 +250,7 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 	promptTokens := usage.PromptTokens
 	completionTokens := usage.CompletionTokens
 	cachedTokens := usage.PromptTokensDetails.CachedTokens
-	cacheWriteTokens := usage.PromptTokensDetails.CacheWriteTokens
+	var charge textCharge
 
 	billingModelName := meta.BillingModelName()
 	if billingModelName == "" {
@@ -261,7 +258,6 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 	}
 	// 预先获取计费参数，避免后续重复调用
 	modelPrice := common.GetModelPrice(billingModelName, false)
-	completionRatio := common.GetCompletionRatio(billingModelName)
 	// groupRatio 此处已是"融合后的组合折扣" = 等级折扣 × 渠道折扣 × 计费标签折扣
 	// 直接从 meta 取三个分量，用于日志/账单分项展示（比用除法反推更稳定）。
 	tierRatio := common.GetGroupRatio(meta.Group)
@@ -271,31 +267,16 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 		logContent = fmt.Sprintf("模型固定价格 %.2f$，等级折扣 %.2f，渠道折扣 %.2f，计费标签折扣 %.2f", modelPrice, tierRatio, meta.ChannelDiscount, meta.BillingTagDiscount)
 	} else {
 		// 使用基于token的倍率计费
-		if cachedTokens > 0 || cacheWriteTokens > 0 {
-			// 有缓存命中：从输入 token 中扣除缓存部分，缓存按 cacheRatio 折扣计费
-			cacheRatio := common.GetCacheRatio(billingModelName)
-			nonCachedPromptTokens := promptTokens - cachedTokens - cacheWriteTokens
-			if nonCachedPromptTokens < 0 {
-				nonCachedPromptTokens = 0
-			}
-			inputQuota := float64(nonCachedPromptTokens) * modelRatio * groupRatio
-			cacheQuota := float64(cachedTokens) * modelRatio * cacheRatio * groupRatio
-			cacheWriteQuota := float64(cacheWriteTokens) * modelRatio * common.GetCreateCacheRatio(billingModelName) * groupRatio
-			outputQuota := float64(completionTokens) * modelRatio * completionRatio * groupRatio
-			quota = int64(math.Ceil(inputQuota + cacheQuota + cacheWriteQuota + outputQuota))
+		if usage.Gemini != nil {
+			var cost GeminiTokenCost
+			quota, cost = CalculateGeminiQuotaByRatio(usage.Gemini, billingModelName, groupRatio)
+			charge = cost.charge
 		} else {
-			quota = int64(math.Ceil((float64(promptTokens) + float64(completionTokens)*completionRatio) * ratio))
+			d := usage.PromptTokensDetails
+			charge = priceText(billingModelName, modelRatio, promptTokens, cachedTokens, max(d.CacheWriteTokens, d.CacheCreationInputTokens), d.CacheWriteTokensDetails)
+			quota = charge.quota(promptTokens, completionTokens, groupRatio, true)
 		}
-		if ratio != 0 && quota <= 0 {
-			quota = 1
-		}
-		totalTokens := promptTokens + completionTokens
-		if totalTokens == 0 {
-			// in this case, must be some error happened
-			// we cannot just return, because we may have to return the pre-consumed quota
-			quota = 0
-		}
-		logContent = fmt.Sprintf("模型倍率 %.2f，等级折扣 %.2f，渠道折扣 %.2f，计费标签折扣 %.2f，补全倍率 %.2f", modelRatio, tierRatio, meta.ChannelDiscount, meta.BillingTagDiscount, completionRatio)
+		logContent = fmt.Sprintf("模型倍率 %.2f，等级折扣 %.2f，渠道折扣 %.2f，计费标签折扣 %.2f，补全倍率 %.2f", charge.input, tierRatio, meta.ChannelDiscount, meta.BillingTagDiscount, charge.output)
 	}
 
 	quotaDelta := quota - preConsumedQuota
@@ -333,17 +314,7 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 			billingDetails["model_price"] = modelPrice
 		} else {
 			billingDetails["billing_type"] = "token"
-			billingDetails["model_ratio"] = modelRatio
-			billingDetails["completion_ratio"] = completionRatio
-		}
-		// 追加缓存 token 信息
-		if cachedTokens > 0 {
-			billingDetails["cached_tokens"] = cachedTokens
-			billingDetails["cache_ratio"] = common.GetCacheRatio(billingModelName)
-		}
-		if cacheWriteTokens > 0 {
-			billingDetails["cache_write_tokens"] = cacheWriteTokens
-			billingDetails["create_cache_ratio"] = common.GetCreateCacheRatio(billingModelName)
+			charge.logFields(billingDetails)
 		}
 		otherInfo = appendBillingDetails(ctx, otherInfo, billingDetails)
 		// 把重试历史（如有）也拼进 other，供管理员展开查看

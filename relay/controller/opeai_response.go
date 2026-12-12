@@ -86,7 +86,7 @@ func RelayOpenaiResponseNative(c *gin.Context) *model.ErrorWithStatusCode {
 	ratio := modelRatio * groupRatio
 
 	// 简单估算：每次请求预扣费
-	preConsumedQuota, prePromptTokens, err := CalculateClaudeQuotaFromRequest(originRequestBody, modelName, ratio)
+	preConsumedQuota, prePromptTokens, err := CalculateOpenaiResponseQuotaFromRequest(originRequestBody, modelName, ratio)
 	if err != nil {
 		return openai.ErrorWrapper(err, "failed_to_calculate_pre_consumed_quota", http.StatusInternalServerError)
 	}
@@ -136,7 +136,10 @@ func RelayOpenaiResponseNative(c *gin.Context) *model.ErrorWithStatusCode {
 		return openaiErr
 	}
 
-	actualQuota, _ := CalculateResponseQuotaFromUsageMetadata(usageMetadata, modelName, groupRatio)
+	if usageMetadata == nil {
+		usageMetadata = &openai.ResponseUsage{}
+	}
+	actualQuota, cost := CalculateResponseQuotaFromUsageMetadata(usageMetadata, modelName, groupRatio)
 
 	// 记录消费日志
 	duration := time.Since(startTime).Seconds()
@@ -144,7 +147,6 @@ func RelayOpenaiResponseNative(c *gin.Context) *model.ErrorWithStatusCode {
 	promptTokens := usageMetadata.InputTokens
 	completionTokens := usageMetadata.OutputTokens
 	totalTokens := usageMetadata.TotalTokens
-	//cachedTokens := usageMetadata.CacheCreationInputTokens + usageMetadata.CacheReadInputTokens
 
 	// 计算首字延迟：优先使用总请求开始时间（包含重试），否则使用 meta 中的时间
 	var firstWordLatency float64
@@ -160,13 +162,13 @@ func RelayOpenaiResponseNative(c *gin.Context) *model.ErrorWithStatusCode {
 	}
 
 	ctx = dbmodel.WithRankingUsage(ctx, meta.BillingModelName(), meta.Config.Provider, int64(promptTokens)+int64(completionTokens))
-	go recordOpenaiResponseConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, 0, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, modelRatio)
+	go recordOpenaiResponseConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, cost.CacheTokens, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost.charge)
 
 	return nil
 }
 
 // recordOpenaiResponseConsumption 记录 OpenAI Response API 消费日志
-func recordOpenaiResponseConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *openai.ResponseUsage, firstWordLatency float64, groupRatio float64, modelRatio float64) {
+func recordOpenaiResponseConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *openai.ResponseUsage, firstWordLatency float64, groupRatio float64, charge textCharge) {
 	err := dbmodel.PostConsumeTokenQuota(tokenId, quota)
 	if err != nil {
 		logger.Error(ctx,
@@ -189,6 +191,10 @@ func recordOpenaiResponseConsumption(ctx context.Context, userId, channelId, tok
 
 	// 提取用量详情并格式化为统一格式
 	usageDetails := extractOpenaiReseponseNativeUsageDetails(usageMetadata)
+	if usageDetails != nil {
+		usageDetails.CacheWriteTokens = charge.written
+		usageDetails.CacheTokens = charge.cached
+	}
 	// 提取渠道历史信息 (adminInfo)
 	adminInfo := extractAdminInfoFromContext(c)
 	// 构建 other 字段，包含 adminInfo 和 usageDetails
@@ -201,25 +207,16 @@ func recordOpenaiResponseConsumption(ctx context.Context, userId, channelId, tok
 	}
 	// 追加计费详情
 	billingDetails := map[string]interface{}{
-		"billing_type":     "token",
-		"model_ratio":      modelRatio,
-		"completion_ratio": common.GetCompletionRatio(modelName),
-		"group_ratio":      groupRatio,
+		"billing_type": "token",
+		"group_ratio":  groupRatio,
 	}
+	charge.logFields(billingDetails)
 	billingDetails = enrichBillingDetailsFromContext(c, billingDetails)
-	if usageMetadata != nil && usageMetadata.InputTokensDetails != nil && usageMetadata.InputTokensDetails.CachedTokens > 0 {
-		billingDetails["cached_tokens"] = usageMetadata.InputTokensDetails.CachedTokens
-		billingDetails["cache_ratio"] = common.GetCacheRatio(modelName)
-	}
-	if usageMetadata != nil && usageMetadata.InputTokensDetails != nil && usageMetadata.InputTokensDetails.CacheWriteTokens > 0 {
-		billingDetails["cache_write_tokens"] = usageMetadata.InputTokensDetails.CacheWriteTokens
-		billingDetails["create_cache_ratio"] = common.GetCreateCacheRatio(modelName)
-	}
 	other = appendBillingDetails(ctx, other, billingDetails)
 	other = util.AppendRetryHistoryOther(c, other, duration)
 
 	dbmodel.RecordConsumeLogWithOtherAndRequestID(ctx, userId, channelId, promptTokens, completionTokens, modelName,
-		tokenName, quota, logContent, duration, title, referer, isStream, firstWordLatency, other, c.GetHeader("X-Request-ID"), 0, c.GetString("x_response_id"))
+		tokenName, quota, logContent, duration, title, referer, isStream, firstWordLatency, other, c.GetHeader("X-Request-ID"), cachedTokens, c.GetString("x_response_id"))
 }
 
 // buildClaudeOtherInfoWithUsageDetails 构建包含 adminInfo 和 Claude usageDetails 的 otherInfo 字符串
@@ -272,119 +269,45 @@ func extractOpenaiReseponseNativeUsageDetails(usageMetadata *openai.ResponseUsag
 }
 
 func CalculateOpenaiResponseQuotaFromRequest(requestBody []byte, modelName string, ratio float64) (int64, int, error) {
-	return 0, 0, nil
-}
-
-// ClaudeTokenCost Claude API 的费用明细（使用动态倍率计算）
-type OpenaiResponseTokenCost struct {
-	CacheWriteTokens int
-	// 输入部分 token 数量
-	InputTextTokens int // 输入文字 token 数量
-	// 输出部分 token 数量
-	OutputTextTokens int // 输出文字 token 数量
-	// 缓存相关 token 数量
-	CacheTokens     int // 缓存token 数量（总计）
-	ReasoningTokens int // 推理token 数量
-	TotalTokens     int // 总 token 数量
-	ModelName       string
-}
-
-// CalculateOpenaiResponseQuotaByRatio 使用动态倍率计算 Openai Response API 的配额消耗
-//
-// ==================== 计费原理说明 ====================
-//
-// 【背景】
-// 通过前端配置的倍率动态计算，支持灵活配置新模型价格。
-//
-// 【倍率定义规则】（在前端"价格设置"页面配置）
-//
-//   - ModelRatio（模型基础价格倍率）= 官方输入价格($/1M tokens) / 2
-//     例如: Claude 3.5 Sonnet 输入 $3/1M → ModelRatio = 3 / 2 = 1.5
-//
-//   - CompletionRatio（输出token价格倍率）= 官方输出价格 / 官方输入价格
-//     例如: Claude 3.5 Sonnet 输出 $15, 输入 $3 → CompletionRatio = 15 / 3 = 5
-//
-// 【缓存计费规则】
-//   - 5分钟缓存创建：输入价格 × 1.25
-//   - 1小时缓存创建：输入价格 × 2.0
-//   - 缓存读取：输入价格 × 0.1
-//
-// 【配额计算公式】
-//   - 输入配额 = inputTokens × ModelRatio
-//   - 输出配额 = outputTokens × ModelRatio × CompletionRatio
-//   - 5分钟缓存创建配额 = cache5mTokens × ModelRatio × 1.25
-//   - 1小时缓存创建配额 = cache1hTokens × ModelRatio × 2.0
-//   - 缓存读取配额 = cacheReadTokens × ModelRatio × 0.1
-//
-// 【最终配额】
-//
-//	总配额 = (各部分之和) / 1000000 × 2 × groupRatio × QuotaPerUnit
-func CalculateOpenaiResponseQuotaByRatio(usageMetadata *openai.ResponseUsage, modelName string, groupRatio float64) (int64, OpenaiResponseTokenCost) {
-	cost := OpenaiResponseTokenCost{
-		ModelName: modelName,
+	pricing := common.GetContextPricing(modelName)
+	if len(pricing.Tiers) == 0 {
+		return 0, 0, nil
 	}
+	var request struct {
+		Input        json.RawMessage `json:"input"`
+		Instructions string          `json:"instructions"`
+		Tools        json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(requestBody, &request); err != nil {
+		return 0, 0, err
+	}
+	// 流式和非流式都只做余额预检，结算使用上游实际用量。
+	tokens := openai.CountTokenText(string(request.Input)+request.Instructions+string(request.Tools), "gpt-4o")
+	return boundedQuota(float64(tokens) * ratio * pricing.Tier(tokens).Input * (config.QuotaPerUnit / 500000)), tokens, nil
+}
 
-	if usageMetadata == nil {
+type OpenaiResponseTokenCost struct {
+	InputTextTokens, OutputTextTokens, CacheTokens, CacheWriteTokens, CacheWrite12hTokens, ReasoningTokens, TotalTokens int
+	ModelName                                                                                                           string
+	charge                                                                                                              textCharge
+}
+
+func CalculateOpenaiResponseQuotaByRatio(u *openai.ResponseUsage, name string, groupRatio float64) (int64, OpenaiResponseTokenCost) {
+	cost := OpenaiResponseTokenCost{ModelName: name}
+	if u == nil {
 		return 0, cost
 	}
-
-	// 提取 token 数量
-	cost.InputTextTokens = usageMetadata.InputTokens
-	cost.OutputTextTokens = usageMetadata.OutputTokens
-	cost.TotalTokens = usageMetadata.TotalTokens
-
-	// 创建缓存和推理缓存
-	if usageMetadata.InputTokensDetails != nil {
-		cost.CacheTokens = usageMetadata.InputTokensDetails.CachedTokens
-		cost.CacheWriteTokens = usageMetadata.InputTokensDetails.CacheWriteTokens
+	d := u.InputTokensDetails
+	if d == nil {
+		d = &openai.InputTokensDetails{}
 	}
-	if usageMetadata.OutputTokensDetails != nil {
-		cost.ReasoningTokens = usageMetadata.OutputTokensDetails.ReasoningTokens
+	cost.InputTextTokens, cost.OutputTextTokens, cost.TotalTokens = u.InputTokens, u.OutputTokens, u.TotalTokens
+	if u.OutputTokensDetails != nil {
+		cost.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
 	}
-
-	// ========== 获取各类型的倍率 ==========
-	modelRatio := common.GetModelRatio(modelName)
-	completionRatio := common.GetCompletionRatio(modelName)
-	cacheRatio := common.GetCacheRatio(modelName)
-	createCacheRatio := common.GetCreateCacheRatio(modelName)
-
-	// 打印倍率信息
-	logger.SysLog(fmt.Sprintf("[openairesponse计费] 模型: %s, 倍率配置: ModelRatio=%.4f, CompletionRatio=%.4f, CacheRatio=%.4f",
-		modelName, modelRatio, completionRatio, cacheRatio))
-
-	// 打印 token 数量
-	logger.SysLog(fmt.Sprintf("[openairesponse计费] Token数量: 输入=%d, 输出=%d, 输入缓存=%d, 推理缓存=%d, 总计=%d",
-		cost.InputTextTokens, cost.OutputTextTokens,
-		cost.CacheTokens, cost.ReasoningTokens,
-		cost.TotalTokens))
-
-	// ========== 计算各部分的等效 ratio tokens ==========
-	// 真正的输入 token = 总输入 token - 缓存 token
-	realInputTokens := cost.InputTextTokens - cost.CacheTokens - cost.CacheWriteTokens
-	if realInputTokens < 0 {
-		realInputTokens = 0
-	}
-
-	// 输入部分（非缓存）：tokens × modelRatio
-	inputTextQuota := float64(realInputTokens) * modelRatio
-
-	// 缓存部分：cacheTokens × modelRatio × cacheRatio
-	cacheQuota := float64(cost.CacheTokens) * modelRatio * cacheRatio
-	cacheWriteQuota := float64(cost.CacheWriteTokens) * modelRatio * createCacheRatio
-
-	// 输出部分：tokens × modelRatio × completionRatio
-	outputTextQuota := float64(cost.OutputTextTokens) * modelRatio * completionRatio
-
-	// 图片部分计费
-	imageGenerationCallQuota := float64(0)
-
-	// websearchtoolcall计费
-	webSearchToolCallQuota := float64(0)
-
-	// 计算最终配额
-	quota := int64((inputTextQuota + cacheQuota + cacheWriteQuota + outputTextQuota + imageGenerationCallQuota + webSearchToolCallQuota) / 1000000 * 2 * groupRatio * config.QuotaPerUnit)
-
-	return quota, cost
+	cost.charge = priceText(name, common.GetModelRatio(name), u.InputTokens, d.CachedTokens, max(d.CacheWriteTokens, d.CacheCreationInputTokens), d.CacheWriteTokensDetails)
+	cost.CacheTokens, cost.CacheWriteTokens, cost.CacheWrite12hTokens = cost.charge.cached, cost.charge.written, cost.charge.long
+	return cost.charge.quota(u.InputTokens, u.OutputTokens, groupRatio, false), cost
 }
 
 // CalculateResponseQuotaFromUsageMetadata 根据 UsageMetadata 计算配额

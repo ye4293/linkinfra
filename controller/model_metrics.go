@@ -329,6 +329,9 @@ func computeModelPricing(modelName string, channelIDs ...int) *ModelPlazaItem {
 	}
 	if hasPriceConfig {
 		item.BaseDurationPricePerMinute = price.DurationPricePerMinute
+		if pt == "ratio" {
+			item.ContextPricing = publicContextPricing(modelName)
+		}
 	}
 	return item
 }

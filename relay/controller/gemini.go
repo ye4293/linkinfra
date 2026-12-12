@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -387,7 +388,10 @@ func RelayGeminiNative(c *gin.Context) *model.ErrorWithStatusCode {
 		return openaiErr
 	}
 
-	actualQuota, _ := CalculateGeminiQuotaFromUsageMetadata(usageMetadata, modelName, groupRatio)
+	if usageMetadata == nil {
+		usageMetadata = &gemini.UsageMetadata{}
+	}
+	actualQuota, cost := CalculateGeminiQuotaFromUsageMetadata(usageMetadata, modelName, groupRatio)
 
 	//logger.Infof(ctx, "Gemini actual quota: %d, total tokens: %d", actualQuota, usage.TotalTokens)
 	// 记录消费日志
@@ -412,12 +416,12 @@ func RelayGeminiNative(c *gin.Context) *model.ErrorWithStatusCode {
 	}
 
 	ctx = dbmodel.WithRankingUsage(ctx, meta.BillingModelName(), meta.Config.Provider, int64(promptTokens)+int64(completionTokens))
-	go recordGeminiConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, cachedTokens, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, modelRatio)
+	go recordGeminiConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, cachedTokens, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost.charge)
 	return nil
 }
 
 // recordGeminiConsumption 记录 Gemini 消费日志
-func recordGeminiConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *gemini.UsageMetadata, firstWordLatency float64, groupRatio float64, modelRatio float64) {
+func recordGeminiConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *gemini.UsageMetadata, firstWordLatency float64, groupRatio float64, charge textCharge) {
 	err := dbmodel.PostConsumeTokenQuota(tokenId, quota)
 	if err != nil {
 		logger.Error(ctx,
@@ -450,16 +454,11 @@ func recordGeminiConsumption(ctx context.Context, userId, channelId, tokenId int
 	}
 	// 追加计费详情
 	billingDetails := map[string]interface{}{
-		"billing_type":     "token",
-		"model_ratio":      modelRatio,
-		"completion_ratio": common.GetCompletionRatio(modelName),
-		"group_ratio":      groupRatio,
+		"billing_type": "token",
+		"group_ratio":  groupRatio,
 	}
+	charge.logFields(billingDetails)
 	billingDetails = enrichBillingDetailsFromContext(c, billingDetails)
-	if cachedTokens > 0 {
-		billingDetails["cached_tokens"] = cachedTokens
-		billingDetails["cache_ratio"] = common.GetCacheRatio(modelName)
-	}
 	other = appendBillingDetails(ctx, other, billingDetails)
 	other = util.AppendRetryHistoryOther(c, other, duration)
 
@@ -551,7 +550,7 @@ func CalculateGeminiQuotaFromRequest(requestBody []byte, modelName string, ratio
 	// 计算预消费配额 (tokens * ratio / 1000000 * 2 * QuotaPerUnit)
 	// ratio 是基于每 100万 tokens 的价格/2，需要除以 1000000 再乘以 2 还原
 	// 预消费按 30% 估算，避免预扣太多
-	quota := int64(float64(estimatedTokens) * ratio * 0.3 / 1000000 * 2 * config.QuotaPerUnit)
+	quota := boundedQuota(float64(estimatedTokens) * ratio * common.GetContextPricing(modelName).Tier(estimatedTokens).Input * .3 * (config.QuotaPerUnit / 500000))
 
 	return quota, estimatedTokens, nil
 }
@@ -563,6 +562,7 @@ func CalculateGeminiQuotaFromRequest(requestBody []byte, modelName string, ratio
 
 // GeminiTokenCost 表示 Gemini API 的费用明细（使用动态倍率计算）
 type GeminiTokenCost struct {
+	charge textCharge
 	// 输入部分 token 数量
 	InputTextTokens  int // 输入文字 token 数量
 	InputImageTokens int // 输入图片 token 数量
@@ -577,55 +577,29 @@ type GeminiTokenCost struct {
 	ModelName         string
 }
 
-// CalculateGeminiQuotaByRatio 使用动态倍率计算 Gemini API 的配额消耗
-//
-// ==================== 计费原理说明 ====================
-//
-// 【背景】
-// 之前的计费方式是硬编码各模型的价格，新增模型需要修改代码。
-// 新方案通过前端配置的倍率动态计算，支持灵活配置新模型价格。
-//
-// 【倍率定义规则】（在前端"价格设置"页面配置）
-//
-//   - ModelRatio（模型基础价格倍率）= 官方输入价格($/1M tokens) / 2
-//     例如: Gemini 2.5 Flash 输入 $0.30/1M → ModelRatio = 0.30 / 2 = 0.15
-//
-//   - CompletionRatio（输出token价格倍率）= 官方输出价格 / 官方输入价格
-//     例如: Gemini 2.5 Flash 输出 $2.50, 输入 $0.30 → CompletionRatio = 2.50 / 0.30 ≈ 8.33
-//
-//   - ImageInputRatio（图片输入倍率）= 图片输入价格 / 文字输入价格
-//     如果模型图片输入价格与文字相同，则设为 1.0
-//
-//   - ImageOutputRatio（图片输出倍率）= 图片输出价格 / 文字输入价格
-//     注意：这是相对于"输入"的倍率，不是相对于"输出文字"的倍率
-//     例如: 图片输出 $6/1M, 文字输入 $0.10/1M → ImageOutputRatio = 60
-//
-//   - AudioInputRatio / AudioOutputRatio 同理
-//
-// 【配额计算公式】
-//   - 输入文字配额 = (inputTextTokens - cachedTokens) × ModelRatio
-//   - 缓存读取配额 = cachedTokens × ModelRatio × CacheRatio
-//   - 输入图片配额 = inputImageTokens × ModelRatio × ImageInputRatio
-//   - 输入音频配额 = inputAudioTokens × ModelRatio × AudioInputRatio
-//   - 输出文字配额 = outputTextTokens × ModelRatio × CompletionRatio
-//   - 输出图片配额 = outputImageTokens × ModelRatio × ImageOutputRatio
-//     ⚠️ 注意：输出图片不乘 CompletionRatio，因为 ImageOutputRatio 已经是相对于输入的完整倍率
-//   - 输出音频配额 = outputAudioTokens × ModelRatio × AudioOutputRatio（同上）
-//   - 思考配额 = thinkingTokens × ModelRatio × CompletionRatio
-//
-// 【最终配额】
-//
-//	总配额 = (各部分之和) / 1000000 × 2 × groupRatio × QuotaPerUnit
-//	- 除以 1000000：因为倍率是基于每百万 token 的价格
-//	- 乘以 2：因为 ModelRatio = 官方价格 / 2，需要还原真实价格
-//	- groupRatio：用户分组的价格倍率
-//	- QuotaPerUnit：系统配额单位（如 500000 表示 $1 = 500000 配额）
-//
-// 【计算示例】Gemini 2.5 Flash, 1000输入+500输出, groupRatio=1.0, QuotaPerUnit=500000
-//
-//	输入配额 = 1000 × 0.15 = 150
-//	输出配额 = 500 × 0.15 × 8.33 = 624.75
-//	总配额 = (150 + 624.75) / 1000000 × 2 × 1.0 × 500000 ≈ 775
+func geminiModalities(details []gemini.TokenDetails, total int) (text, image, audio int) {
+	left := math.MaxInt
+	if total > 0 {
+		left = total
+	}
+	for _, d := range details {
+		n := min(max(0, d.TokenCount), left)
+		left -= n
+		switch d.Modality {
+		case "IMAGE":
+			image += n
+		case "AUDIO":
+			audio += n
+		default:
+			text += n
+		}
+	}
+	if total > 0 {
+		text += left
+	}
+	return
+}
+
 func CalculateGeminiQuotaByRatio(usageMetadata *gemini.UsageMetadata, modelName string, groupRatio float64) (int64, GeminiTokenCost) {
 	cost := GeminiTokenCost{
 		ModelName: modelName,
@@ -635,96 +609,27 @@ func CalculateGeminiQuotaByRatio(usageMetadata *gemini.UsageMetadata, modelName 
 		return 0, cost
 	}
 
-	// 从 UsageMetadata 中提取各类型 token 数量
-	cost.CachedTokens = usageMetadata.CachedContentTokenCount
-	cost.TotalTokens = usageMetadata.TotalTokenCount
-	cost.ThinkingTokens = usageMetadata.ThoughtsTokenCount
-
-	// 解析输入 token 详情 (PromptTokensDetails)
-	for _, detail := range usageMetadata.PromptTokensDetails {
-		switch detail.Modality {
-		case "TEXT":
-			cost.InputTextTokens = detail.TokenCount
-		case "IMAGE":
-			cost.InputImageTokens = detail.TokenCount
-		case "AUDIO":
-			cost.InputAudioTokens = detail.TokenCount
-		}
-	}
-
-	// 如果没有详细信息，则所有输入都算作文字
-	if cost.InputTextTokens == 0 && cost.InputImageTokens == 0 && cost.InputAudioTokens == 0 {
-		cost.InputTextTokens = usageMetadata.PromptTokenCount
-	}
-
-	// 解析输出 token 详情 (CandidatesTokensDetails)
-	for _, detail := range usageMetadata.CandidatesTokensDetails {
-		switch detail.Modality {
-		case "TEXT":
-			cost.OutputTextTokens = detail.TokenCount
-		case "IMAGE":
-			cost.OutputImageTokens = detail.TokenCount
-		case "AUDIO":
-			cost.OutputAudioTokens = detail.TokenCount
-		}
-	}
-
-	// 如果没有详细信息，计算输出文字 = candidatesTokenCount - 输出图片 - 输出音频
-	if cost.OutputTextTokens == 0 && cost.OutputImageTokens == 0 && cost.OutputAudioTokens == 0 {
-		cost.OutputTextTokens = usageMetadata.CandidatesTokenCount
-	} else if cost.OutputTextTokens == 0 {
-		// 有图片或音频输出，但没有文字输出的详情
-		cost.OutputTextTokens = usageMetadata.CandidatesTokenCount - cost.OutputImageTokens - cost.OutputAudioTokens
-		if cost.OutputTextTokens < 0 {
-			cost.OutputTextTokens = 0
-		}
-	}
-
-	// ========== 获取各类型的倍率 ==========
-	modelRatio := common.GetModelRatio(modelName)
-	imageInputRatio := common.GetImageInputRatio(modelName)
-	audioInputRatio := common.GetAudioInputRatio(modelName)
-	completionRatio := common.GetCompletionRatio(modelName)
-	imageOutputRatio := common.GetImageOutputRatio(modelName)
-	audioOutputRatio := common.GetAudioOutputRatio(modelName)
-	cacheRatio := common.GetCacheRatio(modelName)
-
-	// ========== 计算各部分的等效 ratio tokens ==========
-	// 输入部分：cachedTokens 是 promptTokenCount 的子集，需从输入文字中扣除
-	nonCachedInputTextTokens := cost.InputTextTokens - cost.CachedTokens
-	if nonCachedInputTextTokens < 0 {
-		nonCachedInputTextTokens = 0
-	}
-	inputTextQuota := float64(nonCachedInputTextTokens) * modelRatio
-	// 缓存读取部分：按 cacheRatio 折扣计费
-	cacheQuota := float64(cost.CachedTokens) * modelRatio * cacheRatio
-	inputImageQuota := float64(cost.InputImageTokens) * modelRatio * imageInputRatio
-	inputAudioQuota := float64(cost.InputAudioTokens) * modelRatio * audioInputRatio
-
-	// 输出文字部分：tokens × modelRatio × completionRatio
-	outputTextQuota := float64(cost.OutputTextTokens) * modelRatio * completionRatio
-
-	// 输出图片/音频部分：tokens × modelRatio × 对应OutputRatio
-	// ImageOutputRatio/AudioOutputRatio 已经是相对于输入文字的倍率，不需要再乘 completionRatio
-	outputImageQuota := float64(cost.OutputImageTokens) * modelRatio * imageOutputRatio
-	outputAudioQuota := float64(cost.OutputAudioTokens) * modelRatio * audioOutputRatio
-
-	// 思考 token：与输出文字相同的倍率
-	thinkingQuota := float64(cost.ThinkingTokens) * modelRatio * completionRatio
-
-	if cost.CachedTokens > 0 {
-		logger.SysLog(fmt.Sprintf("[Gemini计费] 模型: %s, 缓存Token: %d, 非缓存输入Token: %d, CacheRatio=%.4f, 缓存配额=%.2f, 输入配额=%.2f",
-			modelName, cost.CachedTokens, nonCachedInputTextTokens, cacheRatio, cacheQuota, inputTextQuota))
-	}
-
-	// ========== 计算最终配额 ==========
-	// 公式: 总RatioTokens / 1000000 × 2 × groupRatio × QuotaPerUnit
-	// 乘以 2 是因为 ModelRatio = 官方价格 / 2，需要还原真实价格
-	totalRatioTokens := inputTextQuota + cacheQuota + inputImageQuota + inputAudioQuota +
-		outputTextQuota + outputImageQuota + outputAudioQuota + thinkingQuota
-
-	quota := int64(totalRatioTokens / 1000000 * 2 * groupRatio * config.QuotaPerUnit)
-
+	u := usageMetadata
+	cost.TotalTokens = u.TotalTokenCount
+	cost.ThinkingTokens = max(0, u.ThoughtsTokenCount)
+	cost.InputTextTokens, cost.InputImageTokens, cost.InputAudioTokens = geminiModalities(u.PromptTokensDetails, u.PromptTokenCount)
+	cost.OutputTextTokens, cost.OutputImageTokens, cost.OutputAudioTokens = geminiModalities(u.CandidatesTokensDetails, u.CandidatesTokenCount)
+	total := cost.InputTextTokens + cost.InputImageTokens + cost.InputAudioTokens
+	cost.CachedTokens = min(total, max(0, u.CachedContentTokenCount))
+	cost.charge = priceText(modelName, common.GetModelRatio(modelName), total, cost.CachedTokens, 0, nil)
+	p := cost.charge
+	// 缓存明细按模态扣减。没有明细时按文字、图片、音频依次分配，确保每个 token 只计一次。
+	_, ci, ca := geminiModalities(u.CacheTokensDetails, cost.CachedTokens)
+	ci = min(ci, cost.InputImageTokens, cost.CachedTokens)
+	ca = min(ca, cost.InputAudioTokens, cost.CachedTokens-ci)
+	ct := min(cost.InputTextTokens, cost.CachedTokens-ci-ca)
+	ci += min(cost.InputImageTokens-ci, cost.CachedTokens-ci-ca-ct)
+	ca = cost.CachedTokens - ci - ct
+	weighted := func(n, cached int) float64 { return float64(n-cached) + float64(cached)*p.read }
+	input := weighted(cost.InputTextTokens, ct) + weighted(cost.InputImageTokens, ci)*common.GetImageInputRatio(modelName) + weighted(cost.InputAudioTokens, ca)*common.GetAudioInputRatio(modelName)
+	output := (float64(cost.OutputTextTokens)+float64(cost.ThinkingTokens))*p.output +
+		(float64(cost.OutputImageTokens)*common.GetImageOutputRatio(modelName)+float64(cost.OutputAudioTokens)*common.GetAudioOutputRatio(modelName))*p.tier.Output/p.tier.Input
+	quota := boundedQuota((input + output) * p.input * groupRatio * (config.QuotaPerUnit / 500000))
 	return quota, cost
 }
 

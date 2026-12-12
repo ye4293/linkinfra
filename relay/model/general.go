@@ -27,44 +27,47 @@ type WebSearchOptions struct {
 }
 
 type GeneralOpenAIRequest struct {
-	Messages            []Message         `json:"messages,omitempty"`
-	Model               string            `json:"model,omitempty"`
-	FrequencyPenalty    float64           `json:"frequency_penalty,omitempty"`
-	MaxTokens           int               `json:"max_tokens,omitempty"`
-	MaxInputTokens      int               `json:"max_input_tokens,omitempty"`
-	N                   int               `json:"n,omitempty"`
-	PresencePenalty     float64           `json:"presence_penalty,omitempty"`
-	ResponseFormat      *ResponseFormat   `json:"response_format,omitempty"`
-	Seed                float64           `json:"seed,omitempty"`
-	Stream              bool              `json:"stream,omitempty"`
-	StreamOptions       *StreamOptions    `json:"stream_options,omitempty"`     // 新增字段
-	SearchParameters    *SearchParameters `json:"search_parameters,omitempty"`  // 搜索参数
-	WebSearchOptions    *WebSearchOptions `json:"web_search_options,omitempty"` // Web搜索选项
-	Temperature         float64           `json:"temperature,omitempty"`
-	TopP                float64           `json:"top_p,omitempty"`
-	TopK                int               `json:"top_k,omitempty"`
-	Tools               []Tool            `json:"tools,omitempty"`
-	ToolChoice          any               `json:"tool_choice,omitempty"`
-	FunctionCall        any               `json:"function_call,omitempty"`
-	Functions           any               `json:"functions,omitempty"`
-	User                string            `json:"user,omitempty"`
-	Prompt              any               `json:"prompt,omitempty"`
-	Input               any               `json:"input,omitempty"`
-	EncodingFormat      string            `json:"encoding_format,omitempty"`
-	Dimensions          int               `json:"dimensions,omitempty"`
-	Instruction         string            `json:"instruction,omitempty"`
-	Size                string            `json:"size,omitempty"`
-	Stop                any               `json:"stop,omitempty"`
-	AspectRatio         string            `json:"aspect_ratio,omitempty"`
-	NumOutputs          int               `json:"num_outputs,omitempty"`
-	OutputFormat        string            `json:"output_format,omitempty"`
-	OutputQuality       int               `json:"output_quality,omitempty"`
-	Modalities          []string          `json:"modalities,omitempty"`
-	Audio               *AudioConfig      `json:"audio,omitempty"`
-	ReasoningEffort     string            `json:"reasoning_effort,omitempty"`
-	MaxCompletionTokens int               `json:"max_completion_tokens,omitempty"`
-	ThinkingTokens      int               `json:"thinking_token,omitempty"`
-	ReasoningContent    string            `json:"reasoning_content,omitempty"`
+	PromptCacheOptions   map[string]any    `json:"prompt_cache_options,omitempty"`
+	PromptCacheKey       string            `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention string            `json:"prompt_cache_retention,omitempty"`
+	Messages             []Message         `json:"messages,omitempty"`
+	Model                string            `json:"model,omitempty"`
+	FrequencyPenalty     float64           `json:"frequency_penalty,omitempty"`
+	MaxTokens            int               `json:"max_tokens,omitempty"`
+	MaxInputTokens       int               `json:"max_input_tokens,omitempty"`
+	N                    int               `json:"n,omitempty"`
+	PresencePenalty      float64           `json:"presence_penalty,omitempty"`
+	ResponseFormat       *ResponseFormat   `json:"response_format,omitempty"`
+	Seed                 float64           `json:"seed,omitempty"`
+	Stream               bool              `json:"stream,omitempty"`
+	StreamOptions        *StreamOptions    `json:"stream_options,omitempty"`     // 新增字段
+	SearchParameters     *SearchParameters `json:"search_parameters,omitempty"`  // 搜索参数
+	WebSearchOptions     *WebSearchOptions `json:"web_search_options,omitempty"` // Web搜索选项
+	Temperature          float64           `json:"temperature,omitempty"`
+	TopP                 float64           `json:"top_p,omitempty"`
+	TopK                 int               `json:"top_k,omitempty"`
+	Tools                []Tool            `json:"tools,omitempty"`
+	ToolChoice           any               `json:"tool_choice,omitempty"`
+	FunctionCall         any               `json:"function_call,omitempty"`
+	Functions            any               `json:"functions,omitempty"`
+	User                 string            `json:"user,omitempty"`
+	Prompt               any               `json:"prompt,omitempty"`
+	Input                any               `json:"input,omitempty"`
+	EncodingFormat       string            `json:"encoding_format,omitempty"`
+	Dimensions           int               `json:"dimensions,omitempty"`
+	Instruction          string            `json:"instruction,omitempty"`
+	Size                 string            `json:"size,omitempty"`
+	Stop                 any               `json:"stop,omitempty"`
+	AspectRatio          string            `json:"aspect_ratio,omitempty"`
+	NumOutputs           int               `json:"num_outputs,omitempty"`
+	OutputFormat         string            `json:"output_format,omitempty"`
+	OutputQuality        int               `json:"output_quality,omitempty"`
+	Modalities           []string          `json:"modalities,omitempty"`
+	Audio                *AudioConfig      `json:"audio,omitempty"`
+	ReasoningEffort      string            `json:"reasoning_effort,omitempty"`
+	MaxCompletionTokens  int               `json:"max_completion_tokens,omitempty"`
+	ThinkingTokens       int               `json:"thinking_token,omitempty"`
+	ReasoningContent     string            `json:"reasoning_content,omitempty"`
 	// Thinking preserves MiMo's thinking configuration (for example {"type":"disabled"}).
 	Thinking any `json:"thinking,omitempty"`
 	// EnableThinking 控制 Qwen3 / DeepSeek 等思考模型是否开启思维链。

@@ -374,8 +374,10 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *util.Rel
 	// Vertex AI 返回的响应格式与 Gemini 相同
 	if meta.IsStream {
 		var responseText string
-		err, responseText = gemini.StreamHandler(c, resp, modelName)
-		usage = openai.ResponseText2Usage(responseText, modelName, meta.PromptTokens)
+		err, responseText, usage = gemini.StreamHandler(c, resp, modelName)
+		if usage == nil && err == nil {
+			usage = openai.ResponseText2Usage(responseText, modelName, meta.PromptTokens)
+		}
 	} else {
 		err, usage = gemini.Handler(c, resp, meta.PromptTokens, modelName)
 	}

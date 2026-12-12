@@ -243,6 +243,7 @@ var DefaultCreateCacheRatio map[string]float64
 var ModelPrice map[string]float64
 
 func init() {
+	initStandardRates()
 	DefaultModelRatio = make(map[string]float64)
 	for k, v := range ModelRatio {
 		DefaultModelRatio[k] = v
@@ -586,7 +587,7 @@ func AddNewMissingCacheRatio(oldRatio string) string {
 }
 
 // GetCacheRatio 获取缓存token倍率
-// 如果找到了缓存倍率就直接使用，如果没找到就默认使用文字补全的倍率（CompletionRatio）
+// 未配置缓存读取价格时，按普通输入计费。
 func GetCacheRatio(name string) float64 {
 	if ratio, ok := CacheRatio[name]; ok {
 		return ratio
@@ -594,8 +595,7 @@ func GetCacheRatio(name string) float64 {
 	if ratio, ok := DefaultCacheRatio[name]; ok {
 		return ratio
 	}
-	// 没有配置缓存倍率的模型，默认使用补全倍率
-	return GetCompletionRatio(name)
+	return 1
 }
 
 func GetCompletionRatio(name string) float64 {

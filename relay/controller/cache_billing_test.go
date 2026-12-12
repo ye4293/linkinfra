@@ -1,12 +1,22 @@
 package controller
 
 import (
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/relay/channel/anthropic"
+	"github.com/songquanpeng/one-api/relay/channel/gemini"
 	"github.com/songquanpeng/one-api/relay/channel/openai"
+	relaymodel "github.com/songquanpeng/one-api/relay/model"
+	"github.com/songquanpeng/one-api/relay/util"
 )
 
 func TestOpenAIResponseCacheReadAndWriteBilling(t *testing.T) {
@@ -92,5 +102,120 @@ func restoreRatio(values map[string]float64, key string, value float64, existed 
 		values[key] = value
 	} else {
 		delete(values, key)
+	}
+}
+
+func TestOpenAIContextCachePricing(t *testing.T) {
+	const name = "tier-test"
+	if err := common.LoadContextPricing(`{"tier-test":{"tiers":[{"after":272000,"input":2,"output":1.5},{"after":500000,"input":3,"output":2}]}}`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		common.LoadContextPricing("{}")
+		delete(common.ModelRatio, name)
+		delete(common.CompletionRatio, name)
+		delete(common.CacheRatio, name)
+		delete(common.CreateCacheRatio, name)
+	})
+	common.ModelRatio[name] = 5
+	common.CompletionRatio[name] = 5
+	common.CacheRatio[name] = 0.1
+	common.CreateCacheRatio[name] = 1.25
+	var u openai.ResponseUsage
+	if err := json.Unmarshal([]byte(`{"input_tokens":12000,"output_tokens":100,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,"cache_creation_input_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		tokens int
+		want   int64
+	}{
+		{12000, 78250}, {272000, 1378250}, {272001, 2755260}, {500001, 7552265},
+	} {
+		u.InputTokens = tc.tokens
+		got, cost := CalculateOpenaiResponseQuotaByRatio(&u, name, 1)
+		if got != tc.want || cost.CacheWrite12hTokens != 4000 || cost.CacheWriteTokens != 7000 {
+			t.Errorf("%d: got %d, want %d, cost %+v", tc.tokens, got, tc.want, cost)
+		}
+	}
+	if err := common.LoadContextPricing(`{"tier-test":{"tiers":[{"after":272000,"input":2,"output":1.5}],"write_12h_ratio":0}}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"null", `{"tier-test":{"tiers":[{"after":0,"input":2,"output":1}]}}`, `{"tier-test":{"write_12h_ratio":-1}}`, `{"tier-test":{"tiers":[{"after":10,"input":2,"output":1},{"after":10,"input":2,"output":1}]}}`} {
+		if common.LoadContextPricing(bad) == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	u.InputTokens = 12000
+	if got, _ := CalculateOpenaiResponseQuotaByRatio(&u, name, .5); got != 14125 {
+		t.Fatalf("zero 12h rate and discount: %d", got)
+	}
+	var chat relaymodel.Usage
+	if err := json.Unmarshal([]byte(`{"prompt_tokens":12000,"prompt_tokens_details":{"cached_tokens":4000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}}`), &chat); err != nil {
+		t.Fatal(err)
+	}
+	d := chat.PromptTokensDetails
+	charge := priceText(name, 5, chat.PromptTokens, d.CachedTokens, d.CacheWriteTokens, d.CacheWriteTokensDetails)
+	if got := charge.quota(chat.PromptTokens, 100, .5, true); got != 14125 {
+		t.Fatalf("chat split: %d", got)
+	}
+	if got := charge.quota(math.MaxInt, math.MaxInt, 1, true); got != math.MaxInt32 {
+		t.Fatalf("overflow: %d", got)
+	}
+}
+
+func TestProviderContextThresholds(t *testing.T) {
+	if err := common.LoadContextPricing(common.DefaultContextPricing()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = common.LoadContextPricing("{}") })
+	u := &relaymodel.GeminiUsageMetadata{PromptTokenCount: 200000, CachedContentTokenCount: 100000, CandidatesTokenCount: 80, ThoughtsTokenCount: 20}
+	for _, tc := range []struct {
+		name           string
+		standard, long int64
+	}{
+		{"gemini-3.1-pro-preview", 110600, 220902},
+		{"gemini-2.5-pro", 69250, 138251},
+		{"gemini-3-flash-preview", 27650, 27650},
+		{"gemini-4-carbon", 211000, 211002},
+	} {
+		u.PromptTokenCount = 200000
+		if got, _ := CalculateGeminiQuotaByRatio(u, tc.name, 1); got != tc.standard {
+			t.Errorf("%s standard=%d want %d", tc.name, got, tc.standard)
+		}
+		u.PromptTokenCount++
+		if got, _ := CalculateGeminiQuotaByRatio(u, tc.name, 1); got != tc.long {
+			t.Errorf("%s long=%d want %d", tc.name, got, tc.long)
+		}
+	}
+	audio := &relaymodel.GeminiUsageMetadata{PromptTokenCount: 2000, CachedContentTokenCount: 1000, PromptTokensDetails: []relaymodel.GeminiTokenDetails{{Modality: "AUDIO", TokenCount: 1000}}, CacheTokensDetails: []relaymodel.GeminiTokenDetails{{Modality: "AUDIO", TokenCount: 1000}}}
+	if got, _ := CalculateGeminiQuotaByRatio(audio, "gemini-3-flash-preview", 1); got != 300 {
+		t.Errorf("cached audio: got %d", got)
+	}
+	for _, tc := range []struct {
+		n    int
+		want int64
+	}{{272000, 1078000}, {272001, 2146008}} {
+		usage := &openai.ResponseUsage{InputTokens: tc.n, OutputTokens: 1000, InputTokensDetails: &openai.InputTokensDetails{CachedTokens: 10000, CacheWriteTokens: 3000, CacheWriteTokensDetails: &relaymodel.CacheWriteDetails{TTL30m: 2000, TTL12h: 1000}}}
+		// 普通 259000 × 8 + 读取 10000 × 0.4 + 写入 2000 × 10 + 1000 × 20，再加输出 1000 × 40。
+		got, _ := CalculateOpenaiResponseQuotaByRatio(usage, "gpt-6.3-astra", 1)
+		if got != tc.want {
+			t.Errorf("gpt-6.3-astra %d: got %d want %d", tc.n, got, tc.want)
+		}
+	}
+}
+
+type geminiBillingRecorder struct{ *httptest.ResponseRecorder }
+
+func (geminiBillingRecorder) CloseNotify() <-chan bool { return nil }
+
+func TestGeminiStreamRetainsUpstreamBilling(t *testing.T) {
+	rec := geminiBillingRecorder{httptest.NewRecorder()}
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	const event = `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":200001,"cachedContentTokenCount":100000,"thoughtsTokenCount":20,"candidatesTokenCount":80,"totalTokenCount":200101}}`
+	resp := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(event + "\n\n"))}
+	usage, err := (&gemini.Adaptor{}).DoResponse(c, resp, &util.RelayMeta{IsStream: true, ActualModelName: "gemini-3.1-pro-preview", PromptTokens: 2})
+	if err != nil || usage == nil || usage.Gemini == nil || usage.PromptTokens != 200001 || usage.CompletionTokens != 100 || usage.PromptTokensDetails.CachedTokens != 100000 || !strings.Contains(rec.Body.String(), `"cached_tokens":100000`) {
+		t.Fatalf("usage=%+v err=%v body=%s", usage, err, rec.Body.String())
 	}
 }

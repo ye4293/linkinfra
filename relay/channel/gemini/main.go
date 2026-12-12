@@ -603,19 +603,35 @@ type ChatResponse struct {
 	ResponseId     string             `json:"responseId,omitempty"`
 }
 
-type UsageMetadata struct {
-	PromptTokenCount        int            `json:"promptTokenCount"`
-	CandidatesTokenCount    int            `json:"candidatesTokenCount"`
-	TotalTokenCount         int            `json:"totalTokenCount"`
-	ThoughtsTokenCount      int            `json:"thoughtsTokenCount,omitempty"`
-	ToolUsePromptTokenCount int            `json:"toolUsePromptTokenCount,omitempty"`
-	CachedContentTokenCount int            `json:"cachedContentTokenCount,omitempty"`
-	PromptTokensDetails     []TokenDetails `json:"promptTokensDetails,omitempty"`
-	CandidatesTokensDetails []TokenDetails `json:"candidatesTokensDetails,omitempty"`
-}
-type TokenDetails struct {
-	Modality   string `json:"modality"`
-	TokenCount int    `json:"tokenCount"`
+type UsageMetadata = model.GeminiUsageMetadata
+type TokenDetails = model.GeminiTokenDetails
+
+func chatUsage(u *UsageMetadata) *model.Usage {
+	usage := &model.Usage{Gemini: u, PromptTokens: u.PromptTokenCount, CompletionTokens: u.CandidatesTokenCount + u.ThoughtsTokenCount, TotalTokens: u.TotalTokenCount}
+	if usage.TotalTokens == 0 {
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	}
+	usage.PromptTokensDetails.CachedTokens = u.CachedContentTokenCount
+	usage.CompletionTokensDetails.ReasoningTokens = u.ThoughtsTokenCount
+	for _, d := range u.PromptTokensDetails {
+		switch d.Modality {
+		case "TEXT":
+			usage.PromptTokensDetails.TextTokens = d.TokenCount
+		case "IMAGE":
+			usage.PromptTokensDetails.ImageTokens = d.TokenCount
+		case "AUDIO":
+			usage.PromptTokensDetails.AudioTokens = d.TokenCount
+		}
+	}
+	for _, d := range u.CandidatesTokensDetails {
+		switch d.Modality {
+		case "IMAGE":
+			usage.CompletionTokensDetails.ImageTokens = d.TokenCount
+		case "AUDIO":
+			usage.CompletionTokensDetails.AudioTokens = d.TokenCount
+		}
+	}
+	return usage
 }
 
 func (g *ChatResponse) GetResponseText() string {
@@ -882,7 +898,7 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *ChatResponse, modelName str
 	}
 }
 
-func StreamHandler(c *gin.Context, resp *http.Response, modelName string) (*model.ErrorWithStatusCode, string) {
+func StreamHandler(c *gin.Context, resp *http.Response, modelName string) (*model.ErrorWithStatusCode, string, *model.Usage) {
 	responseText := ""
 
 	// 获取请求开始时间用于计算首字延迟
@@ -1008,43 +1024,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, modelName string) (*mode
 
 				// 然后发送带有 usage 信息的最后一个 chunk（choices 为空）
 				if lastUsageMetadata != nil {
-					// 构建符合 OpenAI 格式的 usage 信息
-					completionTokens := lastUsageMetadata.CandidatesTokenCount
-					// 如果有推理 token，添加到 completion_tokens 中
-					if lastUsageMetadata.ThoughtsTokenCount > 0 {
-						completionTokens += lastUsageMetadata.ThoughtsTokenCount
-					}
-
-					usage := &model.Usage{
-						PromptTokens:     lastUsageMetadata.PromptTokenCount,
-						CompletionTokens: completionTokens,
-						TotalTokens:      lastUsageMetadata.TotalTokenCount, // 保持原始 total 值不变
-					}
-
-					// 如果有推理 token，添加详细信息
-					if lastUsageMetadata.ThoughtsTokenCount > 0 {
-						usage.CompletionTokensDetails.ReasoningTokens = lastUsageMetadata.ThoughtsTokenCount
-					}
-
-					for _, detail := range lastUsageMetadata.PromptTokensDetails {
-						switch detail.Modality {
-						case "TEXT":
-							usage.PromptTokensDetails.TextTokens = detail.TokenCount
-						case "IMAGE":
-							usage.PromptTokensDetails.ImageTokens = detail.TokenCount
-						case "AUDIO":
-							usage.PromptTokensDetails.AudioTokens = detail.TokenCount
-						}
-					}
-					for _, detail := range lastUsageMetadata.CandidatesTokensDetails {
-						switch detail.Modality {
-						case "IMAGE":
-							usage.CompletionTokensDetails.ImageTokens = detail.TokenCount
-						case "AUDIO":
-							usage.CompletionTokensDetails.AudioTokens = detail.TokenCount
-						}
-					}
-
+					usage := chatUsage(lastUsageMetadata)
 					finalResponse := &openai.ChatCompletionsStreamResponse{
 						Id:      response.Id,
 						Object:  "chat.completion.chunk",
@@ -1073,7 +1053,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, modelName string) (*mode
 	})
 	err := resp.Body.Close()
 	if err != nil {
-		return openai.ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError), ""
+		return openai.ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError), "", nil
 	}
 
 	// 计算首字延迟并存储到 context 中
@@ -1085,7 +1065,10 @@ func StreamHandler(c *gin.Context, resp *http.Response, modelName string) (*mode
 		logger.Info(c.Request.Context(), "Gemini: No first word time recorded")
 	}
 
-	return nil, responseText
+	if lastUsageMetadata != nil && (lastUsageMetadata.PromptTokenCount > 0 || lastUsageMetadata.CandidatesTokenCount > 0 || lastUsageMetadata.ThoughtsTokenCount > 0) {
+		return nil, responseText, chatUsage(lastUsageMetadata)
+	}
+	return nil, responseText, nil
 }
 
 func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName string) (*model.ErrorWithStatusCode, *model.Usage) {
@@ -1133,50 +1116,12 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 		c.Set("x_response_id", geminiResponse.ResponseId)
 	}
 
-	// 计算 completion tokens
-	baseCompletionTokens := openai.CountTokenText(geminiResponse.GetActualContent(), modelName)
-	completionTokens := baseCompletionTokens
-
-	// 如果有 usage metadata，使用官方数据并处理推理 token
-	if geminiResponse.UsageMetadata != nil {
-		baseCompletionTokens = geminiResponse.UsageMetadata.CandidatesTokenCount
-		completionTokens = baseCompletionTokens
-		// 如果有推理 token，添加到 completion_tokens 中
-		if geminiResponse.UsageMetadata.ThoughtsTokenCount > 0 {
-			completionTokens += geminiResponse.UsageMetadata.ThoughtsTokenCount
-		}
-		promptTokens = geminiResponse.UsageMetadata.PromptTokenCount
-	}
-
-	usage := model.Usage{
-		PromptTokens:     promptTokens,
-		CompletionTokens: completionTokens,
-		TotalTokens:      promptTokens + completionTokens, // 使用包含推理token的completionTokens
-	}
-
-	// 如果有 usage metadata，处理详细信息
-	if geminiResponse.UsageMetadata != nil {
-		if geminiResponse.UsageMetadata.ThoughtsTokenCount > 0 {
-			usage.CompletionTokensDetails.ReasoningTokens = geminiResponse.UsageMetadata.ThoughtsTokenCount
-		}
-		for _, detail := range geminiResponse.UsageMetadata.PromptTokensDetails {
-			switch detail.Modality {
-			case "TEXT":
-				usage.PromptTokensDetails.TextTokens = detail.TokenCount
-			case "IMAGE":
-				usage.PromptTokensDetails.ImageTokens = detail.TokenCount
-			case "AUDIO":
-				usage.PromptTokensDetails.AudioTokens = detail.TokenCount
-			}
-		}
-		for _, detail := range geminiResponse.UsageMetadata.CandidatesTokensDetails {
-			switch detail.Modality {
-			case "IMAGE":
-				usage.CompletionTokensDetails.ImageTokens = detail.TokenCount
-			case "AUDIO":
-				usage.CompletionTokensDetails.AudioTokens = detail.TokenCount
-			}
-		}
+	var usage model.Usage
+	if u := geminiResponse.UsageMetadata; u != nil {
+		usage = *chatUsage(u)
+	} else {
+		output := openai.CountTokenText(geminiResponse.GetActualContent(), modelName)
+		usage = model.Usage{PromptTokens: promptTokens, CompletionTokens: output, TotalTokens: promptTokens + output}
 	}
 	fullTextResponse.Usage = usage
 	jsonResponse, err := json.Marshal(fullTextResponse)
