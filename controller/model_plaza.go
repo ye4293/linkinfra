@@ -347,6 +347,7 @@ type PublicContextPricing struct {
 	Tiers    []common.ContextTier `json:"tiers"`
 	Read     float64              `json:"read"`
 	Write    *float64             `json:"write,omitempty"`
+	Write1h  *float64             `json:"write_1h,omitempty"`
 	Write12h *float64             `json:"write_12h,omitempty"`
 }
 
@@ -356,7 +357,13 @@ func publicContextPricing(name string) *PublicContextPricing {
 		return nil
 	}
 	info := &PublicContextPricing{Tiers: p.Tiers, Read: common.GetCacheRatio(name)}
-	if strings.HasPrefix(name, "gpt-6") || strings.HasPrefix(name, "gpt-5.6-") || common.GetConfiguredCreateCacheRatio(name) > 0 || p.Write12h != nil {
+	if strings.HasPrefix(name, "claude-") {
+		write := common.GetCreateCacheRatio(name)
+		long := write * 1.6
+		info.Write, info.Write1h = &write, &long
+	} else if strings.HasPrefix(name, "qwen") || strings.HasPrefix(name, "gemini-") {
+		return info
+	} else if strings.HasPrefix(name, "gpt-6") || strings.HasPrefix(name, "gpt-5.6-") || common.GetConfiguredCreateCacheRatio(name) > 0 || p.Write12h != nil {
 		write := common.GetCreateCacheRatio(name)
 		long := write * 2
 		if p.Write12h != nil {

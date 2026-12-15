@@ -219,3 +219,50 @@ func TestGeminiStreamRetainsUpstreamBilling(t *testing.T) {
 		t.Fatalf("usage=%+v err=%v body=%s", usage, err, rec.Body.String())
 	}
 }
+
+func TestHaikuContextCacheBoundary(t *testing.T) {
+	if err := common.LoadContextPricing(common.DefaultContextPricing()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = common.LoadContextPricing("{}") })
+	const name = "claude-haiku-5-5"
+	u := &anthropic.Usage{InputTokens: 97000, OutputTokens: 1000, CacheReadInputTokens: 1000, CacheCreationInputTokens: 2000, CacheCreation: &anthropic.CacheCreation{Ephemeral1hInputTokens: 1000}}
+	q, c := CalculateClaudeQuotaByRatio(u, name, 1)
+	// 97000 + 5000 + 100 + 1250 + 2000 = 105350, at 0.05 quota per token.
+	if q != 5267 || c.charge.tier.After != 0 || c.TotalTokens != 101000 || c.CacheCreation5mTokens != 1000 {
+		t.Fatalf("at threshold: %d %+v", q, c)
+	}
+	u.CacheReadInputTokens++
+	u.CacheCreation.Ephemeral5mInputTokens = 1000
+	q, c = CalculateClaudeQuotaByRatio(u, name, .8)
+	if q != 21070 || c.charge.tier.After != 100000 || c.TotalTokens != 101001 {
+		t.Fatalf("above threshold: %d %+v", q, c)
+	}
+	u.CacheCreation = nil
+	u.CacheCreationInputTokens = 0
+	u.ClaudeCacheCreation1hTokens = 1000
+	u.ClaudeCacheCreation5mTokens = 1000
+	if actual, _ := CalculateClaudeQuotaByRatio(u, name, .8); actual != q {
+		t.Fatalf("flat cache fields: %d", actual)
+	}
+}
+
+func TestQwenInternationalContextRates(t *testing.T) {
+	if err := common.LoadContextPricing(common.DefaultContextPricing()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = common.LoadContextPricing("{}") })
+	for _, tt := range []struct {
+		name    string
+		tokens  int
+		in, out float64
+	}{
+		{"qwen3.7-flash", 32000, .03, .13}, {"qwen3.7-flash", 32001, .1, .4}, {"qwen3.7-flash", 256000, .1, .4}, {"qwen3.7-flash", 256001, .2, .8},
+		{"qwen3.7-plus", 256000, .4, 1.6}, {"qwen3.7-plus", 256001, 1.2, 4.8}, {"qwen3.7-plus-2026-05-26", 256001, 1.2, 4.8},
+	} {
+		p := priceText(tt.name, common.GetModelRatio(tt.name), tt.tokens, 100, 0, nil)
+		if math.Abs(2*p.input-tt.in) > 1e-9 || math.Abs(2*p.input*p.output-tt.out) > 1e-9 || math.Abs(2*p.input*p.read-tt.in*.2) > 1e-9 {
+			t.Errorf("%+v: %+v", tt, p)
+		}
+	}
+}

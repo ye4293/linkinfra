@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
+
 	"github.com/songquanpeng/one-api/common/logger"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/cache"
@@ -150,7 +151,7 @@ func RelayClaudeNative(c *gin.Context) *model.ErrorWithStatusCode {
 		usageMetadata = &anthropic.Usage{}
 	}
 
-	actualQuota, _ := CalculateClaudeQuotaFromUsageMetadata(usageMetadata, modelName, groupRatio)
+	actualQuota, cost := CalculateClaudeQuotaFromUsageMetadata(usageMetadata, modelName, groupRatio)
 
 	// 记录消费日志
 	duration := time.Since(startTime).Seconds()
@@ -174,13 +175,13 @@ func RelayClaudeNative(c *gin.Context) *model.ErrorWithStatusCode {
 	}
 
 	ctx = dbmodel.WithRankingUsage(ctx, meta.BillingModelName(), meta.Config.Provider, claudeRankingTokens(usageMetadata))
-	go recordClaudeConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, 0, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, modelRatio)
+	go recordClaudeConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, 0, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost)
 
 	return nil
 }
 
 // recordClaudeConsumption 记录 Claude 消费日志
-func recordClaudeConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *anthropic.Usage, firstWordLatency float64, groupRatio float64, modelRatio float64) {
+func recordClaudeConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *anthropic.Usage, firstWordLatency float64, groupRatio float64, cost ClaudeTokenCost) {
 	err := dbmodel.PostConsumeTokenQuota(tokenId, quota)
 	if err != nil {
 		logger.Error(ctx, "error consuming token remain quota: "+err.Error())
@@ -201,6 +202,9 @@ func recordClaudeConsumption(ctx context.Context, userId, channelId, tokenId int
 
 	// 提取用量详情并格式化为统一格式
 	usageDetails := extractClaudeNativeUsageDetails(usageMetadata)
+	usageDetails.ClaudeCacheCreation5mTokens = cost.CacheCreation5mTokens
+	usageDetails.ClaudeCacheCreation1hTokens = cost.CacheCreation1hTokens
+	usageDetails.CacheCreationInputTokens = cost.charge.written
 	// 提取渠道历史信息 (adminInfo)
 	adminInfo := extractAdminInfoFromContext(c)
 	// 构建 other 字段，包含 adminInfo 和 usageDetails
@@ -212,29 +216,19 @@ func recordClaudeConsumption(ctx context.Context, userId, channelId, tokenId int
 		other = appendModelMappingInfo(other, originModel, mappedModel)
 	}
 	// 追加计费详情
-	billingDetails := map[string]interface{}{
-		"billing_type":     "token",
-		"model_ratio":      modelRatio,
-		"completion_ratio": common.GetCompletionRatio(modelName),
-		"group_ratio":      groupRatio,
+	p := cost.charge
+	billingDetails := map[string]any{"billing_type": "token", "model_ratio": p.input, "completion_ratio": p.output, "group_ratio": groupRatio}
+	if p.tier.After > 0 {
+		billingDetails["context_tier"] = p.tier
 	}
-	// 追加 Claude 缓存倍率（按 token 实际是否出现条件写入，避免污染无缓存的日志）
-	// token 数仍以 usageDetails 为准，这里只暴露倍率常量供前端拼计费公式使用。
-	if usageMetadata != nil {
-		if usageMetadata.CacheCreation != nil {
-			if usageMetadata.CacheCreation.Ephemeral5mInputTokens > 0 {
-				billingDetails["claude_cache_5m_ratio"] = common.GetCreateCacheRatio(modelName)
-			}
-			if usageMetadata.CacheCreation.Ephemeral1hInputTokens > 0 {
-				billingDetails["claude_cache_1h_ratio"] = common.GetCreateCacheRatio(modelName) * (claudeCache1hRatio / claudeCache5mRatio)
-			}
-		} else if usageMetadata.CacheCreationInputTokens > 0 {
-			// 没有细粒度信息时，CalculateClaudeQuotaByRatio 会把全部创建计入 5m 档
-			billingDetails["claude_cache_5m_ratio"] = common.GetCreateCacheRatio(modelName)
-		}
-		if usageMetadata.CacheReadInputTokens > 0 {
-			billingDetails["claude_cache_read_ratio"] = common.GetCacheRatio(modelName)
-		}
+	if cost.CacheCreation5mTokens > 0 {
+		billingDetails["claude_cache_5m_ratio"] = p.write
+	}
+	if cost.CacheCreation1hTokens > 0 {
+		billingDetails["claude_cache_1h_ratio"] = p.longWrite
+	}
+	if cost.CacheReadTokens > 0 {
+		billingDetails["claude_cache_read_ratio"] = p.read
 	}
 	billingDetails = enrichBillingDetailsFromContext(c, billingDetails)
 	other = appendBillingDetails(ctx, other, billingDetails)
@@ -304,6 +298,7 @@ func CalculateClaudeQuotaFromRequest(requestBody []byte, modelName string, ratio
 
 // ClaudeTokenCost Claude API 的费用明细（使用动态倍率计算）
 type ClaudeTokenCost struct {
+	charge textCharge
 	// 输入部分 token 数量
 	InputTextTokens int // 输入文字 token 数量
 	// 输出部分 token 数量
@@ -355,81 +350,33 @@ func CalculateClaudeQuotaByRatio(usageMetadata *anthropic.Usage, modelName strin
 		return 0, cost
 	}
 
-	// 提取 token 数量
-	cost.InputTextTokens = usageMetadata.InputTokens
-	cost.OutputTextTokens = usageMetadata.OutputTokens
-	cost.CacheReadTokens = usageMetadata.CacheReadInputTokens
-
-	// 提取缓存创建详情（5分钟和1小时）
-	if usageMetadata.CacheCreation != nil {
-		cost.CacheCreation5mTokens = usageMetadata.CacheCreation.Ephemeral5mInputTokens
-		cost.CacheCreation1hTokens = usageMetadata.CacheCreation.Ephemeral1hInputTokens
-	} else if usageMetadata.CacheCreationInputTokens > 0 {
-		// 没有详细信息，默认全部算作5分钟缓存
-		cost.CacheCreation5mTokens = usageMetadata.CacheCreationInputTokens
+	// Anthropic 的 input_tokens 不含缓存。明细和汇总重叠，未标明时长的部分按 5 分钟处理。
+	u := usageMetadata
+	cost.InputTextTokens = max(0, u.InputTokens)
+	cost.OutputTextTokens = max(0, u.OutputTokens)
+	cost.CacheReadTokens = max(0, u.CacheReadInputTokens)
+	short, long := max(0, u.ClaudeCacheCreation5mTokens), max(0, u.ClaudeCacheCreation1hTokens)
+	if d := u.CacheCreation; d != nil {
+		if d.Ephemeral5mInputTokens > 0 {
+			short = d.Ephemeral5mInputTokens
+		}
+		if d.Ephemeral1hInputTokens > 0 {
+			long = d.Ephemeral1hInputTokens
+		}
 	}
-
-	cost.TotalTokens = usageMetadata.InputTokens + usageMetadata.OutputTokens +
-		usageMetadata.CacheCreationInputTokens + usageMetadata.CacheReadInputTokens
-
-	// ========== 获取各类型的倍率 ==========
-	modelRatio := common.GetModelRatio(modelName)
-	completionRatio := common.GetCompletionRatio(modelName)
-	cacheReadRatio := common.GetCacheRatio(modelName)
-	cacheCreation5mRatio := common.GetCreateCacheRatio(modelName)
-	// Claude 1h writes cost 2x ordinary input. CreateCacheRatio represents
-	// the 5m write price (normally 1.25x), so preserve the official 2/1.25 relation.
-	cacheCreation1hRatio := cacheCreation5mRatio * (claudeCache1hRatio / claudeCache5mRatio)
-
-	// 打印倍率信息
-	logger.SysLog(fmt.Sprintf("[Claude计费] 模型: %s, 倍率配置: ModelRatio=%.4f, CompletionRatio=%.4f",
-		modelName, modelRatio, completionRatio))
-
-	// 打印 token 数量
-	logger.SysLog(fmt.Sprintf("[Claude计费] Token数量: 输入=%d, 输出=%d, 5分钟缓存创建=%d, 1小时缓存创建=%d, 缓存读取=%d, 总计=%d",
-		cost.InputTextTokens, cost.OutputTextTokens,
-		cost.CacheCreation5mTokens, cost.CacheCreation1hTokens,
-		cost.CacheReadTokens, cost.TotalTokens))
-
-	// ========== 计算各部分的等效 ratio tokens ==========
-	// 输入部分：tokens × modelRatio
-	inputQuota := float64(cost.InputTextTokens) * modelRatio
-
-	// 输出部分：tokens × modelRatio × completionRatio
-	outputQuota := float64(cost.OutputTextTokens) * modelRatio * completionRatio
-
-	// 缓存创建部分
-	// 5分钟缓存：tokens × modelRatio × claudeCache5mRatio
-	cache5mQuota := float64(cost.CacheCreation5mTokens) * modelRatio * cacheCreation5mRatio
-	// 1小时缓存：tokens × modelRatio × claudeCache1hRatio
-	cache1hQuota := float64(cost.CacheCreation1hTokens) * modelRatio * cacheCreation1hRatio
-
-	// 缓存读取部分：tokens × modelRatio × claudeCacheReadRatio
-	cacheReadQuota := float64(cost.CacheReadTokens) * modelRatio * cacheReadRatio
-
-	// 打印各部分配额计算
-	logger.SysLog(fmt.Sprintf("[Claude计费] 各部分Ratio Tokens: 输入=%.2f (%d×%.4f), 输出=%.2f (%d×%.4f×%.4f)",
-		inputQuota, cost.InputTextTokens, modelRatio,
-		outputQuota, cost.OutputTextTokens, modelRatio, completionRatio))
-
-	logger.SysLog(fmt.Sprintf("[Claude计费] 缓存Ratio Tokens: 5分钟创建=%.2f (%d×%.4f×1.25), 1小时创建=%.2f (%d×%.4f×2.0), 读取=%.2f (%d×%.4f×0.1)",
-		cache5mQuota, cost.CacheCreation5mTokens, modelRatio,
-		cache1hQuota, cost.CacheCreation1hTokens, modelRatio,
-		cacheReadQuota, cost.CacheReadTokens, modelRatio))
-
-	// ========== 计算最终配额 ==========
-	// 公式: 总RatioTokens / 1000000 × 2 × groupRatio × QuotaPerUnit
-	// 乘以 2 是因为 ModelRatio = 官方价格 / 2，需要还原真实价格
-	totalRatioTokens := inputQuota + outputQuota + cache5mQuota + cache1hQuota + cacheReadQuota
-
-	quota := int64(totalRatioTokens / 1000000 * 2 * groupRatio * config.QuotaPerUnit)
-
-	// 打印最终配额计算
-	logger.SysLog(fmt.Sprintf("[Claude计费] 最终计算: 总RatioTokens=%.2f, 公式=%.2f/1000000×2×%.4f×%.2f, 最终配额=%d",
-		totalRatioTokens, totalRatioTokens, groupRatio, config.QuotaPerUnit, quota))
-
-	return quota, cost
+	written := max(u.CacheCreationInputTokens, addClaudeTokens(short, long))
+	cost.CacheCreation5mTokens = written - long
+	cost.CacheCreation1hTokens = long
+	input := addClaudeTokens(addClaudeTokens(cost.InputTextTokens, cost.CacheReadTokens), written)
+	cost.TotalTokens = addClaudeTokens(input, cost.OutputTextTokens)
+	p := priceText(modelName, common.GetModelRatio(modelName), input, cost.CacheReadTokens, written, nil)
+	p.long = long
+	p.longWrite = p.write * (claudeCache1hRatio / claudeCache5mRatio)
+	cost.charge = p
+	return p.quota(input, cost.OutputTextTokens, groupRatio, false), cost
 }
+
+func addClaudeTokens(a, b int) int { return a + min(math.MaxInt-a, b) }
 
 // CalculateClaudeQuotaFromUsageMetadata 根据 UsageMetadata 计算配额
 // 使用动态倍率计算各类型 token 的费用
@@ -598,6 +545,15 @@ func doNativeClaudeStreamResponse(c *gin.Context, resp *http.Response, meta *uti
 			logger.Info(c.Request.Context(), fmt.Sprintf("[Claude Stream] message_delta raw: %s", data))
 			// 最终的usage获取
 			if claudeResponse.Usage != nil {
+				if lastUsageMetadata == nil {
+					lastUsageMetadata = &anthropic.Usage{}
+				}
+				if v := claudeResponse.Usage.ClaudeCacheCreation5mTokens; v > 0 {
+					lastUsageMetadata.ClaudeCacheCreation5mTokens = v
+				}
+				if v := claudeResponse.Usage.ClaudeCacheCreation1hTokens; v > 0 {
+					lastUsageMetadata.ClaudeCacheCreation1hTokens = v
+				}
 				if claudeResponse.Usage.InputTokens > 0 {
 					// 不叠加，只取最新的
 					lastUsageMetadata.InputTokens = claudeResponse.Usage.InputTokens

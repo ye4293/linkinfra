@@ -89,6 +89,10 @@ type standardRate struct {
 }
 
 var standardRates = []standardRate{
+	// https://claude.com/pricing 和阿里云 Model Studio 国际站标准价
+	{"claude-haiku-5-5", .1, .5, .01, 0, 0},
+	{"qwen3.7-flash", .03, .13, .006, 0, 0},
+	{"qwen3.7-plus qwen3.7-plus-2026-05-26", .4, 1.6, .08, 0, 0},
 	{"gpt-5 gpt-5-2025-08-07 gpt-5-chat-2025-08-07 gpt-5-chat-2025-10-03 gpt-5-low gpt-5-medium gpt-5-minimal gpt-5-thinking-all gpt-5.1-chat gpt-5.1-chat-2025-11-13 gpt-5.1-codex-2025-11-13 gpt-5.1-codex-max-2025-12-04", 1.25, 10, .125, 0, 0},
 	{"gpt-5.1-codex-mini-2025-11-13", .25, 2, .025, 0, 0},
 	{"gpt-5.2-chat gpt-5.2-chat-2025-12-11 gpt-5.2-chat-2026-02-10 gpt-5.3-chat gpt-5.3-chat-2026-03-03 gpt-5.3-chat-latest", 1.75, 14, .175, 0, 0},
@@ -127,7 +131,17 @@ var standardRates = []standardRate{
 }
 
 func DefaultContextPricing() string {
-	defaults := map[string]ContextPricing{}
+	// 阿里云国际站计费区间采用十进制 K，倍率相对首档，非逐档累乘。
+	// https://www.alibabacloud.com/help/en/model-studio/model-pricing
+	plus := ContextPricing{Tiers: []ContextTier{{After: 256000, Input: 3, Output: 3}}}
+	defaults := map[string]ContextPricing{
+		"claude-haiku-5-5": {Tiers: []ContextTier{{After: 100000, Input: 5, Output: 5}}},
+		"qwen3.7-flash": {Tiers: []ContextTier{
+			{After: 32000, Input: .10 / .03, Output: .40 / .13},
+			{After: 256000, Input: .20 / .03, Output: .80 / .13},
+		}},
+		"qwen3.7-plus": plus, "qwen3.7-plus-2026-05-26": plus,
+	}
 	for _, rate := range standardRates {
 		if rate.after == 0 {
 			continue
@@ -146,7 +160,7 @@ func initStandardRates() {
 			ModelRatio[name] = rate.input / 2
 			CompletionRatio[name] = rate.output / rate.input
 			CacheRatio[name] = rate.read / rate.input
-			if strings.HasPrefix(name, "gpt-5.6-") || strings.HasPrefix(name, "gpt-6") {
+			if name == "claude-haiku-5-5" || strings.HasPrefix(name, "qwen3.7-") || strings.HasPrefix(name, "gpt-5.6-") || strings.HasPrefix(name, "gpt-6") {
 				CreateCacheRatio[name] = 1.25
 			}
 		}
