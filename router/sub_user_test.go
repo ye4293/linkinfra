@@ -760,8 +760,8 @@ func TestListSubUsers(t *testing.T) {
 	require.Equal(t, []string{"ops-cara"}, usernamesOf(env.listMembers(owner, "?keyword=Lead").List))
 	require.Empty(t, env.listMembers(owner, "?keyword=zed").List, "搜不到别人的子用户")
 	require.Empty(t, env.listMembers(owner, "?keyword=deleted_").List, "搜不到已删除的子用户")
-	// 关键词里的通配符不会绕过归属条件。
-	require.Len(t, env.listMembers(owner, "?keyword=%25").List, 4)
+	// 关键词里的通配符按字面匹配（不是“全部”），也不会绕过归属条件。
+	require.Empty(t, env.listMembers(owner, "?keyword=%25").List)
 
 	// 按状态筛选。
 	require.Equal(t, []string{"dev-ben"}, usernamesOf(env.listMembers(owner, "?status=2").List))

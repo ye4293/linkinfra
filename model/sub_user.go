@@ -845,8 +845,8 @@ func ListSubUsers(parentId int, keyword string, status int, page int, pageSize i
 	}
 	query := ownedSubUsers(DB, parentId)
 	if keyword != "" {
-		like := "%" + keyword + "%"
-		query = query.Where("(username "+likeOp()+" ? OR display_name "+likeOp()+" ?)", like, like)
+		like := likeContains(keyword)
+		query = query.Where("("+likeClause("username")+" OR "+likeClause("display_name")+")", like, like)
 	}
 	if status == common.UserStatusEnabled || status == common.UserStatusDisabled {
 		query = query.Where("status = ?", status)

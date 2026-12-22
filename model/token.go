@@ -71,11 +71,11 @@ func GetUserTokensAndCount(userId int, page int, pageSize int) (tokens []*Token,
 
 func SearchUserTokensAndCount(userId int, keyword string, page int, pageSize int, status *int) (tokens []*Token, total int64, err error) {
 	// 用于LIKE查询的关键词格式
-	likeKeyword := "%" + keyword + "%"
+	likeKeyword := likeContains(keyword)
 
 	// 先计算满足条件的总数据量
 	// 加入对状态的查询条件
-	db := DB.Model(&Token{}).Where("user_id = ?", userId).Where("name "+likeOp()+" ?", likeKeyword)
+	db := DB.Model(&Token{}).Where("user_id = ?", userId).Where(likeClause("name"), likeKeyword)
 	if status != nil {
 		db = db.Where("status = ?", *status)
 	}
@@ -89,7 +89,7 @@ func SearchUserTokensAndCount(userId int, keyword string, page int, pageSize int
 
 	// 获取满足条件的数据的子集
 	// 同样加入对状态的查询条件
-	db = DB.Where("user_id = ?", userId).Where("name "+likeOp()+" ?", likeKeyword).Order("id DESC").Offset(offset).Limit(pageSize)
+	db = DB.Where("user_id = ?", userId).Where(likeClause("name"), likeKeyword).Order("id DESC").Offset(offset).Limit(pageSize)
 	if status != nil {
 		db = db.Where("status = ?", *status)
 	}
@@ -98,7 +98,7 @@ func SearchUserTokensAndCount(userId int, keyword string, page int, pageSize int
 }
 
 func SearchUserTokens(userId int, keyword string) (tokens []*Token, err error) {
-	err = DB.Where("user_id = ?", userId).Where("name "+likeOp()+" ?", keyword+"%").Find(&tokens).Error
+	err = DB.Where("user_id = ?", userId).Where(likeClause("name"), likePrefix(keyword)).Find(&tokens).Error
 	return tokens, err
 }
 

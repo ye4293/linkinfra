@@ -99,7 +99,7 @@ func GetAllUsers(startIdx int, num int) (users []*User, err error) {
 }
 
 func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (users []*User, total int64, err error) {
-	likeKeyword := "%" + keyword + "%"
+	likeKeyword := likeContains(keyword)
 	// 统一走 helper.String2Int：id 是整型列，直接把用户输入的字符串比给它
 	// 在 PG 上会报 invalid input syntax for type integer。
 	//
@@ -108,7 +108,7 @@ func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (u
 	// 与 channel.go / redemption.go / log.go 的处理方式对齐。
 	read := beginUserRead()
 	query := DB.Omit(read.omits()...).
-		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
+		Where("id = ? or "+likeClause("username")+" or "+likeClause("email")+" or "+likeClause("display_name"),
 			helper.String2Int(keyword), likeKeyword, likeKeyword, likeKeyword)
 	if status != nil {
 		query = query.Where("status = ?", *status)
@@ -133,8 +133,8 @@ func SearchUsers(keyword string) (users []*User, err error) {
 	// 同上：统一用 String2Int，不再为 PG 砍掉 id 搜索
 	read := beginUserRead()
 	err = DB.Omit(read.omits()...).
-		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
-			helper.String2Int(keyword), keyword+"%", keyword+"%", keyword+"%").
+		Where("id = ? or "+likeClause("username")+" or "+likeClause("email")+" or "+likeClause("display_name"),
+			helper.String2Int(keyword), likePrefix(keyword), likePrefix(keyword), likePrefix(keyword)).
 		Find(&users).Error
 	read.fill(users...)
 	return users, err
