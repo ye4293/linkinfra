@@ -86,6 +86,9 @@ func getImageRequest(c *gin.Context, relayMode int) (*relaymodel.ImageRequest, e
 		if imageRequest.N == 0 {
 			imageRequest.N = 1
 		}
+		if err := validateImageCount(imageRequest.N); err != nil {
+			return nil, err
+		}
 		if imageRequest.Size == "" {
 			imageRequest.Size = "1024x1024"
 		}
@@ -94,6 +97,19 @@ func getImageRequest(c *gin.Context, relayMode int) (*relaymodel.ImageRequest, e
 		}
 		return imageRequest, nil
 	}
+}
+
+// MaxImageCount 一次请求最多生成的图片数。
+//
+// 计费是“单价 × n”：原来只把 0 改成 1，负数会算出负的费用（结算时反而给用户加余额），
+// 超大的 n 会让整数乘法溢出成负数。各家上游的上限都在 15 以内，100 只为挡住这两种情况。
+const MaxImageCount = 100
+
+func validateImageCount(n int) error {
+	if n < 1 || n > MaxImageCount {
+		return fmt.Errorf("n must be between 1 and %d", MaxImageCount)
+	}
+	return nil
 }
 
 func getImageCostRatio(imageRequest *relaymodel.ImageRequest) (float64, error) {

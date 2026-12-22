@@ -2658,26 +2658,7 @@ func handleKlingImageRequest(c *gin.Context, ctx context.Context, modelName stri
 	}
 
 	// Extract the 'n' parameter (number of images) from the request
-	n := 1 // Default to 1 if not specified
-	if nValue, ok := requestMap["n"]; ok {
-		// Try to convert to float64 first (JSON numbers are decoded as float64)
-		if nFloat, ok := nValue.(float64); ok {
-			n = int(nFloat)
-		} else if nInt, ok := nValue.(int); ok {
-			// Also try int just in case
-			n = nInt
-		} else if nString, ok := nValue.(string); ok {
-			// Also try string conversion
-			if nInt, err := strconv.Atoi(nString); err == nil {
-				n = nInt
-			}
-		}
-	}
-
-	// Ensure n is at least 1
-	if n < 1 {
-		n = 1
-	}
+	n := imageCountFromRequest(requestMap, 1, false)
 
 	// Determine the mode based on whether an image parameter exists
 	mode := "texttoimage"
@@ -2811,6 +2792,43 @@ func handleKlingImageRequest(c *gin.Context, ctx context.Context, modelName stri
 	return nil
 }
 
+// imageCountFromRequest 从请求里取图片数量 n，用于计费（单价 × n）。
+//
+// n 可能在根级，也可能在 parameters 里（阿里万相的上游用的是 parameters.n，readParameters 为 true）。原实现优先读根级：
+// 两处填得不一样时按小的计费、上游按大的生成，就能少付钱。现在取两者中大的。
+// 结果限制在 1..MaxImageCount：负数会算出负的费用，超大的值会让整数乘法溢出成负数。
+func imageCountFromRequest(requestMap map[string]interface{}, defaultN int, readParameters bool) int {
+	parse := func(v interface{}) (int, bool) {
+		switch value := v.(type) {
+		case float64:
+			return int(value), true
+		case int:
+			return value, true
+		case string:
+			if n, err := strconv.Atoi(value); err == nil {
+				return n, true
+			}
+		}
+		return 0, false
+	}
+	n, found := defaultN, false
+	if root, ok := parse(requestMap["n"]); ok {
+		n, found = root, true
+	}
+	if params, ok := requestMap["parameters"].(map[string]interface{}); ok && readParameters {
+		if nested, ok := parse(params["n"]); ok && (!found || nested > n) {
+			n = nested
+		}
+	}
+	if n < 1 {
+		n = 1
+	}
+	if n > MaxImageCount {
+		n = MaxImageCount
+	}
+	return n
+}
+
 func handleAliImageRequest(c *gin.Context, ctx context.Context, modelName string, meta *util.RelayMeta) *relaymodel.ErrorWithStatusCode {
 	baseUrl := meta.BaseURL
 
@@ -2832,34 +2850,8 @@ func handleAliImageRequest(c *gin.Context, ctx context.Context, modelName string
 		return openai.ErrorWrapper(err, "unmarshal_request_body_failed", http.StatusBadRequest)
 	}
 
-	// Extract the 'n' parameter (number of images) from the request
-	// Check both root level and parameters level
-	n := 4 // Default to 1 if not specified
-
-	// First check root level (for backward compatibility)
-	if nValue, ok := requestMap["n"]; ok {
-		if nFloat, ok := nValue.(float64); ok {
-			n = int(nFloat)
-		} else if nInt, ok := nValue.(int); ok {
-			n = nInt
-		}
-	} else if params, ok := requestMap["parameters"]; ok {
-		// Check parameters object for n value
-		if paramsMap, ok := params.(map[string]interface{}); ok {
-			if nValue, ok := paramsMap["n"]; ok {
-				if nFloat, ok := nValue.(float64); ok {
-					n = int(nFloat)
-				} else if nInt, ok := nValue.(int); ok {
-					n = nInt
-				}
-			}
-		}
-	}
-
-	// Ensure n is at least 1
-	if n < 1 {
-		n = 1
-	}
+	// Extract the 'n' parameter (number of images) from the request（根级和 parameters 里都可能有）
+	n := imageCountFromRequest(requestMap, 4, true)
 
 	// Determine the mode based on whether images parameter exists
 	mode := "imagetoimage"

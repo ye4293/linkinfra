@@ -683,8 +683,9 @@ func calcSoraQuota(modelName string, secondsStr string, size string) int64 {
 		pricePerSecond = 0.10
 	}
 
+	// 计费是“每秒单价 × 秒数”：负数会算出负的费用，超大的值没有意义，都按默认处理。
 	seconds, err := strconv.Atoi(secondsStr)
-	if err != nil || seconds == 0 {
+	if err != nil || seconds <= 0 || seconds > 600 {
 		seconds = 4
 		log.Printf("Invalid seconds value '%s', using default 4", secondsStr)
 	}

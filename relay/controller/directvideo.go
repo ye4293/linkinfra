@@ -324,20 +324,29 @@ func calculateImageCredits(requestData map[string]interface{}) int64 {
 	return 5
 }
 
+// maxVideoDurationSeconds 计费时接受的最长视频时长（秒），超出按默认值计。
+const maxVideoDurationSeconds = 600
+
 // getDurationSeconds 获取duration秒数
 func getDurationSeconds(duration interface{}, durationOk bool) float64 {
 	if !durationOk {
 		return 10.0 // 默认10秒
 	}
 
+	// 计费是“每秒单价 × 秒数”：负数会算出负的费用（结算时反而给用户加余额），所以不合理的值按默认处理。
+	var seconds float64
 	switch d := duration.(type) {
 	case float64:
-		return d
+		seconds = d
 	case int:
-		return float64(d)
+		seconds = float64(d)
 	default:
 		return 10.0
 	}
+	if seconds <= 0 || seconds > maxVideoDurationSeconds {
+		return 10.0
+	}
+	return seconds
 }
 
 // GetRunwayResult 处理 Runway API 的任务状态查询请求
