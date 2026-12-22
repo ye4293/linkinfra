@@ -98,7 +98,8 @@ func InitOptionMap() {
 	config.OptionMap["StripeCallbackUrl"] = ""
 	config.OptionMap["StripePrivateKey"] = ""
 	config.OptionMap["StripePublicKey"] = ""
-	config.OptionMap["StripeEndpointKey"] = ""
+	// 套餐支付回调的签名密钥。原来这里注册成了 StripeEndpointKey，与下面读取的名字对不上。
+	config.OptionMap["StripeEndpointSecret"] = ""
 	config.OptionMap["StripeApiSecret"] = ""
 	config.OptionMap["StripeWebhookSecret"] = ""
 	config.OptionMap["StripePriceId"] = config.StripePriceId

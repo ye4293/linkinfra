@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -65,6 +66,11 @@ func CreateChargeOrder(c *gin.Context) {
 
 func StripeCallback(c *gin.Context) {
 	err := model.HandleStripeCallback(c.Request)
+	if errors.Is(err, model.ErrStripeWebhookNotConfigured) {
+		logger.SysError("stripe charge callback rejected: StripeEndpointSecret is not configured")
+		c.String(http.StatusServiceUnavailable, "fail")
+		return
+	}
 	if err != nil {
 		logger.Error(c.Request.Context(), fmt.Sprintf("stripe callback failed: %v", err))
 		c.String(http.StatusBadRequest, "fail")
