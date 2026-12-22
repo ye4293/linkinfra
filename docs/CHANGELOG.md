@@ -6,6 +6,21 @@
 
 ---
 
+## 2026-12-22
+
+### fix(security) 第一批：可被普通用户直接利用的漏洞（P0）
+
+- 分支 `security-hardening`，类型 fix。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
+- **豆包回调**（`controller/doubao_video.go`）：回调没有鉴权，原实现直接用回调体改任务状态；交替发送 failed / running 可以无限退款。改为把回调当通知、用渠道 key 回查上游；状态写回以旧状态为条件，终态不再变化。
+- **可灵回调**（`controller/kling_video.go`、`relay/channel/kling/callback_auth.go`、`relay/controller/kling_video.go`、`common/config/config.go`、`common/init.go`）：回调地址带 HMAC 签名（新增 `CALLBACK_SECRET`，未配置时用 `SESSION_SECRET`），不再按回调体里可伪造的 external_task_id 找任务；终态先条件抢占，重复回调只扣一次。上线 6 小时内放行旧版未签名回调，但金额按系统规则计。
+- **用户接口泄露 access token**（`controller/user.go`）：管理员用会话或 token 查询用户能读到 root 的永久 token。改为无条件清空，编辑表单改用不可逆的 `access_token_tag` 指纹判断 token 是否被换过；管理员更新接口不再写入 access_token。
+- **找回密码**（`model/password_reset.go`、`controller/password_reset.go`、`controller/misc.go`、`router/api-router.go`）：原接口未登录即可把任意邮箱账号的密码改成随机值。改为发送 30 分钟有效、绑定当前密码哈希的无状态签名链接，用户在确认页自己设置新密码，同时换 access token；注册与否响应一致。
+- **改密码**（`controller/user.go`、`model/user.go`、`middleware/auth.go`，前端 `sections/setting/update-user-form.tsx`）：需要当前密码，改完换 access token 并通过响应返回；cookie 会话的 token 指纹检查扩展到所有用户。
+- **视频结算与退款**（`relay/channel/doubao/video_adaptor.go`、`relay/controller/video.go`、`model/video.go`）：豆包结果每查一次结算一次，改为条件更新只结算一次并记到任务主人；通用状态更新改为条件写入，并发查询失败任务只退一次款。
+- **Stripe 回调**（`model/charge_order.go`、`controller/stripeCharge.go`、`controller/topup_stripe.go`、`model/option.go`）：签名密钥为空时伪造事件能通过验签（测试确认修复前返回 200）。改为直接 503，请求体限 1MB。
+- 每项修复均有回归测试，并在仓库外生成去掉修复的副本、用 `go test -overlay` 确认测试失败。`go build ./...`、`go vet`、受影响包的 `go test` 通过。
+- **上线注意**：需轮换 root 与所有管理员的 access token；建议配置 `CALLBACK_SECRET`（多实例必须一致）；前端需同时发布 linkinfra-web 的 `security-hardening` 分支。
+
 ## 2026-12-09
 
 ### feat(auth) 支持多个个人访问密钥
