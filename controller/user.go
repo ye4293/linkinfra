@@ -745,7 +745,13 @@ func UpdateSelf(c *gin.Context) {
 	// body, err := io.ReadAll(c.Request.Body)
 	// logger.SysLog(fmt.Sprintf("body:%s", string(body)))
 	var user model.User
-	err := json.NewDecoder(c.Request.Body).Decode(&user)
+	request := struct {
+		*model.User
+		// 改密码时必须带上当前密码：只拿到 access token（或一个已登录的会话）的人不能顺手把密码改掉、
+		// 把账号据为己有。
+		OriginalPassword string `json:"original_password"`
+	}{User: &user}
+	err := json.NewDecoder(c.Request.Body).Decode(&request)
 	if err != nil {
 		logger.Info(c.Request.Context(), fmt.Sprintf("err:%s", err))
 		c.JSON(http.StatusOK, gin.H{
@@ -781,6 +787,20 @@ func UpdateSelf(c *gin.Context) {
 		middleware.RequirePrimaryCredential(c)
 		return
 	}
+	// 改密码之后换掉 access token：之前登录的地方（包括可能已经泄露的 token）全部失效。
+	// 新 token 放在响应里，前端据此更新自己的登录状态。
+	newAccessToken := ""
+	if updatePassword {
+		if err := model.VerifyCurrentPassword(c.GetInt("id"), request.OriginalPassword); err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": err.Error(),
+			})
+			return
+		}
+		newAccessToken = helper.GetUUID()
+		cleanUser.AccessToken = newAccessToken
+	}
 	update := cleanUser.Update
 	// 子用户（鉴权中间件把所属主用户的 id 放在上下文的 parent_id 里，主用户是 0）。
 	if c.GetInt("parent_id") != 0 {
@@ -808,6 +828,19 @@ func UpdateSelf(c *gin.Context) {
 		return
 	}
 
+	if newAccessToken != "" {
+		// 用 cookie 会话改的密码：当前会话跟着换指纹继续可用，其他会话失效。
+		if session := sessions.Default(c); session.Get("username") != nil {
+			session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(newAccessToken))
+			_ = session.Save()
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data":    gin.H{"access_token": newAccessToken},
+		})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

@@ -525,11 +525,11 @@ func TestSubUserSessionFollowsAccessToken(t *testing.T) {
 	env.setUserColumns(member.Id, map[string]interface{}{"status": common.UserStatusDisabled})
 	require.False(t, legacy.get("/api/user/self").Success)
 
-	// 主用户的会话不看指纹：access token 换了，会话照旧（原有的行为）。
+	// 主用户的会话同样跟着 access token：token 换了（改密码、找回密码、被盗后重新生成），旧会话失效。
 	ownerBrowser := env.browser()
 	require.True(t, ownerBrowser.login("owner").Success)
 	env.setUserColumns(owner.Id, map[string]interface{}{"access_token": "owner-token-rotated"})
-	require.True(t, ownerBrowser.get("/api/user/self").Success)
+	require.False(t, ownerBrowser.get("/api/user/self").Success)
 }
 
 // 禁用子用户立即生效：API key、控制台和登录都不能用；启用后恢复。

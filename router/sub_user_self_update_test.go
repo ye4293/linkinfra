@@ -99,7 +99,7 @@ func TestMemberSelfUpdateDoesNotLandOnRemovedRow(t *testing.T) {
 
 	env.beforeNextUserUpdate(remove)
 	late := env.as(member).call("PUT", "/api/user/self", map[string]interface{}{
-		"username": "bobby", "display_name": "Too late", "password": "another-pass-9",
+		"username": "bobby", "display_name": "Too late", "password": "another-pass-9", "original_password": consolePassword,
 	})
 	require.False(t, late.Success, late.Raw)
 	require.Equal(t, "This team member has been removed and can no longer be changed.", late.Message)

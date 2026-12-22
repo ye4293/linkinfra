@@ -526,6 +526,28 @@ func SessionTokenTag(accessToken string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// ErrCurrentPasswordIncorrect 修改密码时提交的当前密码不对。
+var ErrCurrentPasswordIncorrect = errors.New("The current password is incorrect")
+
+// ErrNoPasswordSet 账号还没有密码（GitHub / Google 登录创建的账号），不能在个人设置里直接设置：
+// 否则拿到这个账号 token 的人可以给它设一个自己知道的密码。要通过邮箱找回密码来设置。
+var ErrNoPasswordSet = errors.New("This account has no password yet. Use \"Forgot password\" on the sign-in page to set one by email")
+
+// VerifyCurrentPassword 校验用户当前的密码。
+func VerifyCurrentPassword(id int, password string) error {
+	var hash string
+	if err := DB.Model(&User{}).Where("id = ?", id).Select("password").Scan(&hash).Error; err != nil {
+		return err
+	}
+	if hash == "" {
+		return ErrNoPasswordSet
+	}
+	if password == "" || !common.ValidatePasswordAndHash(password, hash) {
+		return ErrCurrentPasswordIncorrect
+	}
+	return nil
+}
+
 // RegenerateUserAccessToken 给用户换一个新的 access token 并返回它，旧的立即失效。只写这一列。
 func RegenerateUserAccessToken(id int) (string, error) {
 	if id == 0 {
