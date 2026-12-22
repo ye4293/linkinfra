@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/util"
 )
@@ -2554,9 +2555,10 @@ func compensateSoraVideoTask(videoId string) {
 // 返回：
 //   - error: 下载或处理失败时返回错误
 func downloadAndAddImageFile(ctx context.Context, writer *multipart.Writer, imageUrl string) error {
-	// 创建 HTTP 客户端，设置 30 秒超时
-	client := &http.Client{
-		Timeout: 60 * time.Second,
+	// 图片 URL 来自用户：严格客户端（不能连内网和云元数据）。
+	client := safehttp.UserURLClient
+	if err := safehttp.ValidateURL(imageUrl); err != nil {
+		return err
 	}
 
 	// 发起下载请求

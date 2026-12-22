@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	img "github.com/songquanpeng/one-api/common/image"
+	"github.com/songquanpeng/one-api/common/safehttp"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -174,6 +175,8 @@ func TestBase64(t *testing.T) {
 // 外网：既保住了对 IsImageUrl + GetImageSizeFromUrl 的覆盖，又不会因为
 // 第三方站点改策略、删文件而失败。
 func TestGetImageSize(t *testing.T) {
+	// 测试服务器监听在 127.0.0.1；生产环境里用户给的 URL 不能指向内网（见 safehttp）。
+	t.Cleanup(safehttp.AllowPrivateForTest())
 	fixtures := buildFixtures(t)
 
 	byPath := make(map[string]imageFixture, len(fixtures))

@@ -13,9 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"context"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	"github.com/songquanpeng/one-api/relay/model"
@@ -706,23 +708,15 @@ func soraHandleInputReference(writer *multipart.Writer, inputReference string) e
 	return soraHandleInputReferenceBase64(writer, inputReference)
 }
 
+// soraMaxInputReferenceBytes input_reference 从 URL 下载的大小上限。
+const soraMaxInputReferenceBytes = 50 << 20
+
 func soraHandleInputReferenceURL(writer *multipart.Writer, url string) error {
-	resp, err := http.Get(url)
+	// input_reference 来自用户：严格客户端（不能连内网和云元数据），大小有上限，错误里不带网络细节。
+	fileData, contentType, err := safehttp.GetUserURL(context.Background(), url, soraMaxInputReferenceBytes)
 	if err != nil {
 		return fmt.Errorf("failed to download input_reference from URL: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("failed to download input_reference: HTTP %d", resp.StatusCode)
-	}
-
-	fileData, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("failed to read file data: %w", err)
-	}
-
-	contentType := resp.Header.Get("Content-Type")
 
 	filename := ""
 	if strings.Contains(contentType, "image/jpeg") || strings.Contains(contentType, "image/jpg") {

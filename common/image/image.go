@@ -2,6 +2,7 @@ package image
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"image"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/songquanpeng/one-api/common/safehttp"
 	_ "golang.org/x/image/webp"
 )
 
@@ -223,9 +225,15 @@ func GetGeminiMediaInfo(input string) (mimeType string, data string, mediaType s
 	return GetMediaFromUrl(input)
 }
 
+// MaxMediaDownloadBytes 从用户 URL 下载媒体的大小上限。
+const MaxMediaDownloadBytes = 50 << 20
+
 func IsImageUrl(url string) (bool, error) {
-	// 创建一个自定义的 HTTP 客户端
-	client := &http.Client{}
+	// url 来自用户的消息：用 safehttp 的严格客户端，不能连内网和云元数据（SSRF）。
+	client := safehttp.UserURLClient
+	if err := safehttp.ValidateURL(url); err != nil {
+		return false, err
+	}
 
 	// 创建一个新的 GET 请求
 	req, err := http.NewRequest("GET", url, nil)
@@ -260,12 +268,12 @@ func GetImageSizeFromUrl(url string) (width int, height int, err error) {
 	if !isImage {
 		return
 	}
-	resp, err := http.Get(url)
+	resp, err := safehttp.UserURLClient.Get(url)
 	if err != nil {
 		return
 	}
 	defer resp.Body.Close()
-	img, _, err := image.DecodeConfig(resp.Body)
+	img, _, err := image.DecodeConfig(io.LimitReader(resp.Body, MaxMediaDownloadBytes))
 	if err != nil {
 		return
 	}
@@ -298,22 +306,17 @@ func GetImageFromUrl(input string) (mimeType string, data string, err error) {
 		return detectedType, input, nil
 	}
 
-	// If not a data URL or base64, treat as a regular URL - download and detect media type
-	resp, err := http.Get(input)
+	// If not a data URL or base64, treat as a regular URL - download and detect media type.
+	// URL 来自用户的消息：严格客户端（不能连内网和云元数据），大小有上限，错误里不带网络细节。
+	body, contentType, err := safehttp.GetUserURL(context.Background(), input, MaxMediaDownloadBytes)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to download from URL: %v", err)
 	}
-	defer resp.Body.Close()
-
-	buffer := new(bytes.Buffer)
-	_, err = buffer.ReadFrom(resp.Body)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to read response body: %v", err)
-	}
+	buffer := bytes.NewBuffer(body)
 
 	// 从响应头获取媒体类型
-	mimeType = resp.Header.Get("Content-Type")
-	
+	mimeType = contentType
+
 	// 如果 Content-Type 为空或不可靠（octet-stream），则从内容检测
 	if mimeType == "" || mimeType == "application/octet-stream" || mimeType == "binary/octet-stream" {
 		// 优先使用内容检测

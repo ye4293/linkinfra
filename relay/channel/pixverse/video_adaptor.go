@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/helper"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	openaiAdaptor "github.com/songquanpeng/one-api/relay/channel/openai"
@@ -21,12 +22,15 @@ import (
 	"github.com/songquanpeng/one-api/relay/util"
 )
 
+// pixverseMaxImageBytes 参考图从 URL 下载的大小上限。
+const pixverseMaxImageBytes = 20 << 20
+
 type VideoAdaptor struct {
 	relaychannel.BaseVideoAdaptor
 }
 
 func (a *VideoAdaptor) GetProviderName() string      { return "pixverse" }
-func (a *VideoAdaptor) GetChannelName() string        { return "Pixverse" }
+func (a *VideoAdaptor) GetChannelName() string       { return "Pixverse" }
 func (a *VideoAdaptor) GetSupportedModels() []string { return []string{"v3.5"} }
 
 func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoRequest, meta *util.RelayMeta) (*relaychannel.VideoTaskResult, *model.ErrorWithStatusCode) {
@@ -77,12 +81,12 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 			if !strings.HasPrefix(imageCheck.Image, "http://") && !strings.HasPrefix(imageCheck.Image, "https://") {
 				return nil, openaiAdaptor.ErrorWrapper(fmt.Errorf("invalid URL format"), "invalid_url", http.StatusBadRequest)
 			}
-			imgResp, err := http.Get(imageCheck.Image) //nolint:noctx
+			// 图片 URL 来自用户：严格客户端（不能连内网和云元数据），大小有上限，错误里不带网络细节。
+			imgData, _, err := safehttp.GetUserURL(c.Request.Context(), imageCheck.Image, pixverseMaxImageBytes)
 			if err != nil {
 				return nil, openaiAdaptor.ErrorWrapper(err, "failed_to_download_image", http.StatusBadRequest)
 			}
-			defer imgResp.Body.Close()
-			if _, err = io.Copy(part, imgResp.Body); err != nil {
+			if _, err = part.Write(imgData); err != nil {
 				return nil, openaiAdaptor.ErrorWrapper(err, "failed_to_copy_image", http.StatusInternalServerError)
 			}
 		}
