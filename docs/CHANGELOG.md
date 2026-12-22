@@ -8,6 +8,23 @@
 
 ## 2026-12-22
 
+### feat(audit) 用户行为审计日志
+
+- 分支 `security-hardening`，类型 feat。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
+- 涉及 `common/auditlog/`、`model/audit_log.go`、`model/main.go`、`middleware/behavior_audit.go`、`middleware/auth.go`、`middleware/request-id.go`、`controller/audit_log.go`、`controller/user.go`、`controller/password_reset.go`、`router/api-router.go`。
+- 新表 `user_audit_logs`（LOG_DB，不参与消费日志清理），中间件挂在整个 `/api` 上记录写操作和有副作用的 GET；接口 `GET /api/audit/events`（管理员，看不到 root 的操作）、`GET /api/audit/events/self`。与 one-api 保持表名、接口与 action 命名一致，但不记录请求体（只记字段名与白名单字段值）、按响应 `success` 判断成败、截断所有客户端字段（客户端 `X-Request-ID` 超过 64 字符或含非常规字符时不采用）。
+
+### fix(security) 第二批：SSRF、可信代理、越权与计费边界
+
+- 分支 `security-hardening`，类型 fix。
+- **可信代理**（`middleware/trusted_proxy.go`、`main.go`）：默认只信任私有网段（ALB），只认 X-Forwarded-For；新增 `TRUSTED_PROXIES`、`TRUSTED_PLATFORM`。
+- **SSRF**（新增 `common/safehttp`，`common/image/image.go`、Pixverse / Sora / 直连视频参考图、可灵用户回调、`relay/util/init.go`、渠道与飞书 webhook 校验）：在拨号时检查解析后的真实 IP；用户 URL 一律不能连内网，上游默认不能连内网（`ALLOW_PRIVATE_UPSTREAM=true` 放行），云元数据始终拦截。
+- **任务查询越权**（`relay/controller/video.go`、`directvideo.go`、`directvideo_xai.go`、`kling_video.go`、`image.go`、`controller/flux.go`、`ali_video.go`、`doubao_video.go`、`router/relay-router.go` 等 20 个入口）：只能查和基于自己的任务；豆包 v2 查询补上令牌鉴权。
+- **计费边界**（`relay/controller/helper.go`、`image.go`、`directvideo.go`、`relay/channel/openai/sora_video_adaptor.go`）：图片 n 限 1..100，阿里按根级与 parameters.n 中大的计费，视频时长不合理时按默认值。
+- **基础加固**（`common/init.go`、`main.go`、`model/main.go`、`middleware/security_headers.go`、`controller/flux.go`、`relay/channel/flux/adaptor.go`）：弱 `SESSION_SECRET` 拒绝启动，会话 cookie 加 HttpOnly / SameSite / Secure，安全响应头，SQL 调试日志参数化，Flux / Replicate 回调限制请求体并不再记录原文。
+- 每项修复有回归测试并做了 `go test -overlay` 变异检查；`go build ./...`、`go vet ./...`、`go test ./...` 通过。
+- **上线注意**：先确认没有渠道指向内网地址（否则设置 `ALLOW_PRIVATE_UPSTREAM=true`）；确认已设置足够长的 `SESSION_SECRET`。
+
 ### fix(security) 第一批：可被普通用户直接利用的漏洞（P0）
 
 - 分支 `security-hardening`，类型 fix。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
