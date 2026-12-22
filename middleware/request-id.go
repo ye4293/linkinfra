@@ -14,7 +14,8 @@ func RequestId() func(c *gin.Context) {
 		if id == "" {
 			id = c.GetHeader("Request-ID")
 		}
-		if id == "" {
+		// 客户端给的 id 会写进日志和审计记录：超长或带奇怪字符（换行等）的不用，换成自己生成的。
+		if id == "" || !validClientRequestId(id) {
 			id = helper.GenRequestID()
 		}
 		c.Set(logger.RequestIdKey, id)
@@ -25,4 +26,19 @@ func RequestId() func(c *gin.Context) {
 		c.Header(logger.RequestIdKey, id)
 		c.Next()
 	}
+}
+
+// validClientRequestId 客户端提供的请求 id 最长 64 个字符，只能有字母、数字和 . _ : -。
+func validClientRequestId(id string) bool {
+	if len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == ':', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }

@@ -54,6 +54,12 @@ var GitHubOAuthEnabled = false
 // 症状，线上会长期处于裸奔状态而无人察觉。
 var OAuthLoginSecret = os.Getenv("OAUTH_LOGIN_SECRET")
 
+// CallbackSecret 给交给上游的回调地址签名用（目前是可灵），从环境变量 CALLBACK_SECRET 读取，
+// 没配置时退回 SessionSecret。回调接口本身没有鉴权，签名是区分“上游真的回调”和“有人伪造”
+// 的唯一依据。两者都没配置时 SessionSecret 每个进程随机生成：多实例之间、重启前后签发的
+// 回调地址互相验不过，任务会一直停在处理中。
+var CallbackSecret = os.Getenv("CALLBACK_SECRET")
+
 var TurnstileCheckEnabled = false
 var RegisterEnabled = true
 

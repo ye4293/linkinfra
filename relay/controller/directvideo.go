@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/util"
 )
@@ -323,20 +324,29 @@ func calculateImageCredits(requestData map[string]interface{}) int64 {
 	return 5
 }
 
+// maxVideoDurationSeconds 计费时接受的最长视频时长（秒），超出按默认值计。
+const maxVideoDurationSeconds = 600
+
 // getDurationSeconds 获取duration秒数
 func getDurationSeconds(duration interface{}, durationOk bool) float64 {
 	if !durationOk {
 		return 10.0 // 默认10秒
 	}
 
+	// 计费是“每秒单价 × 秒数”：负数会算出负的费用（结算时反而给用户加余额），所以不合理的值按默认处理。
+	var seconds float64
 	switch d := duration.(type) {
 	case float64:
-		return d
+		seconds = d
 	case int:
-		return float64(d)
+		seconds = float64(d)
 	default:
 		return 10.0
 	}
+	if seconds <= 0 || seconds > maxVideoDurationSeconds {
+		return 10.0
+	}
+	return seconds
 }
 
 // GetRunwayResult 处理 Runway API 的任务状态查询请求
@@ -365,16 +375,16 @@ func GetRunwayResult(c *gin.Context, taskId string) {
 
 	// 根据任务类型查询不同的数据库表获取channelId
 	if isImageTask {
-		// 查询图像任务
-		task, err := dbmodel.GetImageByTaskId(taskId)
+		// 查询图像任务（只查当前用户自己的）
+		task, err := dbmodel.GetImageByTaskIdAndUserId(taskId, c.GetInt("id"))
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "image task not found: " + err.Error()})
 			return
 		}
 		channelId = task.ChannelId
 	} else {
-		// 查询视频任务
-		task, err := dbmodel.GetVideoTaskById(taskId)
+		// 查询视频任务（只查当前用户自己的）
+		task, err := dbmodel.GetVideoTaskByIdAndUserId(taskId, c.GetInt("id"))
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "video task not found: " + err.Error()})
 			return
@@ -1156,9 +1166,9 @@ func GetSoraVideoResult(c *gin.Context, videoId string) {
 	ctx := c.Request.Context()
 	logger.Debugf(ctx, "GetSoraVideoResult called with videoId: %s", videoId)
 
-	// 尝试从数据库获取任务信息以找到对应的channel
+	// 尝试从数据库获取任务信息以找到对应的channel（只查当前用户自己的任务）
 	var channelId int
-	task, err := dbmodel.GetVideoTaskById(videoId)
+	task, err := dbmodel.GetVideoTaskByIdAndUserId(videoId, c.GetInt("id"))
 	if err == nil && task != nil {
 		channelId = task.ChannelId
 	} else {
@@ -1272,8 +1282,9 @@ func GetSoraVideoContent(c *gin.Context, videoId string) {
 
 	// 尝试从数据库获取任务信息以找到对应的channel
 	// 如果找不到，使用当前用户的默认channel（通过token auth中间件已设置）
+	// 只查当前用户自己的任务：别人的视频按“不存在”处理，不能用任务渠道的 key 去上游拉内容。
 	var channelId int
-	task, err := dbmodel.GetVideoTaskById(videoId)
+	task, err := dbmodel.GetVideoTaskByIdAndUserId(videoId, c.GetInt("id"))
 	if err == nil && task != nil {
 		channelId = task.ChannelId
 	} else {
@@ -1335,6 +1346,7 @@ func GetSoraVideoContent(c *gin.Context, videoId string) {
 	client := &http.Client{
 		Timeout: time.Minute * 10, // 10分钟超时，适合大视频文件下载
 		Transport: &http.Transport{
+			DialContext:           safehttp.UpstreamDialer(30*time.Second, 30*time.Second).DialContext,
 			DisableKeepAlives:     false,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
@@ -1811,7 +1823,8 @@ func GetSoraCharacter(c *gin.Context, characterId string) {
 	logger.Debugf(ctx, "GetSoraCharacter called with characterId: %s", characterId)
 
 	var channelId int
-	task, err := dbmodel.GetVideoTaskById(characterId)
+	// 只查当前用户自己的 character
+	task, err := dbmodel.GetVideoTaskByIdAndUserId(characterId, c.GetInt("id"))
 	if err == nil && task != nil {
 		channelId = task.ChannelId
 	} else {
@@ -1898,8 +1911,8 @@ func DirectRelaySoraVideoRemix(c *gin.Context, originalVideoId string) {
 	ctx := c.Request.Context()
 	logger.Debugf(ctx, "DirectRelaySoraVideoRemix called with originalVideoId: %s", originalVideoId)
 
-	// 必须从数据库中找到原视频记录，获取对应的渠道
-	originalTask, err := dbmodel.GetVideoTaskById(originalVideoId)
+	// 必须从数据库中找到原视频记录，获取对应的渠道；只能基于自己的视频 remix
+	originalTask, err := dbmodel.GetVideoTaskByIdAndUserId(originalVideoId, c.GetInt("id"))
 	if err != nil {
 		logger.Errorf(ctx, "DirectRelaySoraVideoRemix: original video not found: %s, error: %v", originalVideoId, err)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Original video not found"})
@@ -2180,7 +2193,8 @@ func DirectRelaySoraVideoEdit(c *gin.Context) {
 
 	logger.Debugf(ctx, "DirectRelaySoraVideoEdit - sourceVideoId: %s", sourceVideoId)
 
-	originalTask, err := dbmodel.GetVideoTaskById(sourceVideoId)
+	// 只能编辑自己的视频
+	originalTask, err := dbmodel.GetVideoTaskByIdAndUserId(sourceVideoId, c.GetInt("id"))
 	if err != nil {
 		logger.Errorf(ctx, "DirectRelaySoraVideoEdit: source video not found: %s, error: %v", sourceVideoId, err)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Source video not found"})
@@ -2387,7 +2401,8 @@ func DirectRelaySoraVideoExtension(c *gin.Context) {
 
 	logger.Debugf(ctx, "DirectRelaySoraVideoExtension - sourceVideoId: %s", sourceVideoId)
 
-	originalTask, err := dbmodel.GetVideoTaskById(sourceVideoId)
+	// 只能延长自己的视频
+	originalTask, err := dbmodel.GetVideoTaskByIdAndUserId(sourceVideoId, c.GetInt("id"))
 	if err != nil {
 		logger.Errorf(ctx, "DirectRelaySoraVideoExtension: source video not found: %s, error: %v", sourceVideoId, err)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Source video not found"})
@@ -2554,9 +2569,10 @@ func compensateSoraVideoTask(videoId string) {
 // 返回：
 //   - error: 下载或处理失败时返回错误
 func downloadAndAddImageFile(ctx context.Context, writer *multipart.Writer, imageUrl string) error {
-	// 创建 HTTP 客户端，设置 30 秒超时
-	client := &http.Client{
-		Timeout: 60 * time.Second,
+	// 图片 URL 来自用户：严格客户端（不能连内网和云元数据）。
+	client := safehttp.UserURLClient
+	if err := safehttp.ValidateURL(imageUrl); err != nil {
+		return err
 	}
 
 	// 发起下载请求

@@ -118,7 +118,7 @@ func HandleFluxCallback(c *gin.Context) {
 		}
 	}
 
-	bodyBytes, err := c.GetRawData()
+	bodyBytes, err := readCallbackBody(c, callbackMaxBody)
 	if err != nil {
 		logger.Errorf(c, "Flux callback read body error: %v", err)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
@@ -127,7 +127,7 @@ func HandleFluxCallback(c *gin.Context) {
 
 	var notification flux.FluxCallbackNotification
 	if err := json.Unmarshal(bodyBytes, &notification); err != nil {
-		logger.Errorf(c, "Flux callback parse error: %v, raw body: %s", err, string(bodyBytes))
+		logger.Errorf(c, "Flux callback parse error: %v, body_bytes=%d", err, len(bodyBytes))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
 		return
 	}
@@ -143,7 +143,7 @@ func HandleFluxCallback(c *gin.Context) {
 
 // HandleReplicateCallback 处理 Replicate webhook 回调通知
 func HandleReplicateCallback(c *gin.Context) {
-	bodyBytes, err := c.GetRawData()
+	bodyBytes, err := readCallbackBody(c, callbackMaxBody)
 	if err != nil {
 		logger.Errorf(c, "Replicate callback read body error: %v", err)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
@@ -164,7 +164,7 @@ func HandleReplicateCallback(c *gin.Context) {
 
 	var replicateResp flux.ReplicateResponse
 	if err := json.Unmarshal(bodyBytes, &replicateResp); err != nil {
-		logger.Errorf(c, "Replicate callback parse error: %v, raw body: %s", err, string(bodyBytes))
+		logger.Errorf(c, "Replicate callback parse error: %v, body_bytes=%d", err, len(bodyBytes))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
 		return
 	}
@@ -193,7 +193,8 @@ func GetFlux(c *gin.Context) {
 
 	logger.Infof(c, "查询 Flux 任务: task_id=%s, from_source=%v", taskID, isFromSource)
 
-	image, err := model.GetImageByTaskId(taskID)
+	// 只查当前用户自己的任务：别人的任务按“不存在”处理
+	image, err := model.GetImageByTaskIdAndUserId(taskID, c.GetInt("id"))
 	if err != nil {
 		logger.Errorf(c, "Flux 任务不存在: task_id=%s, error=%v", taskID, err)
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})

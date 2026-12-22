@@ -69,6 +69,8 @@ func TestUpstreamModelsFallbackFailureAndOtherChannel(t *testing.T) {
 }
 
 func TestGeminiModelFetchEntryPoints(t *testing.T) {
+	// 测试上游是本机的 httptest 服务器，相当于自建在内网的上游。
+	t.Setenv("ALLOW_PRIVATE_UPSTREAM", "true")
 	db := setupTestDB(t)
 	if err := db.AutoMigrate(&model.Channel{}); err != nil {
 		t.Fatal(err)

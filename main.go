@@ -4,9 +4,11 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"net/http"
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-contrib/sessions"
@@ -15,6 +17,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	"github.com/songquanpeng/one-api/controller"
 	"github.com/songquanpeng/one-api/middleware"
 	"github.com/songquanpeng/one-api/model"
@@ -227,13 +230,29 @@ func main() {
 
 	// Initialize HTTP server
 	server := gin.New()
+	// 没有指定 Transport 的出站请求（http.Get、http.DefaultClient 等）也检查目标地址。
+	if !safehttp.GuardDefaultTransport() {
+		logger.SysError("outbound address checks are not applied to the default HTTP transport because HTTP(S)_PROXY is set")
+	}
+	if err := middleware.ConfigureClientIP(server); err != nil {
+		logger.FatalLog("failed to configure client IP: " + err.Error())
+	}
 	server.Use(gin.Recovery())
 	// This will cause SSE not to work!!!
 	//server.Use(gzip.Gzip(gzip.DefaultCompression))
 	server.Use(middleware.RequestId())
+	server.Use(middleware.SecurityHeaders())
 	middleware.SetUpLogger(server)
 	// Initialize session store
 	store := cookie.NewStore([]byte(config.SessionSecret))
+	// 会话 cookie：脚本读不到（HttpOnly），跨站请求不带（SameSite=Lax），https 部署时只走加密连接。
+	store.Options(sessions.Options{
+		Path:     "/",
+		MaxAge:   30 * 24 * 3600,
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(config.ServerAddress), "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
 	server.Use(sessions.Sessions("session", store))
 
 	router.SetRouter(server, buildFS)

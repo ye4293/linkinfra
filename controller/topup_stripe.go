@@ -159,10 +159,20 @@ func genStripeCheckoutLink(referenceId string, amount int64, successURL string, 
 }
 
 func StripeWebhook(c *gin.Context) {
-	payload, err := io.ReadAll(c.Request.Body)
+	// 没配置签名密钥时一律拒绝：空密钥照样能算出签名，谁都可以伪造事件。
+	if config.StripeWebhookSecret == "" {
+		log.Printf("Stripe Webhook 被拒绝：未配置 StripeWebhookSecret\n")
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	payload, err := io.ReadAll(io.LimitReader(c.Request.Body, model.StripeWebhookMaxBody+1))
 	if err != nil {
 		log.Printf("读取 Stripe Webhook 请求体失败: %v\n", err)
 		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	if len(payload) > model.StripeWebhookMaxBody {
+		c.AbortWithStatus(http.StatusRequestEntityTooLarge)
 		return
 	}
 

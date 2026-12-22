@@ -340,10 +340,10 @@ func SearchChannelsAndCount(keyword string, status *int, channelType *int, page 
 	}
 
 	// 用于LIKE查询的关键词格式
-	likeKeyword := "%" + keyword + "%"
+	likeKeyword := likeContains(keyword)
 
 	// 构建基础查询（不含类型筛选，用于统计）
-	baseQueryForCount := DB.Model(&Channel{}).Where("(id = ? OR name "+likeOp()+" ? OR "+keyCol+" = ?)", helper.String2Int(keyword), likeKeyword, keyword)
+	baseQueryForCount := DB.Model(&Channel{}).Where("(id = ? OR "+likeClause("name")+" OR "+keyCol+" = ?)", helper.String2Int(keyword), likeKeyword, keyword)
 	if status != nil {
 		baseQueryForCount = baseQueryForCount.Where("status = ?", *status)
 	}
@@ -365,7 +365,7 @@ func SearchChannelsAndCount(keyword string, status *int, channelType *int, page 
 	}
 
 	// 构建实际查询（含类型筛选）
-	baseQuery := DB.Model(&Channel{}).Where("(id = ? OR name "+likeOp()+" ? OR "+keyCol+" = ?)", helper.String2Int(keyword), likeKeyword, keyword)
+	baseQuery := DB.Model(&Channel{}).Where("(id = ? OR "+likeClause("name")+" OR "+keyCol+" = ?)", helper.String2Int(keyword), likeKeyword, keyword)
 	if status != nil {
 		baseQuery = baseQuery.Where("status = ?", *status)
 	}
@@ -465,7 +465,7 @@ func SearchChannelsAndCount(keyword string, status *int, channelType *int, page 
 }
 
 func SearchChannels(keyword string) (channels []*Channel, err error) {
-	err = DB.Omit("key").Where("id = ? or name "+likeOp()+" ?", helper.String2Int(keyword), keyword+"%").Find(&channels).Error
+	err = DB.Omit("key").Where("id = ? or "+likeClause("name"), helper.String2Int(keyword), likePrefix(keyword)).Find(&channels).Error
 	return channels, err
 }
 

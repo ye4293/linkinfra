@@ -392,25 +392,28 @@ func stripeChargeSuccess(charge *stripe.Charge) error {
 	return nil
 }
 
+// ErrStripeWebhookNotConfigured 没有配置 Stripe webhook 的签名密钥。
+var ErrStripeWebhookNotConfigured = errors.New("stripe webhook signing secret is not configured")
+
+// StripeWebhookMaxBody Stripe 回调请求体上限。接口不需要登录，不能无限读。
+const StripeWebhookMaxBody = 1 << 20
+
 func HandleStripeCallback(req *http.Request) error {
-	payload, err := io.ReadAll(req.Body)
-	// logger.SysLog(fmt.Sprintf("stripePayload:%s\n", payload))
-	// logger.SysLog(fmt.Sprintf("stripePayloaderr:%+v\n", err))
-	// logger.SysLog(fmt.Sprintf("stripePayloadheader:%+v\n", req.Header.Get("Stripe-Signature")))
-	if err != nil {
-		//fmt.Fprintf(os.Stderr, "Error reading request body: %v\n", err)
-		//w.WriteHeader(http.StatusServiceUnavailable)
-		return err
-	}
-
-	event := stripe.Event{}
-
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return err
-	}
+	// 没配置签名密钥时一律拒绝：空密钥照样能算出签名，谁都可以伪造“支付成功”事件给订单入账。
 	endpointSecret := config.StripeEndpointSecret
+	if endpointSecret == "" {
+		return ErrStripeWebhookNotConfigured
+	}
+	payload, err := io.ReadAll(io.LimitReader(req.Body, StripeWebhookMaxBody+1))
+	if err != nil {
+		return err
+	}
+	if len(payload) > StripeWebhookMaxBody {
+		return errors.New("stripe webhook payload too large")
+	}
+
 	signatureHeader := req.Header.Get("Stripe-Signature")
-	event, err = webhook.ConstructEventWithOptions(
+	event, err := webhook.ConstructEventWithOptions(
 		payload,
 		signatureHeader,
 		endpointSecret,

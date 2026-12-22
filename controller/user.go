@@ -13,6 +13,7 @@ import (
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/auditlog"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
@@ -87,6 +88,8 @@ func setLoginSession(user *model.User, c *gin.Context) {
 
 // setup session & cookies and then return user info
 func setupLogin(user *model.User, c *gin.Context) {
+	// 登录请求没有登录态，审计记录的操作者在这里确定。
+	auditlog.SetActor(c, user.Id, user.Username, user.Role)
 	session := sessions.Default(c)
 	session.Set("id", user.Id)
 	session.Set("username", user.Username)
@@ -129,6 +132,11 @@ func setupLogin(user *model.User, c *gin.Context) {
 
 func Logout(c *gin.Context) {
 	session := sessions.Default(c)
+	if id, ok := session.Get("id").(int); ok {
+		username, _ := session.Get("username").(string)
+		role, _ := session.Get("role").(int)
+		auditlog.SetActor(c, id, username, role)
+	}
 	session.Clear()
 	err := session.Save()
 	if err != nil {
@@ -232,11 +240,7 @@ func GetAllUsers(c *gin.Context) {
 		})
 		return
 	}
-	if middleware.UsingPersonalAccessToken(c) {
-		for _, user := range users {
-			user.AccessToken = ""
-		}
-	}
+	hideAccessTokens(users...)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -283,11 +287,7 @@ func SearchUsers(c *gin.Context) {
 		})
 		return
 	}
-	if middleware.UsingPersonalAccessToken(c) {
-		for _, user := range users {
-			user.AccessToken = ""
-		}
-	}
+	hideAccessTokens(users...)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -299,6 +299,19 @@ func SearchUsers(c *gin.Context) {
 		},
 	})
 	return
+}
+
+// hideAccessTokens 清掉管理接口返回的用户里的 access token。
+//
+// access token 永久有效、可以直接通过 AdminAuth / RootAuth。原先只在调用方用个人访问令牌时才清，
+// 管理员用登录会话查用户列表就能拿到所有人（包括 root）的 token，直接升级成 root。
+// 用户自己的 token 只在登录和重新生成时返回。
+func hideAccessTokens(users ...*model.User) {
+	for _, user := range users {
+		if user != nil {
+			user.AccessToken = ""
+		}
+	}
 }
 
 func GetUser(c *gin.Context) {
@@ -326,16 +339,18 @@ func GetUser(c *gin.Context) {
 		})
 		return
 	}
-	if middleware.UsingPersonalAccessToken(c) {
-		user.AccessToken = ""
-	}
+	// 编辑表单会把读到的整个对象带回 UpdateUser。access token 本身不再返回，改带它的指纹，
+	// UpdateUser 据此判断打开表单之后 token 是否被换过（见 accessTokenChangedSinceLoaded）。
+	tokenTag := model.SessionTokenTag(user.AccessToken)
+	hideAccessTokens(user)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": struct {
 			*model.User
 			BillingTagDiscounts model.BillingTagDiscounts `json:"billing_tag_discounts"`
-		}{user, user.BillingTagDiscounts()},
+			AccessTokenTag      string                    `json:"access_token_tag"`
+		}{user, user.BillingTagDiscounts(), tokenTag},
 	})
 	return
 }
@@ -479,11 +494,21 @@ type selfProfile struct {
 	SubUserSeatsUsed int `json:"sub_user_seats_used"`
 }
 
+// accessTokenChangedSinceLoaded 判断管理员打开编辑表单之后，用户的 access token 是否被换过
+// （例如主用户重置了子用户的密码）。新版表单带回的是 GetUser 返回的指纹，旧版表单带回的是 token 本身。
+func accessTokenChangedSinceLoaded(submittedToken, submittedTag, current string) bool {
+	if submittedTag != "" && submittedTag != model.SessionTokenTag(current) {
+		return true
+	}
+	return submittedToken != "" && submittedToken != current
+}
+
 func UpdateUser(c *gin.Context) {
 	var updatedUser model.User
 	request := struct {
 		*model.User
-		Discounts json.RawMessage `json:"billing_tag_discounts"`
+		Discounts      json.RawMessage `json:"billing_tag_discounts"`
+		AccessTokenTag string          `json:"access_token_tag"`
 	}{User: &updatedUser}
 	body, err := io.ReadAll(c.Request.Body)
 	if err == nil {
@@ -614,7 +639,7 @@ func UpdateUser(c *gin.Context) {
 		case originUser.Status == common.UserStatusDeleted:
 			denied = model.ErrSubUserRemoved
 		case updatedUser.Status != 0 && updatedUser.Status != originUser.Status,
-			updatedUser.AccessToken != "" && updatedUser.AccessToken != originUser.AccessToken:
+			accessTokenChangedSinceLoaded(updatedUser.AccessToken, request.AccessTokenTag, originUser.AccessToken):
 			denied = model.ErrSubUserChangedSinceLoaded
 		case updatedUser.Role > common.RoleCommonUser:
 			denied = model.ErrSubUserCannotBeAdmin
@@ -633,8 +658,10 @@ func UpdateUser(c *gin.Context) {
 		// 带回来的值与库里的相同，才会走到这里。仍然不让它们参与下面的写入：上面的比较和写入之间
 		// 主用户的操作可能正好落进来，那时再把读到的旧值写回去就又撤销了它。
 		updatedUser.Status = 0
-		updatedUser.AccessToken = ""
 	}
+	// access token 不能通过这个接口设置：管理员把别人的 token 设成自己知道的值，就能一直冒充对方。
+	// 换 token 只走用户自己的重新生成（或重置密码）。
+	updatedUser.AccessToken = ""
 	if seatsChanged {
 		// 先检查席位：检查不过时，这次保存的其他字段也不生效。写入放在其他字段保存成功之后（见下）：
 		// 先写席位的话，后面的保存失败时（例如用户名重复）接口报的是失败，席位却已经改掉了。
@@ -726,7 +753,13 @@ func UpdateSelf(c *gin.Context) {
 	// body, err := io.ReadAll(c.Request.Body)
 	// logger.SysLog(fmt.Sprintf("body:%s", string(body)))
 	var user model.User
-	err := json.NewDecoder(c.Request.Body).Decode(&user)
+	request := struct {
+		*model.User
+		// 改密码时必须带上当前密码：只拿到 access token（或一个已登录的会话）的人不能顺手把密码改掉、
+		// 把账号据为己有。
+		OriginalPassword string `json:"original_password"`
+	}{User: &user}
+	err := json.NewDecoder(c.Request.Body).Decode(&request)
 	if err != nil {
 		logger.Info(c.Request.Context(), fmt.Sprintf("err:%s", err))
 		c.JSON(http.StatusOK, gin.H{
@@ -762,6 +795,20 @@ func UpdateSelf(c *gin.Context) {
 		middleware.RequirePrimaryCredential(c)
 		return
 	}
+	// 改密码之后换掉 access token：之前登录的地方（包括可能已经泄露的 token）全部失效。
+	// 新 token 放在响应里，前端据此更新自己的登录状态。
+	newAccessToken := ""
+	if updatePassword {
+		if err := model.VerifyCurrentPassword(c.GetInt("id"), request.OriginalPassword); err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": err.Error(),
+			})
+			return
+		}
+		newAccessToken = helper.GetUUID()
+		cleanUser.AccessToken = newAccessToken
+	}
 	update := cleanUser.Update
 	// 子用户（鉴权中间件把所属主用户的 id 放在上下文的 parent_id 里，主用户是 0）。
 	if c.GetInt("parent_id") != 0 {
@@ -789,6 +836,19 @@ func UpdateSelf(c *gin.Context) {
 		return
 	}
 
+	if newAccessToken != "" {
+		// 用 cookie 会话改的密码：当前会话跟着换指纹继续可用，其他会话失效。
+		if session := sessions.Default(c); session.Get("username") != nil {
+			session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(newAccessToken))
+			_ = session.Save()
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data":    gin.H{"access_token": newAccessToken},
+		})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

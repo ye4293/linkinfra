@@ -266,15 +266,16 @@ func CacheGetUserQuota(ctx context.Context, id int) (quota int64, err error) {
 	return quota, nil
 }
 
+// CacheUpdateUserQuota 结算之后用库里的余额刷新缓存。
+//
+// 原实现读的是缓存自己（只有缓存低于预扣额时才回库），再原样写回并续期：预扣时缓存只减了
+// 估算值（不带 max_tokens 时只有基础预扣加提示词），结算扣在库里的实际费用从不进缓存。
+// 用户持续发长输出的请求，缓存一直续期、一直显示余额充足，按缓存放行的请求可以远超实际余额。
 func CacheUpdateUserQuota(ctx context.Context, id int) error {
 	if !common.RedisEnabled {
 		return nil
 	}
-	quota, err := CacheGetUserQuota(ctx, id)
-	if err != nil {
-		return err
-	}
-	err = common.RedisSet(fmt.Sprintf("user_quota:%d", id), fmt.Sprintf("%d", quota), time.Duration(UserId2QuotaCacheSeconds)*time.Second)
+	_, err := fetchAndUpdateUserQuota(ctx, id)
 	return err
 }
 

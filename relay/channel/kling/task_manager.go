@@ -304,3 +304,19 @@ func (tm *TaskManager) FindTaskByTaskID(taskID string) (*TaskWrapper, error) {
 
 	return nil, fmt.Errorf("task not found: task_id=%s", taskID)
 }
+
+// FindTaskByTaskIDAndUserID 通过 task_id 查找属于 userID 的任务（先查 Video，再查 Image）。
+// 用户发起的查询必须用这个版本：别人的任务与不存在的任务返回同样的错误。
+func (tm *TaskManager) FindTaskByTaskIDAndUserID(taskID string, userID int) (*TaskWrapper, error) {
+	video, err := dbmodel.GetVideoTaskByIdAndUserId(taskID, userID)
+	if err == nil && video != nil {
+		return &TaskWrapper{video: video}, nil
+	}
+
+	image, err := dbmodel.GetImageByTaskIdAndUserId(taskID, userID)
+	if err == nil && image != nil {
+		return &TaskWrapper{image: image}, nil
+	}
+
+	return nil, fmt.Errorf("task not found: task_id=%s", taskID)
+}

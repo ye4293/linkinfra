@@ -12,6 +12,9 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
+	// 写操作和有副作用的 GET 记审计（user_audit_logs）。挂在整个 /api 上，新接口自动留痕。
+	apiRouter.Use(middleware.BehaviorAudit())
+	apiRouter.Use(middleware.NormalizePagination())
 	{
 		apiRouter.GET("/status", controller.GetStatus)
 		apiRouter.POST("/newsletter/subscribe", middleware.CriticalRateLimit(), controller.SubscribeNewsletter)
@@ -35,6 +38,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/verification", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendEmailVerification)
 		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendPasswordResetEmail)
 		apiRouter.POST("/user/reset", middleware.CriticalRateLimit(), controller.ResetPassword)
+		apiRouter.GET("/user/reset/confirm", middleware.CriticalRateLimit(), controller.ResetPasswordConfirmPage)
+		apiRouter.POST("/user/reset/confirm", middleware.CriticalRateLimit(), controller.ResetPasswordConfirm)
 		// OAuth 只保留前端（next-auth）直传的这两条：next-auth 自己完成与
 		// GitHub / Google 的跳转与 code 交换，后端只接收已认证的用户信息。
 		// 老的重定向流程（/oauth/state、/oauth/{provider}、
@@ -104,6 +109,11 @@ func SetApiRouter(router *gin.Engine) {
 			subUserRoute.GET("/logs", controller.GetSubUserLogs)
 			subUserRoute.GET("/logs/stat", controller.GetSubUserLogsStat)
 			subUserRoute.GET("/:id", controller.GetSubUser)
+		}
+		auditRoute := apiRouter.Group("/audit")
+		{
+			auditRoute.GET("/events", middleware.AdminAuth(), controller.GetUserAuditLogs)
+			auditRoute.GET("/events/self", middleware.UserAuth(), controller.GetSelfUserAuditLogs)
 		}
 		affRoute := apiRouter.Group("/aff")
 		affRoute.Use(middleware.AdminAuth())

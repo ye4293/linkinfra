@@ -67,7 +67,7 @@ func SearchTopUps(userId int, tradeNo string, page int, pageSize int) (topups []
 		tx = tx.Where("user_id = ?", userId)
 	}
 	if tradeNo != "" {
-		tx = tx.Where("trade_no "+likeOp()+" ?", "%"+tradeNo+"%")
+		tx = tx.Where(likeClause("trade_no"), likeContains(tradeNo))
 	}
 	err = tx.Count(&total).Error
 	if err != nil {

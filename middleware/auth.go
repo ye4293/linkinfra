@@ -65,13 +65,11 @@ func resolveConsoleUser(c *gin.Context) (user *model.User, credential consoleCre
 		if err != nil {
 			return nil, consoleCredentialSession, err
 		}
-		// 子用户：会话是在它现在的 access token 之下登录的才算数。主用户重置它的密码时会换掉 access token，
-		// 这之前登录的会话随之失效（否则它可以用旧会话把密码再改回来）。会话里没有指纹的
-		// （滚动发布期间在旧版本的实例上登录的）照旧放行。
-		if user.ParentId != 0 {
-			if tag, ok := session.Get(model.SessionKeyTokenTag).(string); ok && tag != model.SessionTokenTag(user.AccessToken) {
-				return nil, consoleCredentialSession, nil
-			}
+		// 会话是在用户现在的 access token 之下登录的才算数。改密码、找回密码、重新生成 token、
+		// 主用户重置子用户的密码都会换掉 access token，这之前登录的会话（包括被盗的 cookie）随之失效。
+		// 会话里没有指纹的（滚动发布期间在旧版本的实例上登录的）照旧放行。
+		if tag, ok := session.Get(model.SessionKeyTokenTag).(string); ok && tag != model.SessionTokenTag(user.AccessToken) {
+			return nil, consoleCredentialSession, nil
 		}
 		return user, consoleCredentialSession, nil
 	}
@@ -159,11 +157,27 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Set("username", user.Username)
 	c.Set("role", user.Role)
 	c.Set("id", user.Id)
+	c.Set(ctxKeyAuthMethod, credential.auditName())
 	c.Set(personalAccessTokenContextKey, credential == consoleCredentialPersonalAccessToken)
 	c.Set(personalAccessTokenPasswordTagContextKey, user.PersonalAccessTokenPasswordTag())
 	// 所属主用户的 id，主用户自己是 0（见 MainAccountOnly）。
 	c.Set(ctxKeyParentId, user.ParentId)
 	c.Next()
+}
+
+// ctxKeyAuthMethod 记录这次请求用的是哪种登录凭据（写进审计日志）。
+const ctxKeyAuthMethod = "auth_method"
+
+func (credential consoleCredential) auditName() string {
+	switch credential {
+	case consoleCredentialSession:
+		return "session"
+	case consoleCredentialAccessToken:
+		return "access_token"
+	case consoleCredentialPersonalAccessToken:
+		return "personal_access_token"
+	}
+	return ""
 }
 
 // ctxKeyParentId 是 gin 上下文里存当前用户所属主用户 id 的 key。

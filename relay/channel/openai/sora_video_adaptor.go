@@ -13,9 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"context"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	"github.com/songquanpeng/one-api/relay/model"
@@ -111,7 +113,8 @@ func (a *VideoAdaptor) handleRemixRequest(c *gin.Context, meta *util.RelayMeta) 
 	log.Printf("sora-remix-request: model=%s, video_id=%s, prompt=%s", remixReq.Model, remixReq.VideoID, remixReq.Prompt)
 
 	// Look up the original video task to get the original channel info.
-	videoTask, err := dbmodel.GetVideoTaskByVideoId(remixReq.VideoID)
+	// 只能 remix 当前用户自己的视频：别人的视频与不存在的视频返回同样的错误。
+	videoTask, err := dbmodel.GetVideoTaskByVideoIdAndUserId(remixReq.VideoID, meta.UserId)
 	if err != nil {
 		return nil, ErrorWrapper(
 			fmt.Errorf("video_id not found: %s", remixReq.VideoID),
@@ -681,8 +684,9 @@ func calcSoraQuota(modelName string, secondsStr string, size string) int64 {
 		pricePerSecond = 0.10
 	}
 
+	// 计费是“每秒单价 × 秒数”：负数会算出负的费用，超大的值没有意义，都按默认处理。
 	seconds, err := strconv.Atoi(secondsStr)
-	if err != nil || seconds == 0 {
+	if err != nil || seconds <= 0 || seconds > 600 {
 		seconds = 4
 		log.Printf("Invalid seconds value '%s', using default 4", secondsStr)
 	}
@@ -706,23 +710,15 @@ func soraHandleInputReference(writer *multipart.Writer, inputReference string) e
 	return soraHandleInputReferenceBase64(writer, inputReference)
 }
 
+// soraMaxInputReferenceBytes input_reference 从 URL 下载的大小上限。
+const soraMaxInputReferenceBytes = 50 << 20
+
 func soraHandleInputReferenceURL(writer *multipart.Writer, url string) error {
-	resp, err := http.Get(url)
+	// input_reference 来自用户：严格客户端（不能连内网和云元数据），大小有上限，错误里不带网络细节。
+	fileData, contentType, err := safehttp.GetUserURL(context.Background(), url, soraMaxInputReferenceBytes)
 	if err != nil {
 		return fmt.Errorf("failed to download input_reference from URL: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("failed to download input_reference: HTTP %d", resp.StatusCode)
-	}
-
-	fileData, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("failed to read file data: %w", err)
-	}
-
-	contentType := resp.Header.Get("Content-Type")
 
 	filename := ""
 	if strings.Contains(contentType, "image/jpeg") || strings.Contains(contentType, "image/jpg") {

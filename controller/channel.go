@@ -15,6 +15,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/channel/baidu"
 	"github.com/songquanpeng/one-api/relay/channel/vercel"
@@ -167,6 +168,21 @@ func GetChannel(c *gin.Context) {
 	})
 }
 
+// validateChannelBaseURL 检查渠道的 base_url：只能是 http / https，不能指向云元数据，默认也不能指向
+// 内网（自建在内网的上游设置 ALLOW_PRIVATE_UPSTREAM=true）。返回给前端的错误信息，合法时为空。
+//
+// one-api 在 2026-12-20 被入侵后，攻击者就是用 root 账号建了 base_url 指向 169.254.169.254 和内网地址
+// 的渠道，再通过渠道测试和模型拉取探测内网。域名在这里不解析，连接时由 safehttp 的拨号器检查。
+func validateChannelBaseURL(baseURL *string) string {
+	if baseURL == nil || strings.TrimSpace(*baseURL) == "" {
+		return ""
+	}
+	if err := safehttp.ValidateUpstreamURL(*baseURL); err != nil {
+		return "Invalid base URL: " + err.Error() + ". Set ALLOW_PRIVATE_UPSTREAM=true to use an upstream on a private network."
+	}
+	return ""
+}
+
 func AddChannel(c *gin.Context) {
 	// 创建临时结构来接收前端数据，包括多密钥配置
 	var requestData struct {
@@ -185,6 +201,10 @@ func AddChannel(c *gin.Context) {
 	}
 
 	channel := requestData.Channel
+	if msg := validateChannelBaseURL(channel.BaseURL); msg != "" {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": msg})
+		return
+	}
 
 	channel.CreatedTime = helper.GetTimestamp()
 
@@ -654,6 +674,13 @@ func UpdateChannel(c *gin.Context) {
 			"message": err.Error(),
 		})
 		return
+	}
+
+	if _, submitted := rawBody["base_url"]; submitted {
+		if msg := validateChannelBaseURL(requestData.Channel.BaseURL); msg != "" {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": msg})
+			return
+		}
 	}
 
 	// 获取现有渠道信息
@@ -1737,6 +1764,10 @@ func FetchModels(c *gin.Context) {
 		key = strings.TrimSpace(key)
 	}
 
+	if msg := validateChannelBaseURL(&req.BaseURL); msg != "" {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": msg})
+		return
+	}
 	models, err := fetchUpstreamModelList(req.Type, req.BaseURL, key)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{

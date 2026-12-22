@@ -271,7 +271,8 @@ func RelayAliVideoResult(c *gin.Context) {
 	ctx := c.Request.Context()
 	taskID := c.Param("taskId")
 
-	videoTask, err := dbmodel.GetVideoTaskById(taskID)
+	// 只查当前用户自己的任务：别人的任务按“不存在”处理，不返回缓存地址，也不请求上游
+	videoTask, err := dbmodel.GetVideoTaskByIdAndUserId(taskID, c.GetInt("id"))
 	if err != nil {
 		respondError(c, fmt.Errorf("task not found: %s", taskID), "task_not_found", http.StatusNotFound)
 		return

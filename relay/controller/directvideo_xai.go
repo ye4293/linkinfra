@@ -88,7 +88,8 @@ func GetXaiVideoResult(c *gin.Context, requestId string) {
 	ctx := c.Request.Context()
 	logger.Debugf(ctx, "[xAI Video] GetResult - requestId=%s", requestId)
 
-	task, err := dbmodel.GetVideoTaskById(requestId)
+	// 只查当前用户自己的任务
+	task, err := dbmodel.GetVideoTaskByIdAndUserId(requestId, c.GetInt("id"))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "video task not found: " + err.Error()})
 		return

@@ -305,3 +305,20 @@ func UpdateVideoCredentials(taskId string, credentials string) error {
 
 	return nil
 }
+
+// ClaimVideoQuotaSettlement 把任务记录的额度从 preQuota 改成 actualQuota（按实际用量结算）。
+// 返回 true 表示这次调用完成了结算，调用方据此按差额补扣或退还；返回 false 表示已经结算过
+// （或另一个请求正在同时结算）。
+//
+// 查询结果的接口每次都会走结算逻辑，不以记录上的额度为条件的话，每查一次就再结算一次：
+// 实际用量低于预扣时，用户反复查询就能反复拿到退款。
+func ClaimVideoQuotaSettlement(id int64, preQuota int64, actualQuota int64) (bool, error) {
+	if preQuota == actualQuota {
+		return false, nil
+	}
+	result := DB.Model(&Video{}).Where("id = ? AND quota = ?", id, preQuota).Update("quota", actualQuota)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}

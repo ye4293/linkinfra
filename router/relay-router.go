@@ -160,9 +160,10 @@ func SetRelayRouter(router *gin.Engine) {
 	// POST 创建任务：需要 TokenAuth + Distribute（渠道选择）
 	doubaoV2CreateRouter := router.Group("/doubao/api/v3/contents/generations")
 	doubaoV2CreateRouter.Use(middleware.TokenAuth(), middleware.Distribute()).POST("/tasks", controller.RelayDoubaoVideoCreate)
-	// GET 查询任务：渠道信息来自 DB，不需要 Distribute；单独建 group 避免继承 POST 的中间件链
+	// GET 查询任务：渠道信息来自 DB，不需要 Distribute；单独建 group 避免继承 POST 的中间件链。
+	// 需要 TokenAuth：handler 按令牌所属用户限定只能查自己的任务。
 	doubaoV2QueryRouter := router.Group("/doubao/api/v3/contents/generations")
-	doubaoV2QueryRouter.GET("/tasks/:taskId", controller.RelayDoubaoVideoResult)
+	doubaoV2QueryRouter.Use(middleware.TokenAuth()).GET("/tasks/:taskId", controller.RelayDoubaoVideoResult)
 
 	// 豆包回调路由（无需鉴权，来自豆包上游）
 	doubaoCallbackRouter := router.Group("/doubao/internal")

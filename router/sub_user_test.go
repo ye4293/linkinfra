@@ -525,11 +525,11 @@ func TestSubUserSessionFollowsAccessToken(t *testing.T) {
 	env.setUserColumns(member.Id, map[string]interface{}{"status": common.UserStatusDisabled})
 	require.False(t, legacy.get("/api/user/self").Success)
 
-	// 主用户的会话不看指纹：access token 换了，会话照旧（原有的行为）。
+	// 主用户的会话同样跟着 access token：token 换了（改密码、找回密码、被盗后重新生成），旧会话失效。
 	ownerBrowser := env.browser()
 	require.True(t, ownerBrowser.login("owner").Success)
 	env.setUserColumns(owner.Id, map[string]interface{}{"access_token": "owner-token-rotated"})
-	require.True(t, ownerBrowser.get("/api/user/self").Success)
+	require.False(t, ownerBrowser.get("/api/user/self").Success)
 }
 
 // 禁用子用户立即生效：API key、控制台和登录都不能用；启用后恢复。
@@ -760,8 +760,8 @@ func TestListSubUsers(t *testing.T) {
 	require.Equal(t, []string{"ops-cara"}, usernamesOf(env.listMembers(owner, "?keyword=Lead").List))
 	require.Empty(t, env.listMembers(owner, "?keyword=zed").List, "搜不到别人的子用户")
 	require.Empty(t, env.listMembers(owner, "?keyword=deleted_").List, "搜不到已删除的子用户")
-	// 关键词里的通配符不会绕过归属条件。
-	require.Len(t, env.listMembers(owner, "?keyword=%25").List, 4)
+	// 关键词里的通配符按字面匹配（不是“全部”），也不会绕过归属条件。
+	require.Empty(t, env.listMembers(owner, "?keyword=%25").List)
 
 	// 按状态筛选。
 	require.Equal(t, []string{"dev-ben"}, usernamesOf(env.listMembers(owner, "?status=2").List))

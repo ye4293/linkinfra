@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -180,7 +181,8 @@ func RelayDoubaoVideoResult(c *gin.Context) {
 	ctx := c.Request.Context()
 	taskID := c.Param("taskId")
 
-	videoTask, err := dbmodel.GetVideoTaskById(taskID)
+	// 只查当前用户自己的任务：别人的任务按“不存在”处理，不返回缓存地址，也不请求上游
+	videoTask, err := dbmodel.GetVideoTaskByIdAndUserId(taskID, c.GetInt("id"))
 	if err != nil {
 		respondError(c, fmt.Errorf("task not found: %s", taskID), "task_not_found", http.StatusNotFound)
 		return
@@ -233,11 +235,27 @@ func buildDoubaoCachedResponse(v *dbmodel.Video) map[string]interface{} {
 
 // ─── 共享：任务状态更新 ────────────────────────────────────────────────────────
 
-// updateDoubaoTaskStatus 处理状态变更并更新 DB（GET handler 和 callback handler 共用）
+// isDoubaoTerminalStatus 判断任务是否已到终态。终态之后状态不再变化：
+// 退款只在 processing→failed 这一步发生，允许终态回退的话同一个任务可以被反复退款。
+func isDoubaoTerminalStatus(status string) bool {
+	return status == "succeed" || status == "failed"
+}
+
+// updateDoubaoTaskStatus 处理状态变更并更新 DB（查询、回调、轮询共用）。
+//
+// queryResp 必须来自用我们自己的渠道 key 向上游查询的结果，不能是回调请求体：
+// 回调接口没有鉴权，请求体谁都能伪造。
+//
+// 写库带上读到的旧状态作条件：GET 查询、回调和轮询可能同时处理同一个任务，
+// 只有真正把状态改掉的那一次（RowsAffected == 1）才执行退款。
 func updateDoubaoTaskStatus(ctx context.Context, taskID string, videoTask *dbmodel.Video, queryResp *doubaomodel.DoubaoVideoResult) {
 	dbStatus := mapDoubaoStatus(queryResp.Status)
 
 	if dbStatus == videoTask.Status {
+		return
+	}
+	if isDoubaoTerminalStatus(videoTask.Status) {
+		logger.Warn(ctx, fmt.Sprintf("[doubao] ignore status change of a finished task: task_id=%s, %s -> %s", taskID, videoTask.Status, dbStatus))
 		return
 	}
 
@@ -255,18 +273,23 @@ func updateDoubaoTaskStatus(ctx context.Context, taskID string, videoTask *dbmod
 		updates["result"] = string(raw)
 	}
 
-	if err := dbmodel.DB.Model(&dbmodel.Video{}).
-		Where("task_id = ?", taskID).
-		Updates(updates).Error; err != nil {
-		logger.Error(ctx, fmt.Sprintf("[doubao] update task status failed: task_id=%s, %v", taskID, err))
+	result := dbmodel.DB.Model(&dbmodel.Video{}).
+		Where("task_id = ? AND provider = ? AND status = ?", taskID, doubaoVideoProvider, videoTask.Status).
+		Updates(updates)
+	if result.Error != nil {
+		logger.Error(ctx, fmt.Sprintf("[doubao] update task status failed: task_id=%s, %v", taskID, result.Error))
+		return
+	}
+	if result.RowsAffected == 0 {
+		// 别的请求已经先一步改了状态，由它负责后续处理。
+		logger.Info(ctx, fmt.Sprintf("[doubao] status already changed by another request: task_id=%s", taskID))
 		return
 	}
 
 	logger.Info(ctx, fmt.Sprintf("[doubao] status updated: task_id=%s, %s -> %s", taskID, videoTask.Status, dbStatus))
 
-	// 失败时异步退款补偿
 	if dbStatus == "failed" && videoTask.Status == "processing" {
-		go compensateDoubaoTask(taskID, videoTask)
+		compensateDoubaoTask(taskID, videoTask)
 	}
 }
 
@@ -294,47 +317,115 @@ func compensateDoubaoTask(taskID string, v *dbmodel.Video) {
 
 // ─── 回调 Handler ─────────────────────────────────────────────────────────────
 
-// HandleDoubaoCallback 接收豆包上游的任务完成回调
-// 回调体格式与查询响应相同（DoubaoVideoResult）
+// doubaoCallbackMaxBody 回调请求体上限。正常回调只有几 KB，接口不需要鉴权，不能无限读。
+const doubaoCallbackMaxBody = 64 << 10
+
+// doubaoCallbackRefreshInterval 同一个任务两次因回调去查上游的最小间隔，
+// 防止有人刷回调接口，借我们的渠道 key 放大上游请求。
+const doubaoCallbackRefreshInterval = 5 * time.Second
+
+var doubaoCallbackLastRefresh sync.Map // task_id -> time.Time
+
+// HandleDoubaoCallback 接收豆包上游的任务完成回调。
+//
+// 这个接口不需要鉴权（豆包不会带我们的凭证），请求体谁都能伪造，所以回调内容一概不信：
+// 只把它当作“这个任务可能有变化”的通知，再用渠道 key 向上游查询真实状态。
+// 伪造的回调最多让我们多查一次上游，改不了任务状态，也触发不了退款。
 func HandleDoubaoCallback(c *gin.Context) {
 	ctx := c.Request.Context()
 
-	bodyBytes, err := c.GetRawData()
+	bodyBytes, err := io.ReadAll(io.LimitReader(c.Request.Body, doubaoCallbackMaxBody+1))
 	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("[doubao-callback] read body error: %v", err))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
 		return
 	}
+	if len(bodyBytes) > doubaoCallbackMaxBody {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "payload too large"})
+		return
+	}
 
-	logger.Info(ctx, fmt.Sprintf("[doubao-callback] received: %s", string(bodyBytes)))
-
-	adaptor := &doubaomodel.VideoAdaptor{}
-	callbackResp, err := adaptor.ParseQueryResponse(bodyBytes)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("[doubao-callback] parse error: %v, body: %s", err, string(bodyBytes)))
+	var payload struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
 		return
 	}
-
-	taskID := callbackResp.ID
+	taskID := payload.ID
 	if taskID == "" {
-		logger.Error(ctx, fmt.Sprintf("[doubao-callback] missing task id, body: %s", string(bodyBytes)))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "missing task id"})
 		return
 	}
+	logger.Info(ctx, fmt.Sprintf("[doubao-callback] received: task_id=%q, claimed_status=%q", truncateForLog(taskID, 128), truncateForLog(payload.Status, 32)))
 
 	videoTask, err := dbmodel.GetVideoTaskById(taskID)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("[doubao-callback] task not found: task_id=%s, err=%v", taskID, err))
+	if err != nil || videoTask.Provider != doubaoVideoProvider {
 		// 仍返回 200，避免豆包重试
 		c.JSON(http.StatusOK, gin.H{"message": "ok"})
 		return
 	}
+	if videoTask.Status != "processing" {
+		c.JSON(http.StatusOK, gin.H{"message": "ok"})
+		return
+	}
 
-	logger.Info(ctx, fmt.Sprintf("[doubao-callback] task_id=%s, status=%s", taskID, callbackResp.Status))
-	updateDoubaoTaskStatus(ctx, taskID, videoTask, callbackResp)
+	now := time.Now()
+	if last, ok := doubaoCallbackLastRefresh.Load(taskID); ok && now.Sub(last.(time.Time)) < doubaoCallbackRefreshInterval {
+		c.JSON(http.StatusOK, gin.H{"message": "ok"})
+		return
+	}
+	doubaoCallbackLastRefresh.Store(taskID, now)
 
+	if err := refreshDoubaoTask(ctx, videoTask); err != nil {
+		logger.Error(ctx, fmt.Sprintf("[doubao-callback] refresh task failed: task_id=%s, err=%v", taskID, err))
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "ok"})
+}
+
+// doubaoQueryMaxBody 上游查询响应的读取上限。
+const doubaoQueryMaxBody = 1 << 20
+
+// refreshDoubaoTask 用渠道 key 向豆包查询任务的真实状态并写回 DB（回调和轮询共用）。
+func refreshDoubaoTask(ctx context.Context, task *dbmodel.Video) error {
+	channel, err := dbmodel.GetChannelById(task.ChannelId, true)
+	if err != nil {
+		return fmt.Errorf("get channel %d: %w", task.ChannelId, err)
+	}
+
+	adaptor := &doubaomodel.VideoAdaptor{}
+	resp, err := adaptor.DoQuery(ctx, buildDoubaoMeta(channel), task.TaskId)
+	if err != nil {
+		return fmt.Errorf("query upstream: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, doubaoQueryMaxBody))
+	if err != nil {
+		return fmt.Errorf("read upstream response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+
+	queryResp, err := adaptor.ParseQueryResponse(respBody)
+	if err != nil {
+		return fmt.Errorf("parse upstream response: %w", err)
+	}
+	if queryResp.ID != "" && queryResp.ID != task.TaskId {
+		return fmt.Errorf("upstream returned task %q", queryResp.ID)
+	}
+
+	updateDoubaoTaskStatus(ctx, task.TaskId, task, queryResp)
+	return nil
+}
+
+// truncateForLog 截断写进日志的外部输入，避免超长内容撑爆日志。
+func truncateForLog(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "...(truncated)"
 }
 
 // ─── 工具函数 ─────────────────────────────────────────────────────────────────
@@ -425,34 +516,7 @@ func pollSingleDoubaoVideoTask(ctx context.Context, task dbmodel.Video) {
 		}
 	}()
 
-	channel, err := dbmodel.GetChannelById(task.ChannelId, true)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("[doubao-poller] get channel failed: task_id=%s, channel_id=%d, err=%v", task.TaskId, task.ChannelId, err))
-		return
+	if err := refreshDoubaoTask(ctx, &task); err != nil {
+		logger.Error(ctx, fmt.Sprintf("[doubao-poller] refresh task failed: task_id=%s, err=%v", task.TaskId, err))
 	}
-
-	adaptor := &doubaomodel.VideoAdaptor{}
-	meta := buildDoubaoMeta(channel)
-
-	resp, err := adaptor.DoQuery(ctx, meta, task.TaskId)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("[doubao-poller] request failed: task_id=%s, err=%v", task.TaskId, err))
-		return
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("[doubao-poller] read response failed: task_id=%s, err=%v", task.TaskId, err))
-		return
-	}
-
-	queryResp, err := adaptor.ParseQueryResponse(respBody)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("[doubao-poller] parse response failed: task_id=%s, err=%v", task.TaskId, err))
-		return
-	}
-
-	logger.Info(ctx, fmt.Sprintf("[doubao-poller] polled: task_id=%s, status=%s", task.TaskId, queryResp.Status))
-	updateDoubaoTaskStatus(ctx, task.TaskId, &task, queryResp)
 }

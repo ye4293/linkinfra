@@ -99,7 +99,7 @@ func GetAllUsers(startIdx int, num int) (users []*User, err error) {
 }
 
 func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (users []*User, total int64, err error) {
-	likeKeyword := "%" + keyword + "%"
+	likeKeyword := likeContains(keyword)
 	// 统一走 helper.String2Int：id 是整型列，直接把用户输入的字符串比给它
 	// 在 PG 上会报 invalid input syntax for type integer。
 	//
@@ -108,7 +108,7 @@ func SearchUsersAndCount(keyword string, page int, pageSize int, status *int) (u
 	// 与 channel.go / redemption.go / log.go 的处理方式对齐。
 	read := beginUserRead()
 	query := DB.Omit(read.omits()...).
-		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
+		Where("id = ? or "+likeClause("username")+" or "+likeClause("email")+" or "+likeClause("display_name"),
 			helper.String2Int(keyword), likeKeyword, likeKeyword, likeKeyword)
 	if status != nil {
 		query = query.Where("status = ?", *status)
@@ -133,8 +133,8 @@ func SearchUsers(keyword string) (users []*User, err error) {
 	// 同上：统一用 String2Int，不再为 PG 砍掉 id 搜索
 	read := beginUserRead()
 	err = DB.Omit(read.omits()...).
-		Where("id = ? or username "+likeOp()+" ? or email "+likeOp()+" ? or display_name "+likeOp()+" ?",
-			helper.String2Int(keyword), keyword+"%", keyword+"%", keyword+"%").
+		Where("id = ? or "+likeClause("username")+" or "+likeClause("email")+" or "+likeClause("display_name"),
+			helper.String2Int(keyword), likePrefix(keyword), likePrefix(keyword), likePrefix(keyword)).
 		Find(&users).Error
 	read.fill(users...)
 	return users, err
@@ -524,6 +524,28 @@ const SessionKeyTokenTag = "token_tag"
 func SessionTokenTag(accessToken string) string {
 	sum := sha256.Sum256([]byte(accessToken))
 	return hex.EncodeToString(sum[:8])
+}
+
+// ErrCurrentPasswordIncorrect 修改密码时提交的当前密码不对。
+var ErrCurrentPasswordIncorrect = errors.New("The current password is incorrect")
+
+// ErrNoPasswordSet 账号还没有密码（GitHub / Google 登录创建的账号），不能在个人设置里直接设置：
+// 否则拿到这个账号 token 的人可以给它设一个自己知道的密码。要通过邮箱找回密码来设置。
+var ErrNoPasswordSet = errors.New("This account has no password yet. Use \"Forgot password\" on the sign-in page to set one by email")
+
+// VerifyCurrentPassword 校验用户当前的密码。
+func VerifyCurrentPassword(id int, password string) error {
+	var hash string
+	if err := DB.Model(&User{}).Where("id = ?", id).Select("password").Scan(&hash).Error; err != nil {
+		return err
+	}
+	if hash == "" {
+		return ErrNoPasswordSet
+	}
+	if password == "" || !common.ValidatePasswordAndHash(password, hash) {
+		return ErrCurrentPasswordIncorrect
+	}
+	return nil
 }
 
 // RegenerateUserAccessToken 给用户换一个新的 access token 并返回它，旧的立即失效。只写这一列。

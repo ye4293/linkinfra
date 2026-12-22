@@ -236,12 +236,12 @@ func looksLikeTaskID(s string) bool {
 	return strings.Contains(s, "-") || len(s) > 10
 }
 
-// buildCallbackURL 构建回调URL
-func buildCallbackURL() (string, error) {
+// buildCallbackURL 构建带签名的回调URL
+func buildCallbackURL(task *kling.TaskWrapper) (string, error) {
 	if config.ServerAddress == "" {
 		return "", fmt.Errorf("invalid server address")
 	}
-	return fmt.Sprintf("%s/kling/internal/callback", config.ServerAddress), nil
+	return kling.BuildSignedCallbackURL(config.ServerAddress, task.CallbackKind(), task.GetID()), nil
 }
 
 // RelayKlingVideo 处理 Kling 视频/音频/图片生成请求（统一入口）
@@ -306,7 +306,7 @@ func processAsyncTask(c *gin.Context, req *klingRequest) {
 	}
 
 	// 构建回调URL
-	callbackURL, err := buildCallbackURL()
+	callbackURL, err := buildCallbackURL(task)
 	if err != nil {
 		task.MarkFailed(c.Request.Context(), "invalid server address")
 		respondError(c, err, "invalid_server_address", http.StatusInternalServerError)
@@ -463,13 +463,28 @@ func RelayKlingVideoResult(c *gin.Context) {
 	controller.GetKlingVideoResult(c, taskID)
 }
 
-// HandleKlingCallback 处理 Kling 回调通知（统一处理）
+// klingCallbackMaxBody 回调请求体上限。接口不需要鉴权，不能无限读。
+const klingCallbackMaxBody = 256 << 10
+
+// HandleKlingCallback 处理 Kling 回调通知（统一处理）。
+//
+// 回调地址带签名（见 kling.BuildSignedCallbackURL），按地址里的任务 id 找任务；
+// 回调体里的 external_task_id 不再使用：它是我们的自增 id，谁都能填。
 func HandleKlingCallback(c *gin.Context) {
-	// 读取原始body
-	bodyBytes, err := c.GetRawData()
+	auth, err := kling.AuthenticateCallback(c.Request.URL.Query(), time.Now())
 	if err != nil {
-		logger.Error(c, fmt.Sprintf("Kling callback read body error: %v", err))
+		logger.Warn(c, fmt.Sprintf("Kling callback rejected: %v, ip=%s", err, c.ClientIP()))
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(c.Request.Body, klingCallbackMaxBody+1))
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
+		return
+	}
+	if len(bodyBytes) > klingCallbackMaxBody {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "payload too large"})
 		return
 	}
 
@@ -480,32 +495,32 @@ func HandleKlingCallback(c *gin.Context) {
 		return
 	}
 
-	logger.Info(c, fmt.Sprintf("Kling callback received: task_id=%s, external_task_id=%s, status=%s",
-		notification.TaskID, notification.ExternalTaskID, notification.TaskStatus))
+	logger.Info(c, fmt.Sprintf("Kling callback received: task_id=%s, status=%s, signed=%t, kind=%s, tid=%d",
+		notification.TaskID, notification.TaskStatus, auth.Signed, auth.Kind, auth.ID))
 
-	// 使用 TaskManager 查找任务（自动 Fallback）
 	taskManager := kling.NewTaskManager()
 	var task *kling.TaskWrapper
-
-	// 1. 先尝试通过 external_task_id 查找
-	if notification.ExternalTaskID != "" {
-		task, _ = taskManager.FindTaskByExternalID(notification.ExternalTaskID, "")
-	}
-
-	// 2. 如果没找到，通过 task_id 查找（自动 Fallback Video->Image）
-	if task == nil && notification.TaskID != "" {
+	if auth.Signed {
+		task, _ = taskManager.FindTaskByCallbackAuth(auth)
+		// 任务已经拿到可灵的 task_id 时，回调里的 task_id 必须一致。
+		if task != nil && task.GetTaskID() != "" && notification.TaskID != "" && notification.TaskID != task.GetTaskID() {
+			logger.Warn(c, fmt.Sprintf("Kling callback task_id mismatch: tid=%d, expected=%s, got=%s", auth.ID, task.GetTaskID(), notification.TaskID))
+			c.JSON(http.StatusBadRequest, gin.H{"error": "task mismatch"})
+			return
+		}
+	} else if notification.TaskID != "" {
+		// 宽限期内放行的旧版未签名回调：只按可灵的 task_id 找，扣费金额不信，按系统规则计费。
+		notification.FinalUnitDeduction = ""
 		task, _ = taskManager.FindTaskByTaskID(notification.TaskID)
 	}
 
-	// 3. 都没找到，返回错误
 	if task == nil {
-		logger.Error(c, fmt.Sprintf("Kling callback task not found: task_id=%s, external_task_id=%s",
-			notification.TaskID, notification.ExternalTaskID))
+		logger.Error(c, fmt.Sprintf("Kling callback task not found: task_id=%s, kind=%s, tid=%d",
+			notification.TaskID, auth.Kind, auth.ID))
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
 		return
 	}
 
-	// 4. 统一处理回调
 	handleCallback(c, task, &notification)
 }
 
@@ -524,6 +539,21 @@ func handleCallback(c *gin.Context, task *kling.TaskWrapper, notification *kling
 	// 直接保存 Kling 回调的原始 JSON（不做转换，不生成虚假的 request_id）
 	notificationBytes, _ := json.Marshal(notification)
 	task.SetResult(string(notificationBytes))
+
+	// 终态先原子地“抢占”：可灵会重发回调，并发的两次成功回调只能有一次扣费。
+	if kling.IsFinalStatus(notification.TaskStatus) {
+		claimed, err := task.ClaimFinalStatus(notification.TaskStatus)
+		if err != nil {
+			logger.Error(c, fmt.Sprintf("Kling callback claim status failed: task_id=%s, error=%v", taskID, err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+			return
+		}
+		if !claimed {
+			logger.Info(c, fmt.Sprintf("Kling callback already processed: task_id=%s", taskID))
+			c.JSON(http.StatusOK, gin.H{"message": "already processed"})
+			return
+		}
+	}
 
 	// 处理成功状态
 	if notification.TaskStatus == kling.TaskStatusSucceed {
@@ -659,16 +689,12 @@ func handleCallback(c *gin.Context, task *kling.TaskWrapper, notification *kling
 		logger.Info(c, fmt.Sprintf("Kling callback task failed: task_id=%s, reason=%s", taskID, notification.TaskStatusMsg))
 
 	} else {
-		// 其他状态（processing等），更新状态但不扣费
+		// 其他状态（processing等），更新状态但不扣费。
+		// 只改这两列并以“未结束”为条件：整行 Save 会把并发写入的终态覆盖回处理中。
 		task.SetStatus(notification.TaskStatus)
-
-		if video := task.GetVideo(); video != nil {
-			video.TotalDuration = int64(time.Now().Unix() - video.CreatedAt)
-		} else if image := task.GetImage(); image != nil {
-			image.TotalDuration = int(time.Now().Unix() - image.CreatedAt)
+		if err := task.UpdateProgressIfNotFinal(notification.TaskStatus, string(notificationBytes)); err != nil {
+			logger.Error(c, fmt.Sprintf("Kling callback update progress failed: task_id=%s, error=%v", taskID, err))
 		}
-
-		task.Update()
 	}
 
 	// 向用户的回调地址发送通知（如果配置了 callback_url）

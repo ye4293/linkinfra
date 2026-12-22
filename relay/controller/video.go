@@ -930,7 +930,8 @@ func mapTaskStatusRunway(status string) string {
 }
 
 func GetVideoResult(c *gin.Context, taskId string) *model.ErrorWithStatusCode {
-	videoTask, err := dbmodel.GetVideoTaskById(taskId)
+	// 只查当前用户自己的任务：别人的任务和不存在的任务返回同样的结果，且不会请求上游、不会触发结算。
+	videoTask, err := dbmodel.GetVideoTaskByIdAndUserId(taskId, c.GetInt("id"))
 	if err != nil {
 		return openai.ErrorWrapper(
 			fmt.Errorf("failed to get video: %v", err),
@@ -1495,6 +1496,11 @@ func handleMinimaxResponse(c *gin.Context, channel *dbmodel.Channel, taskId stri
 	return nil
 }
 
+// UpdateVideoTaskStatus 把任务改成上游查询到的状态，返回调用方是否需要给这个任务退款。
+//
+// 写库以读到的旧状态为条件：用户可以并发查询同一个任务，不加条件的话每个请求都读到“处理中”、
+// 都把它改成失败、都退一次款。只有真正把状态改掉的那个请求负责退款。
+// 失败（已经退过款）之后状态不再变化，否则之后再失败一次又会退款。
 func UpdateVideoTaskStatus(taskid string, status string, failreason string) bool {
 	videoTask, err := dbmodel.GetVideoTaskById(taskid)
 	if err != nil {
@@ -1502,66 +1508,36 @@ func UpdateVideoTaskStatus(taskid string, status string, failreason string) bool
 		return false
 	}
 
-	// 记录原始状态
 	oldStatus := videoTask.Status
-
-	// 检查状态是否真的发生了变化
 	if oldStatus == status {
-		log.Printf("Task %s status unchanged: %s", taskid, status)
+		return false
+	}
+	if oldStatus == "failed" {
+		log.Printf("Task %s already failed, ignore status %q", taskid, status)
 		return false
 	}
 
-	// 更新字段
-	videoTask.Status = status
-	if failreason != "" {
-		videoTask.FailReason = failreason
+	updateFields := map[string]interface{}{
+		"status":         status,
+		"total_duration": time.Now().Unix() - videoTask.CreatedAt,
 	}
-
-	// 计算总耗时（秒）
-	videoTask.TotalDuration = time.Now().Unix() - videoTask.CreatedAt
-
-	// 尝试更新数据库
-	err = videoTask.Update()
-	if err != nil {
-		log.Printf("Failed to update video task %s using model method: %v", taskid, err)
-
-		// 如果Update失败，尝试直接使用SQL更新作为回退方案
-		log.Printf("Attempting direct SQL update for task %s", taskid)
-		updateFields := map[string]interface{}{
-			"status":         status,
-			"total_duration": time.Now().Unix() - videoTask.CreatedAt,
-		}
-		if failreason != "" {
-			updateFields["fail_reason"] = failreason
-		}
-
-		result := dbmodel.DB.Model(&dbmodel.Video{}).
-			Where("task_id = ?", taskid).
-			Updates(updateFields)
-
-		if result.Error != nil {
-			log.Printf("Direct SQL update also failed for task %s: %v", taskid, result.Error)
-			return false
-		}
-
-		if result.RowsAffected == 0 {
-			log.Printf("No rows affected for task %s update - record may not exist", taskid)
-			return false
-		}
-
-		log.Printf("Direct SQL update successful for task %s, affected rows: %d", taskid, result.RowsAffected)
-	} else {
-		log.Printf("Model update successful for task %s", taskid)
+	if failreason != "" {
+		updateFields["fail_reason"] = failreason
+	}
+	result := dbmodel.DB.Model(&dbmodel.Video{}).
+		Where("id = ? AND status = ?", videoTask.Id, oldStatus).
+		Updates(updateFields)
+	if result.Error != nil {
+		log.Printf("Failed to update video task %s: %v", taskid, result.Error)
+		return false
+	}
+	if result.RowsAffected == 0 {
+		log.Printf("Task %s status already changed by another request", taskid)
+		return false
 	}
 
 	log.Printf("Task %s status updated from '%s' to '%s'", taskid, oldStatus, status)
-
-	// 返回是否需要退款：只有当状态变为失败且之前不是失败状态时才退款
-	// 空字符串被视为非失败状态，这是正确的，因为任务刚创建时就是这个状态
-	needRefund := (oldStatus != "failed" && status == "failed")
-	log.Printf("Task %s refund decision: oldStatus='%s', newStatus='%s', needRefund=%v", taskid, oldStatus, status, needRefund)
-
-	return needRefund
+	return status == "failed"
 }
 
 func CompensateVideoTask(taskid string) {

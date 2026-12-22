@@ -679,8 +679,9 @@ func HandleCallback(c *gin.Context, notification FluxCallbackNotification, rawBo
 		logger.Warnf(c, "Flux callback empty task_id, ip=%s", c.ClientIP())
 		return false, http.StatusBadRequest, "missing task_id"
 	}
-	logger.Infof(c, "Flux callback received: task_id=%s, status=%s, progress=%d, raw=%s",
-		taskID, notification.Status, notification.Progress, string(rawBody))
+	// 回调接口不需要鉴权（未配置 FLUX_WEBHOOK_SECRET 时），不把请求体原样写进日志。
+	logger.Infof(c, "Flux callback received: task_id=%s, status=%s, progress=%d, body_bytes=%d",
+		taskID, notification.Status, notification.Progress, len(rawBody))
 	logger.Debugf(c, "Flux callback notification: %+v", notification)
 
 	// webhook 可能比创建路径的 ImageRecord.Update() 早到（task_id 还未回填到 DB），

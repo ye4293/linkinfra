@@ -6,6 +6,47 @@
 
 ---
 
+## 2026-12-22
+
+### fix(security) 第三批：分页、LIKE、余额缓存与错误脱敏
+
+- 分支 `security-hardening`，类型 fix。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
+- **分页**（`middleware/pagination.go`、`router/api-router.go`）：`/api` 统一规范分页参数，非正数去掉、超限截断（默认 500，日志/视频/图片导出接口 10000），堵住 `pagesize=-1` 取消分页。
+- **LIKE 转义**（`model/dialect.go` 及 token / user / channel / redemption / sub_user / topup / log 的搜索）：用户输入的 `%`、`_` 按字面匹配，统一 `ESCAPE '!'`。PostgreSQL 未实机验证（本机无 PG，未擅自安装）。
+- **余额缓存**（`model/cache.go`）：结算后从库里刷新缓存，原实现把缓存原样写回续期，缓存余额持续虚高可超额消费。
+- **网络错误脱敏**（`common/safehttp/redact.go`、`relay/channel/openai/util.go`）：返回给用户的上游网络错误只保留类别，不再带渠道地址与端口，原文写系统日志。
+- 回归测试与 `go test -overlay` 变异检查均通过；`go build ./...`、`go vet ./...`、`go test ./...` 通过。
+
+### feat(audit) 用户行为审计日志
+
+- 分支 `security-hardening`，类型 feat。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
+- 涉及 `common/auditlog/`、`model/audit_log.go`、`model/main.go`、`middleware/behavior_audit.go`、`middleware/auth.go`、`middleware/request-id.go`、`controller/audit_log.go`、`controller/user.go`、`controller/password_reset.go`、`router/api-router.go`。
+- 新表 `user_audit_logs`（LOG_DB，不参与消费日志清理），中间件挂在整个 `/api` 上记录写操作和有副作用的 GET；接口 `GET /api/audit/events`（管理员，看不到 root 的操作）、`GET /api/audit/events/self`。与 one-api 保持表名、接口与 action 命名一致，但不记录请求体（只记字段名与白名单字段值）、按响应 `success` 判断成败、截断所有客户端字段（客户端 `X-Request-ID` 超过 64 字符或含非常规字符时不采用）。
+
+### fix(security) 第二批：SSRF、可信代理、越权与计费边界
+
+- 分支 `security-hardening`，类型 fix。
+- **可信代理**（`middleware/trusted_proxy.go`、`main.go`）：默认只信任私有网段（ALB），只认 X-Forwarded-For；新增 `TRUSTED_PROXIES`、`TRUSTED_PLATFORM`。
+- **SSRF**（新增 `common/safehttp`，`common/image/image.go`、Pixverse / Sora / 直连视频参考图、可灵用户回调、`relay/util/init.go`、渠道与飞书 webhook 校验）：在拨号时检查解析后的真实 IP；用户 URL 一律不能连内网，上游默认不能连内网（`ALLOW_PRIVATE_UPSTREAM=true` 放行），云元数据始终拦截。
+- **任务查询越权**（`relay/controller/video.go`、`directvideo.go`、`directvideo_xai.go`、`kling_video.go`、`image.go`、`controller/flux.go`、`ali_video.go`、`doubao_video.go`、`router/relay-router.go` 等 20 个入口）：只能查和基于自己的任务；豆包 v2 查询补上令牌鉴权。
+- **计费边界**（`relay/controller/helper.go`、`image.go`、`directvideo.go`、`relay/channel/openai/sora_video_adaptor.go`）：图片 n 限 1..100，阿里按根级与 parameters.n 中大的计费，视频时长不合理时按默认值。
+- **基础加固**（`common/init.go`、`main.go`、`model/main.go`、`middleware/security_headers.go`、`controller/flux.go`、`relay/channel/flux/adaptor.go`）：弱 `SESSION_SECRET` 拒绝启动，会话 cookie 加 HttpOnly / SameSite / Secure，安全响应头，SQL 调试日志参数化，Flux / Replicate 回调限制请求体并不再记录原文。
+- 每项修复有回归测试并做了 `go test -overlay` 变异检查；`go build ./...`、`go vet ./...`、`go test ./...` 通过。
+- **上线注意**：先确认没有渠道指向内网地址（否则设置 `ALLOW_PRIVATE_UPSTREAM=true`）；确认已设置足够长的 `SESSION_SECRET`。
+
+### fix(security) 第一批：可被普通用户直接利用的漏洞（P0）
+
+- 分支 `security-hardening`，类型 fix。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
+- **豆包回调**（`controller/doubao_video.go`）：回调没有鉴权，原实现直接用回调体改任务状态；交替发送 failed / running 可以无限退款。改为把回调当通知、用渠道 key 回查上游；状态写回以旧状态为条件，终态不再变化。
+- **可灵回调**（`controller/kling_video.go`、`relay/channel/kling/callback_auth.go`、`relay/controller/kling_video.go`、`common/config/config.go`、`common/init.go`）：回调地址带 HMAC 签名（新增 `CALLBACK_SECRET`，未配置时用 `SESSION_SECRET`），不再按回调体里可伪造的 external_task_id 找任务；终态先条件抢占，重复回调只扣一次。上线 6 小时内放行旧版未签名回调，但金额按系统规则计。
+- **用户接口泄露 access token**（`controller/user.go`）：管理员用会话或 token 查询用户能读到 root 的永久 token。改为无条件清空，编辑表单改用不可逆的 `access_token_tag` 指纹判断 token 是否被换过；管理员更新接口不再写入 access_token。
+- **找回密码**（`model/password_reset.go`、`controller/password_reset.go`、`controller/misc.go`、`router/api-router.go`）：原接口未登录即可把任意邮箱账号的密码改成随机值。改为发送 30 分钟有效、绑定当前密码哈希的无状态签名链接，用户在确认页自己设置新密码，同时换 access token；注册与否响应一致。
+- **改密码**（`controller/user.go`、`model/user.go`、`middleware/auth.go`，前端 `sections/setting/update-user-form.tsx`）：需要当前密码，改完换 access token 并通过响应返回；cookie 会话的 token 指纹检查扩展到所有用户。
+- **视频结算与退款**（`relay/channel/doubao/video_adaptor.go`、`relay/controller/video.go`、`model/video.go`）：豆包结果每查一次结算一次，改为条件更新只结算一次并记到任务主人；通用状态更新改为条件写入，并发查询失败任务只退一次款。
+- **Stripe 回调**（`model/charge_order.go`、`controller/stripeCharge.go`、`controller/topup_stripe.go`、`model/option.go`）：签名密钥为空时伪造事件能通过验签（测试确认修复前返回 200）。改为直接 503，请求体限 1MB。
+- 每项修复均有回归测试，并在仓库外生成去掉修复的副本、用 `go test -overlay` 确认测试失败。`go build ./...`、`go vet`、受影响包的 `go test` 通过。
+- **上线注意**：需轮换 root 与所有管理员的 access token；建议配置 `CALLBACK_SECRET`（多实例必须一致）；前端需同时发布 linkinfra-web 的 `security-hardening` 分支。
+
 ## 2026-12-09
 
 ### feat(auth) 支持多个个人访问密钥
