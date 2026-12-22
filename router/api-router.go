@@ -14,6 +14,7 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
 	// 写操作和有副作用的 GET 记审计（user_audit_logs）。挂在整个 /api 上，新接口自动留痕。
 	apiRouter.Use(middleware.BehaviorAudit())
+	apiRouter.Use(middleware.NormalizePagination())
 	{
 		apiRouter.GET("/status", controller.GetStatus)
 		apiRouter.POST("/newsletter/subscribe", middleware.CriticalRateLimit(), controller.SubscribeNewsletter)
