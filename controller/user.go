@@ -232,11 +232,7 @@ func GetAllUsers(c *gin.Context) {
 		})
 		return
 	}
-	if middleware.UsingPersonalAccessToken(c) {
-		for _, user := range users {
-			user.AccessToken = ""
-		}
-	}
+	hideAccessTokens(users...)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -283,11 +279,7 @@ func SearchUsers(c *gin.Context) {
 		})
 		return
 	}
-	if middleware.UsingPersonalAccessToken(c) {
-		for _, user := range users {
-			user.AccessToken = ""
-		}
-	}
+	hideAccessTokens(users...)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -299,6 +291,19 @@ func SearchUsers(c *gin.Context) {
 		},
 	})
 	return
+}
+
+// hideAccessTokens 清掉管理接口返回的用户里的 access token。
+//
+// access token 永久有效、可以直接通过 AdminAuth / RootAuth。原先只在调用方用个人访问令牌时才清，
+// 管理员用登录会话查用户列表就能拿到所有人（包括 root）的 token，直接升级成 root。
+// 用户自己的 token 只在登录和重新生成时返回。
+func hideAccessTokens(users ...*model.User) {
+	for _, user := range users {
+		if user != nil {
+			user.AccessToken = ""
+		}
+	}
 }
 
 func GetUser(c *gin.Context) {
@@ -326,16 +331,18 @@ func GetUser(c *gin.Context) {
 		})
 		return
 	}
-	if middleware.UsingPersonalAccessToken(c) {
-		user.AccessToken = ""
-	}
+	// 编辑表单会把读到的整个对象带回 UpdateUser。access token 本身不再返回，改带它的指纹，
+	// UpdateUser 据此判断打开表单之后 token 是否被换过（见 accessTokenChangedSinceLoaded）。
+	tokenTag := model.SessionTokenTag(user.AccessToken)
+	hideAccessTokens(user)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": struct {
 			*model.User
 			BillingTagDiscounts model.BillingTagDiscounts `json:"billing_tag_discounts"`
-		}{user, user.BillingTagDiscounts()},
+			AccessTokenTag      string                    `json:"access_token_tag"`
+		}{user, user.BillingTagDiscounts(), tokenTag},
 	})
 	return
 }
@@ -479,11 +486,21 @@ type selfProfile struct {
 	SubUserSeatsUsed int `json:"sub_user_seats_used"`
 }
 
+// accessTokenChangedSinceLoaded 判断管理员打开编辑表单之后，用户的 access token 是否被换过
+// （例如主用户重置了子用户的密码）。新版表单带回的是 GetUser 返回的指纹，旧版表单带回的是 token 本身。
+func accessTokenChangedSinceLoaded(submittedToken, submittedTag, current string) bool {
+	if submittedTag != "" && submittedTag != model.SessionTokenTag(current) {
+		return true
+	}
+	return submittedToken != "" && submittedToken != current
+}
+
 func UpdateUser(c *gin.Context) {
 	var updatedUser model.User
 	request := struct {
 		*model.User
-		Discounts json.RawMessage `json:"billing_tag_discounts"`
+		Discounts      json.RawMessage `json:"billing_tag_discounts"`
+		AccessTokenTag string          `json:"access_token_tag"`
 	}{User: &updatedUser}
 	body, err := io.ReadAll(c.Request.Body)
 	if err == nil {
@@ -614,7 +631,7 @@ func UpdateUser(c *gin.Context) {
 		case originUser.Status == common.UserStatusDeleted:
 			denied = model.ErrSubUserRemoved
 		case updatedUser.Status != 0 && updatedUser.Status != originUser.Status,
-			updatedUser.AccessToken != "" && updatedUser.AccessToken != originUser.AccessToken:
+			accessTokenChangedSinceLoaded(updatedUser.AccessToken, request.AccessTokenTag, originUser.AccessToken):
 			denied = model.ErrSubUserChangedSinceLoaded
 		case updatedUser.Role > common.RoleCommonUser:
 			denied = model.ErrSubUserCannotBeAdmin
@@ -633,8 +650,10 @@ func UpdateUser(c *gin.Context) {
 		// 带回来的值与库里的相同，才会走到这里。仍然不让它们参与下面的写入：上面的比较和写入之间
 		// 主用户的操作可能正好落进来，那时再把读到的旧值写回去就又撤销了它。
 		updatedUser.Status = 0
-		updatedUser.AccessToken = ""
 	}
+	// access token 不能通过这个接口设置：管理员把别人的 token 设成自己知道的值，就能一直冒充对方。
+	// 换 token 只走用户自己的重新生成（或重置密码）。
+	updatedUser.AccessToken = ""
 	if seatsChanged {
 		// 先检查席位：检查不过时，这次保存的其他字段也不生效。写入放在其他字段保存成功之后（见下）：
 		// 先写席位的话，后面的保存失败时（例如用户名重复）接口报的是失败，席位却已经改掉了。
