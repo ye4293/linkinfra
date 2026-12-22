@@ -8,6 +8,15 @@
 
 ## 2026-12-22
 
+### fix(security) 第三批：分页、LIKE、余额缓存与错误脱敏
+
+- 分支 `security-hardening`，类型 fix。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
+- **分页**（`middleware/pagination.go`、`router/api-router.go`）：`/api` 统一规范分页参数，非正数去掉、超限截断（默认 500，日志/视频/图片导出接口 10000），堵住 `pagesize=-1` 取消分页。
+- **LIKE 转义**（`model/dialect.go` 及 token / user / channel / redemption / sub_user / topup / log 的搜索）：用户输入的 `%`、`_` 按字面匹配，统一 `ESCAPE '!'`。PostgreSQL 未实机验证（本机无 PG，未擅自安装）。
+- **余额缓存**（`model/cache.go`）：结算后从库里刷新缓存，原实现把缓存原样写回续期，缓存余额持续虚高可超额消费。
+- **网络错误脱敏**（`common/safehttp/redact.go`、`relay/channel/openai/util.go`）：返回给用户的上游网络错误只保留类别，不再带渠道地址与端口，原文写系统日志。
+- 回归测试与 `go test -overlay` 变异检查均通过；`go build ./...`、`go vet ./...`、`go test ./...` 通过。
+
 ### feat(audit) 用户行为审计日志
 
 - 分支 `security-hardening`，类型 feat。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
