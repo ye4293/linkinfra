@@ -113,7 +113,8 @@ func (a *VideoAdaptor) handleRemixRequest(c *gin.Context, meta *util.RelayMeta) 
 	log.Printf("sora-remix-request: model=%s, video_id=%s, prompt=%s", remixReq.Model, remixReq.VideoID, remixReq.Prompt)
 
 	// Look up the original video task to get the original channel info.
-	videoTask, err := dbmodel.GetVideoTaskByVideoId(remixReq.VideoID)
+	// 只能 remix 当前用户自己的视频：别人的视频与不存在的视频返回同样的错误。
+	videoTask, err := dbmodel.GetVideoTaskByVideoIdAndUserId(remixReq.VideoID, meta.UserId)
 	if err != nil {
 		return nil, ErrorWrapper(
 			fmt.Errorf("video_id not found: %s", remixReq.VideoID),

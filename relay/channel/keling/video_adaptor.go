@@ -179,8 +179,8 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 	// Resolve auth token
 	var token string
 	if modelName == "kling-lip" && videoId != "" {
-		// For lip-sync: find original video's channel
-		video, dbErr := dbmodel.GetVideoTaskByVideoId(videoId)
+		// For lip-sync: find original video's channel（只能对当前用户自己的视频做对口型）
+		video, dbErr := dbmodel.GetVideoTaskByVideoIdAndUserId(videoId, meta.UserId)
 		if dbErr != nil {
 			return nil, openaiAdaptor.ErrorWrapper(dbErr, "get_video_task_error", http.StatusInternalServerError)
 		}

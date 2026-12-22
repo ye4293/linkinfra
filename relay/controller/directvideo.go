@@ -1911,8 +1911,8 @@ func DirectRelaySoraVideoRemix(c *gin.Context, originalVideoId string) {
 	ctx := c.Request.Context()
 	logger.Debugf(ctx, "DirectRelaySoraVideoRemix called with originalVideoId: %s", originalVideoId)
 
-	// 必须从数据库中找到原视频记录，获取对应的渠道
-	originalTask, err := dbmodel.GetVideoTaskById(originalVideoId)
+	// 必须从数据库中找到原视频记录，获取对应的渠道；只能基于自己的视频 remix
+	originalTask, err := dbmodel.GetVideoTaskByIdAndUserId(originalVideoId, c.GetInt("id"))
 	if err != nil {
 		logger.Errorf(ctx, "DirectRelaySoraVideoRemix: original video not found: %s, error: %v", originalVideoId, err)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Original video not found"})
@@ -2193,7 +2193,8 @@ func DirectRelaySoraVideoEdit(c *gin.Context) {
 
 	logger.Debugf(ctx, "DirectRelaySoraVideoEdit - sourceVideoId: %s", sourceVideoId)
 
-	originalTask, err := dbmodel.GetVideoTaskById(sourceVideoId)
+	// 只能编辑自己的视频
+	originalTask, err := dbmodel.GetVideoTaskByIdAndUserId(sourceVideoId, c.GetInt("id"))
 	if err != nil {
 		logger.Errorf(ctx, "DirectRelaySoraVideoEdit: source video not found: %s, error: %v", sourceVideoId, err)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Source video not found"})
@@ -2400,7 +2401,8 @@ func DirectRelaySoraVideoExtension(c *gin.Context) {
 
 	logger.Debugf(ctx, "DirectRelaySoraVideoExtension - sourceVideoId: %s", sourceVideoId)
 
-	originalTask, err := dbmodel.GetVideoTaskById(sourceVideoId)
+	// 只能延长自己的视频
+	originalTask, err := dbmodel.GetVideoTaskByIdAndUserId(sourceVideoId, c.GetInt("id"))
 	if err != nil {
 		logger.Errorf(ctx, "DirectRelaySoraVideoExtension: source video not found: %s, error: %v", sourceVideoId, err)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Source video not found"})

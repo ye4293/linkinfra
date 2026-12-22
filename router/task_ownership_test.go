@@ -200,7 +200,7 @@ func TestTaskOwnershipDoubaoV2Result(t *testing.T) {
 		ownedID: "cgt-v2-done", ownerStatus: http.StatusOK, ownerContains: "owner.mp4"})
 }
 
-// Sora：结果、内容下载、character 查询。
+// Sora：结果、内容下载、character 查询，以及基于已有视频的 remix / edit / extension。
 func TestTaskOwnershipSora(t *testing.T) {
 	env := newTaskOwnershipEnv(t)
 	env.addVideo(model.Video{TaskId: "video_owner_sora", Provider: "sora", Status: "processing", Quota: 100})
@@ -209,6 +209,9 @@ func TestTaskOwnershipSora(t *testing.T) {
 		{name: "sora result", method: "GET", path: "/v1/videos/{id}", ownedID: "video_owner_sora", ownerStatus: http.StatusOK, ownerUpstream: true},
 		{name: "sora content", method: "GET", path: "/v1/videos/{id}/content", ownedID: "video_owner_sora", ownerStatus: http.StatusOK, ownerUpstream: true},
 		{name: "sora character", method: "GET", path: "/v1/videos/characters/{id}", ownedID: "char_owner_sora", ownerStatus: http.StatusOK, ownerUpstream: true},
+		{name: "sora remix", method: "POST", path: "/v1/videos/{id}/remix", body: `{"prompt":"again"}`, ownedID: "video_owner_sora", ownerStatus: http.StatusBadRequest, ownerUpstream: true},
+		{name: "sora edit", method: "POST", path: "/v1/videos/edits", body: `{"prompt":"again","video":{"id":"{id}"}}`, ownedID: "video_owner_sora", ownerStatus: http.StatusBadRequest, ownerUpstream: true},
+		{name: "sora extension", method: "POST", path: "/v1/videos/extensions", body: `{"prompt":"again","video":{"id":"{id}"}}`, ownedID: "video_owner_sora", ownerStatus: http.StatusBadRequest, ownerUpstream: true},
 	} {
 		env.run(tc)
 	}
