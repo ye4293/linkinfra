@@ -10,6 +10,7 @@ import (
 
 type textCharge struct {
 	tier                                  common.ContextTier
+	kimi                                  bool
 	input, output, read, write, longWrite float64
 	cached, written, long                 int
 }
@@ -19,6 +20,7 @@ func priceText(name string, base float64, tokens, read, write int, split *model.
 	tier := pricing.Tier(tokens)
 	p := textCharge{
 		tier:    tier,
+		kimi:    name == common.KimiK32Flash,
 		input:   base * tier.Input,
 		output:  common.GetCompletionRatio(name) * tier.Output / tier.Input,
 		read:    common.GetCacheRatio(name),
@@ -27,10 +29,10 @@ func priceText(name string, base float64, tokens, read, write int, split *model.
 		written: max(0, write),
 	}
 	p.longWrite = p.write * 2
-	if pricing.Write12h != nil {
+	if !p.kimi && pricing.Write12h != nil {
 		p.longWrite = *pricing.Write12h
 	}
-	if split != nil {
+	if split != nil && !p.kimi {
 		short, long := max(0, split.TTL30m), max(0, split.TTL12h)
 		if p.written == 0 {
 			p.written = short + min(math.MaxInt-short, long)
@@ -38,6 +40,14 @@ func priceText(name string, base float64, tokens, read, write int, split *model.
 		p.long = min(p.written, long)
 	}
 	return p
+}
+
+// Kimi Chat 和 Responses 只返回写入总数，按请求的 TTL 判定，默认 5 分钟。
+// Messages 由上游直接提供 5 分钟和 1 小时的明细。
+func (p *textCharge) applyKimiTTL(options map[string]any) {
+	if p.kimi && options["ttl"] == "1h" {
+		p.long = p.written
+	}
 }
 
 func boundedQuota(value float64) int64 {
@@ -74,6 +84,11 @@ func (p textCharge) logFields(fields map[string]any) {
 	if p.written > 0 {
 		fields["cache_write_tokens"] = p.written
 		fields["create_cache_ratio"] = p.write
+		if p.kimi {
+			fields["cache_write_tokens_1h"] = p.long
+			fields["create_cache_ratio_1h"] = p.longWrite
+			return
+		}
 		fields["cache_write_tokens_12h"] = p.long
 		fields["create_cache_ratio_12h"] = p.longWrite
 	}

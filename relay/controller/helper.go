@@ -274,6 +274,9 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 		} else {
 			d := usage.PromptTokensDetails
 			charge = priceText(billingModelName, modelRatio, promptTokens, cachedTokens, max(d.CacheWriteTokens, d.CacheCreationInputTokens), d.CacheWriteTokensDetails)
+			if textRequest != nil {
+				charge.applyKimiTTL(textRequest.PromptCacheOptions)
+			}
 			quota = charge.quota(promptTokens, completionTokens, groupRatio, true)
 		}
 		logContent = fmt.Sprintf("模型倍率 %.2f，等级折扣 %.2f，渠道折扣 %.2f，计费标签折扣 %.2f，补全倍率 %.2f", charge.input, tierRatio, meta.ChannelDiscount, meta.BillingTagDiscount, charge.output)

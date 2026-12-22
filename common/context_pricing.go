@@ -88,7 +88,11 @@ type standardRate struct {
 	longOutput          float64
 }
 
+const KimiK32Flash = "kimi-k3.2-flash"
+
 var standardRates = []standardRate{
+	// https://platform.kimi.ai/docs/pricing/chat
+	{KimiK32Flash, .30, 1.20, .006, 0, 0},
 	// https://claude.com/pricing 和阿里云 Model Studio 国际站标准价
 	{"claude-haiku-5-5", .1, .5, .01, 0, 0},
 	{"qwen3.7-flash", .03, .13, .006, 0, 0},
@@ -160,7 +164,9 @@ func initStandardRates() {
 			ModelRatio[name] = rate.input / 2
 			CompletionRatio[name] = rate.output / rate.input
 			CacheRatio[name] = rate.read / rate.input
-			if name == "claude-haiku-5-5" || strings.HasPrefix(name, "qwen3.7-") || strings.HasPrefix(name, "gpt-5.6-") || strings.HasPrefix(name, "gpt-6") {
+			if name == KimiK32Flash {
+				CreateCacheRatio[name] = 1
+			} else if name == "claude-haiku-5-5" || strings.HasPrefix(name, "qwen3.7-") || strings.HasPrefix(name, "gpt-5.6-") || strings.HasPrefix(name, "gpt-6") {
 				CreateCacheRatio[name] = 1.25
 			}
 		}

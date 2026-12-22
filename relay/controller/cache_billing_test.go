@@ -266,3 +266,34 @@ func TestQwenInternationalContextRates(t *testing.T) {
 		}
 	}
 }
+
+func TestKimiK32FlashCachePrices(t *testing.T) {
+	const name = common.KimiK32Flash
+	base := common.GetModelRatio(name)
+	if base != .15 || common.GetCompletionRatio(name) != 4 || common.GetCacheRatio(name) != .02 || common.GetCreateCacheRatio(name) != 1 {
+		t.Fatal("Kimi K3.2 Flash 官方单价不匹配")
+	}
+	for _, tc := range []struct {
+		ttl  string
+		want int64
+	}{{"", 903}, {"5m", 903}, {"1h", 1053}} {
+		// 普通输入、读取、写入、输出各 1000，分别扣 150、3、150 或 300、600。
+		options := map[string]any{"ttl": tc.ttl}
+		p := priceText(name, base, 3000, 1000, 1000, nil)
+		p.applyKimiTTL(options)
+		if q := p.quota(3000, 1000, 1, true); q != tc.want {
+			t.Errorf("Chat %q: %d", tc.ttl, q)
+		}
+		u := &openai.ResponseUsage{InputTokens: 3000, OutputTokens: 1000, InputTokensDetails: &openai.InputTokensDetails{CachedTokens: 1000, CacheWriteTokens: 1000}}
+		q, c := calculateResponseQuotaWithCache(u, name, 1, options)
+		fields := map[string]any{}
+		c.charge.logFields(fields)
+		if q != tc.want || fields["create_cache_ratio_1h"] != 2.0 || fields["cache_write_tokens_12h"] != nil {
+			t.Errorf("Responses %q: %d %+v", tc.ttl, q, fields)
+		}
+	}
+	u := &anthropic.Usage{InputTokens: 1000, OutputTokens: 1000, CacheReadInputTokens: 1000, CacheCreationInputTokens: 1000, CacheCreation: &anthropic.CacheCreation{Ephemeral5mInputTokens: 500, Ephemeral1hInputTokens: 500}}
+	if q, _ := CalculateClaudeQuotaByRatio(u, name, 1); q != 978 {
+		t.Errorf("Messages: %d", q)
+	}
+}

@@ -139,7 +139,7 @@ func RelayOpenaiResponseNative(c *gin.Context) *model.ErrorWithStatusCode {
 	if usageMetadata == nil {
 		usageMetadata = &openai.ResponseUsage{}
 	}
-	actualQuota, cost := CalculateResponseQuotaFromUsageMetadata(usageMetadata, modelName, groupRatio)
+	actualQuota, cost := calculateResponseQuotaWithCache(usageMetadata, modelName, groupRatio, openaiResponseRequest.PromptCacheOptions)
 
 	// 记录消费日志
 	duration := time.Since(startTime).Seconds()
@@ -293,6 +293,10 @@ type OpenaiResponseTokenCost struct {
 }
 
 func CalculateOpenaiResponseQuotaByRatio(u *openai.ResponseUsage, name string, groupRatio float64) (int64, OpenaiResponseTokenCost) {
+	return calculateResponseQuotaWithCache(u, name, groupRatio, nil)
+}
+
+func calculateResponseQuotaWithCache(u *openai.ResponseUsage, name string, groupRatio float64, options map[string]any) (int64, OpenaiResponseTokenCost) {
 	cost := OpenaiResponseTokenCost{ModelName: name}
 	if u == nil {
 		return 0, cost
@@ -306,7 +310,11 @@ func CalculateOpenaiResponseQuotaByRatio(u *openai.ResponseUsage, name string, g
 		cost.ReasoningTokens = u.OutputTokensDetails.ReasoningTokens
 	}
 	cost.charge = priceText(name, common.GetModelRatio(name), u.InputTokens, d.CachedTokens, max(d.CacheWriteTokens, d.CacheCreationInputTokens), d.CacheWriteTokensDetails)
-	cost.CacheTokens, cost.CacheWriteTokens, cost.CacheWrite12hTokens = cost.charge.cached, cost.charge.written, cost.charge.long
+	cost.charge.applyKimiTTL(options)
+	cost.CacheTokens, cost.CacheWriteTokens = cost.charge.cached, cost.charge.written
+	if !cost.charge.kimi {
+		cost.CacheWrite12hTokens = cost.charge.long
+	}
 	return cost.charge.quota(u.InputTokens, u.OutputTokens, groupRatio, false), cost
 }
 

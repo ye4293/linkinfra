@@ -207,6 +207,7 @@ type SoraVideoResponse struct {
 // OpeanaiResaponseReques OpenAI Responses API 请求体
 // docs: https://platform.openai.com/docs/api-reference/responses/create
 type OpeanaiResaponseRequest struct {
+	PromptCacheOptions map[string]any `json:"prompt_cache_options,omitempty"`
 	Background         bool           `json:"background,omitempty"`           // 是否后台运行
 	Conversation       interface{}    `json:"conversation,omitempty"`         // 对话上下文
 	FrequencyPenalty   float64        `json:"frequency_penalty,omitempty"`    // 频率惩罚

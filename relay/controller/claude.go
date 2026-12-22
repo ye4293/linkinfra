@@ -371,7 +371,9 @@ func CalculateClaudeQuotaByRatio(usageMetadata *anthropic.Usage, modelName strin
 	cost.TotalTokens = addClaudeTokens(input, cost.OutputTextTokens)
 	p := priceText(modelName, common.GetModelRatio(modelName), input, cost.CacheReadTokens, written, nil)
 	p.long = long
-	p.longWrite = p.write * (claudeCache1hRatio / claudeCache5mRatio)
+	if !p.kimi {
+		p.longWrite = p.write * (claudeCache1hRatio / claudeCache5mRatio)
+	}
 	cost.charge = p
 	return p.quota(input, cost.OutputTextTokens, groupRatio, false), cost
 }
