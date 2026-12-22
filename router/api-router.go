@@ -35,6 +35,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/verification", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendEmailVerification)
 		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendPasswordResetEmail)
 		apiRouter.POST("/user/reset", middleware.CriticalRateLimit(), controller.ResetPassword)
+		apiRouter.GET("/user/reset/confirm", middleware.CriticalRateLimit(), controller.ResetPasswordConfirmPage)
+		apiRouter.POST("/user/reset/confirm", middleware.CriticalRateLimit(), controller.ResetPasswordConfirm)
 		// OAuth 只保留前端（next-auth）直传的这两条：next-auth 自己完成与
 		// GitHub / Google 的跳转与 code 交换，后端只接收已认证的用户信息。
 		// 老的重定向流程（/oauth/state、/oauth/{provider}、
