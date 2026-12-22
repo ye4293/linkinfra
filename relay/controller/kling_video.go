@@ -267,7 +267,7 @@ func DoAdvancedLipSync(c *gin.Context) {
 	// 构建回调URL
 	var callbackURL string
 	if config.ServerAddress != "" {
-		callbackURL = fmt.Sprintf("%s/kling/internal/callback", config.ServerAddress)
+		callbackURL = kling.BuildSignedCallbackURL(config.ServerAddress, kling.CallbackKindVideo, video.Id)
 	}
 
 	// 调用 Kling API

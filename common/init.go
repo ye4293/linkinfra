@@ -57,6 +57,10 @@ func init() {
 			config.SessionSecret = os.Getenv("SESSION_SECRET")
 		}
 	}
+	// SessionSecret 没有取到环境变量里的值，说明它是进程内随机生成的。
+	if config.CallbackSecret == "" && config.SessionSecret != os.Getenv("SESSION_SECRET") {
+		logger.SysError("neither CALLBACK_SECRET nor SESSION_SECRET is set: upstream callback URLs are signed with a per-process random key and will be rejected by other instances or after a restart.")
+	}
 	if os.Getenv("SQLITE_PATH") != "" {
 		SQLitePath = os.Getenv("SQLITE_PATH")
 	}
