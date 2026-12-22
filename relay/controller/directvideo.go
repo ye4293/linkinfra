@@ -375,16 +375,16 @@ func GetRunwayResult(c *gin.Context, taskId string) {
 
 	// 根据任务类型查询不同的数据库表获取channelId
 	if isImageTask {
-		// 查询图像任务
-		task, err := dbmodel.GetImageByTaskId(taskId)
+		// 查询图像任务（只查当前用户自己的）
+		task, err := dbmodel.GetImageByTaskIdAndUserId(taskId, c.GetInt("id"))
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "image task not found: " + err.Error()})
 			return
 		}
 		channelId = task.ChannelId
 	} else {
-		// 查询视频任务
-		task, err := dbmodel.GetVideoTaskById(taskId)
+		// 查询视频任务（只查当前用户自己的）
+		task, err := dbmodel.GetVideoTaskByIdAndUserId(taskId, c.GetInt("id"))
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "video task not found: " + err.Error()})
 			return
@@ -1166,9 +1166,9 @@ func GetSoraVideoResult(c *gin.Context, videoId string) {
 	ctx := c.Request.Context()
 	logger.Debugf(ctx, "GetSoraVideoResult called with videoId: %s", videoId)
 
-	// 尝试从数据库获取任务信息以找到对应的channel
+	// 尝试从数据库获取任务信息以找到对应的channel（只查当前用户自己的任务）
 	var channelId int
-	task, err := dbmodel.GetVideoTaskById(videoId)
+	task, err := dbmodel.GetVideoTaskByIdAndUserId(videoId, c.GetInt("id"))
 	if err == nil && task != nil {
 		channelId = task.ChannelId
 	} else {
@@ -1282,8 +1282,9 @@ func GetSoraVideoContent(c *gin.Context, videoId string) {
 
 	// 尝试从数据库获取任务信息以找到对应的channel
 	// 如果找不到，使用当前用户的默认channel（通过token auth中间件已设置）
+	// 只查当前用户自己的任务：别人的视频按“不存在”处理，不能用任务渠道的 key 去上游拉内容。
 	var channelId int
-	task, err := dbmodel.GetVideoTaskById(videoId)
+	task, err := dbmodel.GetVideoTaskByIdAndUserId(videoId, c.GetInt("id"))
 	if err == nil && task != nil {
 		channelId = task.ChannelId
 	} else {
@@ -1822,7 +1823,8 @@ func GetSoraCharacter(c *gin.Context, characterId string) {
 	logger.Debugf(ctx, "GetSoraCharacter called with characterId: %s", characterId)
 
 	var channelId int
-	task, err := dbmodel.GetVideoTaskById(characterId)
+	// 只查当前用户自己的 character
+	task, err := dbmodel.GetVideoTaskByIdAndUserId(characterId, c.GetInt("id"))
 	if err == nil && task != nil {
 		channelId = task.ChannelId
 	} else {

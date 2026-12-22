@@ -339,9 +339,9 @@ func GetKlingVideoResult(c *gin.Context, taskID string) {
 		return
 	}
 
-	// 使用 TaskManager 统一查询（自动 Fallback Video->Image）
+	// 使用 TaskManager 统一查询（自动 Fallback Video->Image），只查当前用户自己的任务
 	taskManager := kling.NewTaskManager()
-	task, err := taskManager.FindTaskByTaskID(taskID)
+	task, err := taskManager.FindTaskByTaskIDAndUserID(taskID, c.GetInt("id"))
 	if err != nil {
 		logger.Error(c.Request.Context(), fmt.Sprintf("查询任务失败: task_id=%s, error=%v", taskID, err))
 		c.JSON(http.StatusNotFound, gin.H{

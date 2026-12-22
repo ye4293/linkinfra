@@ -930,7 +930,8 @@ func mapTaskStatusRunway(status string) string {
 }
 
 func GetVideoResult(c *gin.Context, taskId string) *model.ErrorWithStatusCode {
-	videoTask, err := dbmodel.GetVideoTaskById(taskId)
+	// 只查当前用户自己的任务：别人的任务和不存在的任务返回同样的结果，且不会请求上游、不会触发结算。
+	videoTask, err := dbmodel.GetVideoTaskByIdAndUserId(taskId, c.GetInt("id"))
 	if err != nil {
 		return openai.ErrorWrapper(
 			fmt.Errorf("failed to get video: %v", err),

@@ -193,7 +193,8 @@ func GetFlux(c *gin.Context) {
 
 	logger.Infof(c, "查询 Flux 任务: task_id=%s, from_source=%v", taskID, isFromSource)
 
-	image, err := model.GetImageByTaskId(taskID)
+	// 只查当前用户自己的任务：别人的任务按“不存在”处理
+	image, err := model.GetImageByTaskIdAndUserId(taskID, c.GetInt("id"))
 	if err != nil {
 		logger.Errorf(c, "Flux 任务不存在: task_id=%s, error=%v", taskID, err)
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})

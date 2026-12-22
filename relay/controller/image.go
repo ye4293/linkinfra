@@ -3117,7 +3117,8 @@ func handleSuccessfulResponseImage(c *gin.Context, ctx context.Context, meta *ut
 }
 
 func GetImageResult(c *gin.Context, taskId string) *relaymodel.ErrorWithStatusCode {
-	image, err := model.GetImageByTaskId(taskId)
+	// 只查当前用户自己的任务：别人的任务和不存在的任务返回同样的结果，且不会请求上游。
+	image, err := model.GetImageByTaskIdAndUserId(taskId, c.GetInt("id"))
 	if err != nil {
 		return openai.ErrorWrapper(err, "failed to get image", http.StatusInternalServerError)
 	}
