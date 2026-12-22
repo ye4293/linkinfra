@@ -3,12 +3,13 @@ package common
 import (
 	"flag"
 	"fmt"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/logger"
 	"log"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/logger"
 )
 
 var (
@@ -50,16 +51,16 @@ func init() {
 		os.Exit(0)
 	}
 
-	if os.Getenv("SESSION_SECRET") != "" {
-		if os.Getenv("SESSION_SECRET") == "random_string" {
-			logger.SysError("SESSION_SECRET is set to an example value, please change it to a random string.")
-		} else {
-			config.SessionSecret = os.Getenv("SESSION_SECRET")
+	// SESSION_SECRET 用来签 cookie 会话、找回密码链接和（未配置 CALLBACK_SECRET 时）上游回调地址。
+	// 配了但很弱（示例值、太短）时拒绝启动：拿到它就能伪造这些签名。原来只打一行日志照常启动。
+	// 没配置时每个进程随机生成，不拒绝启动，但多实例之间、重启前后签发的链接互相验不过。
+	if secret := os.Getenv("SESSION_SECRET"); secret != "" {
+		if secret == "random_string" || len(secret) < 16 {
+			logger.FatalLog("SESSION_SECRET is an example value or shorter than 16 characters; set it to a long random string.")
 		}
-	}
-	// SessionSecret 没有取到环境变量里的值，说明它是进程内随机生成的。
-	if config.CallbackSecret == "" && config.SessionSecret != os.Getenv("SESSION_SECRET") {
-		logger.SysError("neither CALLBACK_SECRET nor SESSION_SECRET is set: upstream callback URLs are signed with a per-process random key and will be rejected by other instances or after a restart.")
+		config.SessionSecret = secret
+	} else {
+		logger.SysError("SESSION_SECRET is not set: sessions, password reset links and callback signatures use a per-process random key and will not work across instances or restarts.")
 	}
 	if os.Getenv("SQLITE_PATH") != "" {
 		SQLitePath = os.Getenv("SQLITE_PATH")

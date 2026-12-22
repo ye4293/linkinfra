@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 var DB *gorm.DB
@@ -93,7 +95,13 @@ func InitDB(envName string) (db *gorm.DB, err error) {
 	db, err = chooseDB(envName)
 	if err == nil {
 		if config.DebugSQLEnabled {
-			db = db.Debug()
+			// 调试日志只输出语句结构，不打印绑定的参数值（密码哈希、access token、渠道 key 都会出现在参数里）。
+			db = db.Session(&gorm.Session{Logger: gormlogger.New(log.New(os.Stdout, "\r\n", log.LstdFlags), gormlogger.Config{
+				SlowThreshold:        200 * time.Millisecond,
+				LogLevel:             gormlogger.Info,
+				Colorful:             false,
+				ParameterizedQueries: true,
+			})})
 		}
 		sqlDB, err := db.DB()
 		if err != nil {
