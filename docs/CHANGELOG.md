@@ -8,6 +8,14 @@
 
 ## 2026-12-22
 
+### release v0.1.61 安全加固与审计日志
+
+- 分支 `main`，类型 release。涉及 `VERSION`。
+- 合入 `security-hardening` 分支（25 个提交）：钉住可灵/豆包/Stripe 回调、任务查询与再生成越权、token 泄露、找回密码与改密的修复；可信代理、SSRF 防护、计费边界、分页/LIKE、余额缓存、网络错误脱敏、基础安全加固；新增用户行为审计日志与查询接口。前端 `linkinfra-web` 同步发布改密表单与审计日志页面。
+- 上线前确认：`SESSION_SECRET` 已配且不少于 16 位；没有渠道指向内网地址（否则设 `ALLOW_PRIVATE_UPSTREAM=true`）；发布后轮换 root 与所有管理员的 access token。
+
+## 2026-12-22
+
 ### fix(security) 第三批：分页、LIKE、余额缓存与错误脱敏
 
 - 分支 `security-hardening`，类型 fix。关联计划：[安全加固与审计日志](plans/2026-12-22-security-hardening-and-audit-log.md)。
