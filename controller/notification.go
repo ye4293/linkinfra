@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/message"
+	"github.com/songquanpeng/one-api/common/safehttp"
 )
 
 // TestEmail 测试 Resend 邮件发送
@@ -139,6 +140,10 @@ func TestFeishuWebhook(c *gin.Context) {
 	var lastError string
 
 	for _, webhookUrl := range request.WebhookUrls {
+		if err := safehttp.ValidateUpstreamURL(webhookUrl); err != nil {
+			lastError = "Invalid webhook URL: " + err.Error()
+			continue
+		}
 		resp, err := client.Post(webhookUrl, "application/json", bytes.NewBuffer(jsonData))
 		if err != nil {
 			lastError = fmt.Sprintf("Send failed: %s", err.Error())
@@ -182,4 +187,3 @@ func TestFeishuWebhook(c *gin.Context) {
 		})
 	}
 }
-

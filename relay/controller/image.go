@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -27,6 +26,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/channel"
 	"github.com/songquanpeng/one-api/relay/channel/gemini"
@@ -57,10 +57,8 @@ func getImageDownloadClient() *http.Client {
 		imageDownloadClient = &http.Client{
 			Timeout: 120 * time.Second, // 整体超时 120 秒
 			Transport: &http.Transport{
-				DialContext: (&net.Dialer{
-					Timeout:   30 * time.Second, // 连接超时 30 秒
-					KeepAlive: 30 * time.Second,
-				}).DialContext,
+				// 连接超时 30 秒；目标地址按上游策略检查（见 safehttp）
+				DialContext:           safehttp.UpstreamDialer(30*time.Second, 30*time.Second).DialContext,
 				ForceAttemptHTTP2:     true,
 				TLSHandshakeTimeout:   30 * time.Second,
 				ResponseHeaderTimeout: 60 * time.Second,

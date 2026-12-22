@@ -15,6 +15,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	"github.com/songquanpeng/one-api/controller"
 	"github.com/songquanpeng/one-api/middleware"
 	"github.com/songquanpeng/one-api/model"
@@ -227,6 +228,10 @@ func main() {
 
 	// Initialize HTTP server
 	server := gin.New()
+	// 没有指定 Transport 的出站请求（http.Get、http.DefaultClient 等）也检查目标地址。
+	if !safehttp.GuardDefaultTransport() {
+		logger.SysError("outbound address checks are not applied to the default HTTP transport because HTTP(S)_PROXY is set")
+	}
 	if err := middleware.ConfigureClientIP(server); err != nil {
 		logger.FatalLog("failed to configure client IP: " + err.Error())
 	}

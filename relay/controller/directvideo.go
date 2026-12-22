@@ -1336,6 +1336,7 @@ func GetSoraVideoContent(c *gin.Context, videoId string) {
 	client := &http.Client{
 		Timeout: time.Minute * 10, // 10分钟超时，适合大视频文件下载
 		Transport: &http.Transport{
+			DialContext:           safehttp.UpstreamDialer(30*time.Second, 30*time.Second).DialContext,
 			DisableKeepAlives:     false,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,

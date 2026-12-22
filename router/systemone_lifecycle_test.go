@@ -27,6 +27,8 @@ import (
 
 // 默认模拟上游；显式提供环境变量时验证真实 TypeSafe，全程使用隔离业务库。
 func TestSystemOneChannelLifecycle(t *testing.T) {
+	// 测试上游是本机的 httptest 服务器，相当于自建在内网的上游。
+	t.Setenv("ALLOW_PRIVATE_UPSTREAM", "true")
 	runSystemOneChannelLifecycle(t, false)
 }
 func TestSystemOneChannelLifecycleLive(t *testing.T) {

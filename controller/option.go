@@ -9,6 +9,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/helper"
+	"github.com/songquanpeng/one-api/common/safehttp"
 	"github.com/songquanpeng/one-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -23,6 +24,15 @@ func validateOptionUpdate(option model.Option) string {
 	case common.AudioDurationPricesOption:
 		if _, err := common.ParseAudioDurationPrices(option.Value); err != nil {
 			return err.Error()
+		}
+	case "FeishuWebhookUrls":
+		for _, raw := range strings.FieldsFunc(option.Value, func(r rune) bool { return r == ',' || r == '\n' || r == ';' }) {
+			if raw = strings.TrimSpace(raw); raw == "" {
+				continue
+			}
+			if err := safehttp.ValidateUpstreamURL(raw); err != nil {
+				return "Invalid webhook URL: " + err.Error()
+			}
 		}
 	case "Theme":
 		if !config.ValidThemes[option.Value] {
