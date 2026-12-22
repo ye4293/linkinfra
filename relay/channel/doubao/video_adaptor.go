@@ -156,10 +156,24 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 			actualQuota := int64(float64(calculateQuotaForDoubao(doubaoResp.Model, int64(doubaoResp.Usage.TotalTokens))) * common.GetModelDiscount(videoTask.Model))
 			preQuota := videoTask.Quota
 			quotaDiff := int64(actualQuota - preQuota)
-			if quotaDiff != 0 {
-				if quotaErr := dbmodel.PostConsumeTokenQuota(c.GetInt("token_id"), quotaDiff); quotaErr != nil {
-					log.Printf("Error consuming token quota diff: %v", quotaErr)
+			// 只结算一次：把记录上的额度从预扣额改成实际额度，改到了才补扣或退还差额。
+			// 差额记在任务所属的用户上，不是发起这次查询的令牌（查询的人不一定是任务的主人）。
+			// 任务记录里没有创建时用的令牌，差额只调整用户余额。
+			settled, settleErr := dbmodel.ClaimVideoQuotaSettlement(videoTask.Id, preQuota, actualQuota)
+			if settleErr != nil {
+				log.Printf("Error claiming quota settlement for task %s: %v", taskId, settleErr)
+			}
+			if settled {
+				var quotaErr error
+				if quotaDiff > 0 {
+					quotaErr = dbmodel.DecreaseUserQuota(videoTask.UserId, quotaDiff)
+				} else {
+					quotaErr = dbmodel.IncreaseUserQuota(videoTask.UserId, -quotaDiff)
 				}
+				if quotaErr != nil {
+					log.Printf("Error settling quota diff for task %s: %v", taskId, quotaErr)
+				}
+				videoTask.Quota = actualQuota
 				ctx := c.Request.Context()
 				if cacheErr := dbmodel.CacheUpdateUserQuota(ctx, videoTask.UserId); cacheErr != nil {
 					log.Printf("Error update user quota cache: %v", cacheErr)
