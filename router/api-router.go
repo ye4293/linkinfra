@@ -12,6 +12,8 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
+	// 写操作和有副作用的 GET 记审计（user_audit_logs）。挂在整个 /api 上，新接口自动留痕。
+	apiRouter.Use(middleware.BehaviorAudit())
 	{
 		apiRouter.GET("/status", controller.GetStatus)
 		apiRouter.POST("/newsletter/subscribe", middleware.CriticalRateLimit(), controller.SubscribeNewsletter)
@@ -106,6 +108,11 @@ func SetApiRouter(router *gin.Engine) {
 			subUserRoute.GET("/logs", controller.GetSubUserLogs)
 			subUserRoute.GET("/logs/stat", controller.GetSubUserLogsStat)
 			subUserRoute.GET("/:id", controller.GetSubUser)
+		}
+		auditRoute := apiRouter.Group("/audit")
+		{
+			auditRoute.GET("/events", middleware.AdminAuth(), controller.GetUserAuditLogs)
+			auditRoute.GET("/events/self", middleware.UserAuth(), controller.GetSelfUserAuditLogs)
 		}
 		affRoute := apiRouter.Group("/aff")
 		affRoute.Use(middleware.AdminAuth())

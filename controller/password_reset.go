@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/auditlog"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/common/message"
@@ -126,6 +127,7 @@ func ResetPasswordConfirmPage(c *gin.Context) {
 // ResetPasswordConfirm 校验链接并设置新密码。
 func ResetPasswordConfirm(c *gin.Context) {
 	password := c.PostForm("password")
+	auditlog.SetResource(c, "user", c.Query("uid"))
 	if password != c.PostForm("password2") {
 		renderPasswordResetPage(c, http.StatusBadRequest, true, true, "The two passwords do not match.")
 		return
@@ -134,7 +136,7 @@ func ResetPasswordConfirm(c *gin.Context) {
 		renderPasswordResetPage(c, http.StatusBadRequest, true, true, "The password must be 8 to 20 characters long.")
 		return
 	}
-	err := model.ResetPasswordWithLink(c.Query("uid"), c.Query("exp"), c.Query("sig"), password, time.Now())
+	userId, err := model.ResetPasswordWithLink(c.Query("uid"), c.Query("exp"), c.Query("sig"), password, time.Now())
 	if err != nil {
 		if err != model.ErrPasswordResetLinkInvalid {
 			logger.Error(c.Request.Context(), "password reset failed: "+err.Error())
@@ -142,5 +144,9 @@ func ResetPasswordConfirm(c *gin.Context) {
 		renderPasswordResetPage(c, http.StatusBadRequest, false, true, model.ErrPasswordResetLinkInvalid.Error())
 		return
 	}
+	if user, err := model.GetUserById(userId, false); err == nil {
+		auditlog.SetActor(c, user.Id, user.Username, user.Role)
+	}
+	auditlog.SetSuccess(c, true)
 	renderPasswordResetPage(c, http.StatusOK, false, false, "Your password has been updated. Sign in with the new password.")
 }

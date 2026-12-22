@@ -13,6 +13,7 @@ import (
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/auditlog"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
@@ -87,6 +88,8 @@ func setLoginSession(user *model.User, c *gin.Context) {
 
 // setup session & cookies and then return user info
 func setupLogin(user *model.User, c *gin.Context) {
+	// 登录请求没有登录态，审计记录的操作者在这里确定。
+	auditlog.SetActor(c, user.Id, user.Username, user.Role)
 	session := sessions.Default(c)
 	session.Set("id", user.Id)
 	session.Set("username", user.Username)
@@ -129,6 +132,11 @@ func setupLogin(user *model.User, c *gin.Context) {
 
 func Logout(c *gin.Context) {
 	session := sessions.Default(c)
+	if id, ok := session.Get("id").(int); ok {
+		username, _ := session.Get("username").(string)
+		role, _ := session.Get("role").(int)
+		auditlog.SetActor(c, id, username, role)
+	}
 	session.Clear()
 	err := session.Save()
 	if err != nil {

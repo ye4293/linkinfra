@@ -206,6 +206,10 @@ func InitDB(envName string) (db *gorm.DB, err error) {
 		if err != nil {
 			return nil, err
 		}
+		err = db.AutoMigrate(&UserAuditLog{})
+		if err != nil {
+			return nil, err
+		}
 		logger.SysLog("database migrated")
 		if err := InitGroupConfigs(db); err != nil {
 			logger.SysError("failed to init group configs: " + err.Error())

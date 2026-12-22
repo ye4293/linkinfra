@@ -130,23 +130,23 @@ func CheckPasswordResetLink(uid string, exp string, sig string, now time.Time) e
 // 之前用旧凭据登录的地方全部失效。
 //
 // 写库以读到的旧密码哈希为条件：同一条链接并发提交两次，只有一次成功。
-func ResetPasswordWithLink(uid string, exp string, sig string, newPassword string, now time.Time) error {
+func ResetPasswordWithLink(uid string, exp string, sig string, newPassword string, now time.Time) (int, error) {
 	account, err := verifyPasswordReset(uid, exp, sig, now)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	hashed, err := common.Password2Hash(newPassword)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	result := DB.Model(&User{}).Where("id = ? AND password = ?", account.Id, account.Password).
 		Updates(map[string]interface{}{"password": hashed, "access_token": helper.GetUUID()})
 	if result.Error != nil {
-		return result.Error
+		return 0, result.Error
 	}
 	if result.RowsAffected != 1 {
-		return ErrPasswordResetLinkInvalid
+		return 0, ErrPasswordResetLinkInvalid
 	}
 	// access token 的校验每次读库，没有缓存要清。
-	return nil
+	return account.Id, nil
 }

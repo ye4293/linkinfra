@@ -157,11 +157,27 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Set("username", user.Username)
 	c.Set("role", user.Role)
 	c.Set("id", user.Id)
+	c.Set(ctxKeyAuthMethod, credential.auditName())
 	c.Set(personalAccessTokenContextKey, credential == consoleCredentialPersonalAccessToken)
 	c.Set(personalAccessTokenPasswordTagContextKey, user.PersonalAccessTokenPasswordTag())
 	// 所属主用户的 id，主用户自己是 0（见 MainAccountOnly）。
 	c.Set(ctxKeyParentId, user.ParentId)
 	c.Next()
+}
+
+// ctxKeyAuthMethod 记录这次请求用的是哪种登录凭据（写进审计日志）。
+const ctxKeyAuthMethod = "auth_method"
+
+func (credential consoleCredential) auditName() string {
+	switch credential {
+	case consoleCredentialSession:
+		return "session"
+	case consoleCredentialAccessToken:
+		return "access_token"
+	case consoleCredentialPersonalAccessToken:
+		return "personal_access_token"
+	}
+	return ""
 }
 
 // ctxKeyParentId 是 gin 上下文里存当前用户所属主用户 id 的 key。
