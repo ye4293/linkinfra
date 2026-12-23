@@ -1,0 +1,60 @@
+# 本地开发环境 Compose 文件。
+#
+# 用法：
+#   docker compose -f docker-compose.dev.yml up -d --build   # 构建当前代码并启动
+#   docker compose -f docker-compose.dev.yml logs -f          # 查看日志
+#   docker compose -f docker-compose.dev.yml down             # 停止
+#
+# 说明：
+#   - 直接使用当前仓库的 Dockerfile 构建本地镜像，不走线上 CI 镜像。
+#   - 默认使用 SQLite（./data/dev.db），不依赖外部 PostgreSQL / Redis。
+#   - 首次启动需要设置 INITIAL_ROOT_PASSWORD（14–20 位）。为了本地开箱即用，
+#     这里给了开发专用默认值；如需自定义，可在执行 compose 前 export 同名变量覆盖。
+#   - MFA 密钥首次启动会自动创建在 ./data/.linkinfra/mfa.key（文件模式）。
+#   - 本文件里的默认密钥只用于本机开发，禁止用于任何线上环境。
+#   - 想连自己的 PostgreSQL / Redis 时：设置 SQL_DSN / REDIS_CONN_STRING 后去掉下方对应空值。
+
+services:
+  linkinfra:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: linkinfra-dev:local
+    container_name: linkinfra-dev
+    restart: unless-stopped
+    command: --log-dir /app/logs
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data:/data
+      - ./logs:/app/logs
+    environment:
+      - TZ=Asia/Shanghai
+      # 单节点开发：必须是 master，否则不会建表/迁移
+      - NODE_TYPE=master
+      # SQLite 数据库文件（挂载在 ./data/dev.db）
+      - SQLITE_PATH=/data/dev.db
+      # 显式留空：不使用外部数据库和 Redis
+      - SQL_DSN=
+      - REDIS_CONN_STRING=
+      # 开发用固定密钥（>=32 字节）。生产环境必须替换为独立随机值。
+      - SESSION_SECRET=dev-only-session-secret-change-me-0123456789
+      - OAUTH_LOGIN_SECRET=dev-only-oauth-login-secret-change-me-012345
+      # 首次启动创建 root 账号的密码（14–20 位），建好后可不再设置
+      - INITIAL_ROOT_PASSWORD=${INITIAL_ROOT_PASSWORD:-dev-root-pass-2026}
+      # 本机通过 curl/浏览器直接访问后端，不使用反向代理
+      - TRUSTED_PROXIES=none
+      # 开发时允许本地前端来源；使用 Next 同源代理时可以不设
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:3001,http://127.0.0.1:3001}
+      # 加快开发时的选项同步
+      - SYNC_FREQUENCY=30
+      - BATCH_UPDATE_ENABLED=true
+      - BATCH_UPDATE_INTERVAL=5
+      - RELAY_TIMEOUT=1800
+      - STREAMING_TIMEOUT=600
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -o '\"success\":\\s*true' | awk -F: '{print $2}'" ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
