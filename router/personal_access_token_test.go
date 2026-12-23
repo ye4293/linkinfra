@@ -20,7 +20,12 @@ type createdPersonalToken struct {
 
 func createTestPersonalToken(t *testing.T, client *consoleClient, name string) createdPersonalToken {
 	t.Helper()
-	response := client.call(http.MethodPost, personalTokensPath, map[string]string{"name": name})
+	return createPersonalTokenWithPassword(t, client, name, consolePassword)
+}
+
+func createPersonalTokenWithPassword(t *testing.T, client *consoleClient, name, password string) createdPersonalToken {
+	t.Helper()
+	response := client.call(http.MethodPost, personalTokensPath, map[string]string{"name": name, "password": password})
 	require.True(t, response.Success, response.Raw)
 	var created createdPersonalToken
 	response.decode(t, &created)
@@ -111,7 +116,7 @@ func TestPersonalAccessTokenFollowsMemberAccessAndPassword(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, client.get("/api/user/self").Status)
 	updated := env.as(env.reload(member.Id))
 	require.JSONEq(t, "[]", string(updated.get(personalTokensPath).Data))
-	replacement := createTestPersonalToken(t, updated, "new automation")
+	replacement := createPersonalTokenWithPassword(t, updated, "new automation", "changed-password-42")
 	require.True(t, env.withToken(replacement.Token).get("/api/user/self").Success)
 }
 

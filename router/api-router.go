@@ -53,6 +53,7 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			userRoute.POST("/register", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.Register)
 			userRoute.POST("/login", middleware.CriticalRateLimit(), controller.Login)
+			userRoute.POST("/login/mfa", middleware.CriticalRateLimit(), controller.CompleteMFALogin)
 			userRoute.GET("/logout", controller.Logout)
 
 			selfRoute := userRoute.Group("/")
@@ -64,6 +65,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/mfa/status", controller.MFAStatus)
 				selfRoute.POST("/mfa/setup", controller.SetupMFA)
 				selfRoute.POST("/mfa/verify", controller.VerifyMFA)
+				selfRoute.POST("/mfa/disable", controller.DisableMFA)
 				selfRoute.POST("/mfa/recovery-codes", controller.RotateMFARecoveryCodes)
 				selfRoute.POST("/mfa/logout-all", controller.LogoutEverywhere)
 				selfRoute.GET("/self", controller.GetSelf)

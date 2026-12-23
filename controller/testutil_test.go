@@ -31,7 +31,7 @@ func setupTestDB(t *testing.T) *gorm.DB {
 	sqlDB.SetMaxOpenConns(1)
 
 	// Log 表是必需的：model.Insert 在 QuotaForNewUser > 0 时会 RecordLog。
-	if err := db.AutoMigrate(&model.User{}, &model.Log{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Log{}, &model.AccountSecurity{}); err != nil {
 		t.Fatalf("failed to migrate test models: %v", err)
 	}
 

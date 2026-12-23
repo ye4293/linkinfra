@@ -93,7 +93,7 @@ func (writer *auditResponse) Write(body []byte) (int, error) {
 func SecurityAudit() gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		path := ctx.FullPath()
-		if ctx.Request.Method == "GET" && !needsMFA("GET", path, 0) &&
+		if ctx.Request.Method == "GET" && !requiresPrimary("GET", path, 0) &&
 			!strings.HasPrefix(path, "/api/channel/") && path != "/api/option/" && path != "/api/user/logout" {
 			ctx.Next()
 			return

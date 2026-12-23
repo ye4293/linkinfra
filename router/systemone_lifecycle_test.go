@@ -92,7 +92,7 @@ func runSystemOneChannelLifecycle(t *testing.T, live bool) {
 	util.HTTPClient = &http.Client{Timeout: 60 * time.Second}
 	r := gin.New()
 	r.Use(sessions.Sessions("e2e", cookie.NewStore([]byte("test-session-secret-only"))))
-	r.Use(verifiedTestIdentity(t))
+	setupSecurityFixture(t)
 	SetApiRouter(r)
 	SetRelayRouter(r)
 	gateway := httptest.NewServer(r)

@@ -33,8 +33,9 @@ func MFAStatus(ctx *gin.Context) {
 	subject := state.GrantSubject(ctx.GetString("mfa_subject"))
 	expires := model.ProofExpiry("step-up", subject, ctx.GetHeader("X-MFA-Grant"))
 	ctx.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{
-		"recovery_count": state.RecoveryCount(),
-		"role":           user.Role, "enabled": state.Enabled(), "has_password": user.Password != "", "expires_at": expires,
+		"recovery_count":      state.RecoveryCount(),
+		"recovery_expires_at": state.RecoveryExpiry(user, ctx.GetHeader("X-MFA-Recovery")),
+		"role":                user.Role, "enabled": state.Enabled(), "has_password": user.Password != "", "expires_at": expires,
 	}})
 }
 
@@ -45,6 +46,7 @@ func SetupMFA(ctx *gin.Context) {
 		mfaFailure(ctx, model.ErrSecurityCheck)
 		return
 	}
+	request.RecoveryProof = ctx.GetHeader("X-MFA-Recovery")
 	key, err := totp.Generate(totp.GenerateOpts{Issuer: "LinkInfra", AccountName: user.Username})
 	if err != nil {
 		mfaFailure(ctx, err)
@@ -112,6 +114,39 @@ func RotateMFARecoveryCodes(ctx *gin.Context) {
 func LogoutEverywhere(ctx *gin.Context) {
 	if _, err := model.RegenerateUserAccessToken(ctx.GetInt("id")); err != nil {
 		ctx.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "Unable to revoke login sessions."})
+		return
+	}
+	clearLoginCookie(ctx)
+	ctx.JSON(http.StatusOK, gin.H{"success": true})
+}
+
+func CompleteMFALogin(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
+	var request struct {
+		Challenge string `json:"challenge"`
+		Code      string `json:"code"`
+	}
+	if ctx.ShouldBindJSON(&request) != nil {
+		mfaFailure(ctx, model.ErrSecurityCheck)
+		return
+	}
+	login, err := model.CompleteMFALogin(request.Challenge, request.Code)
+	if err != nil {
+		mfaFailure(ctx, err)
+		return
+	}
+	finishLogin(login.User, ctx, login.RecoveryProof)
+}
+
+func DisableMFA(ctx *gin.Context) {
+	var identity model.MFAIdentity
+	if ctx.ShouldBindJSON(&identity) != nil {
+		mfaFailure(ctx, model.ErrSecurityCheck)
+		return
+	}
+	user := ctx.MustGet("mfa_user").(*model.User)
+	if err := model.DisableMFA(user, ctx.GetString("mfa_subject"), ctx.GetHeader("X-MFA-Grant"), identity); err != nil {
+		mfaFailure(ctx, err)
 		return
 	}
 	clearLoginCookie(ctx)

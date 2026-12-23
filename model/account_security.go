@@ -28,6 +28,8 @@ var ErrSecurityCheck = errors.New("security verification failed")
 var ErrTooManyAttempts = errors.New("too many verification attempts")
 
 type AccountSecurity struct {
+	LoginDigest    string `gorm:"size:64;not null;default:''" json:"-"`
+	LoginExpiresAt int64  `gorm:"not null;default:0" json:"-"`
 	UserID         int    `gorm:"primaryKey;autoIncrement:false" json:"-"`
 	EncryptedSeed  string `gorm:"type:text" json:"-"`
 	RecoveryDigest string `gorm:"type:text" json:"-"`
@@ -124,10 +126,7 @@ func ensureSecurityRow(id int) error {
 
 func SecurityState(id int) (*AccountSecurity, error) {
 	state := AccountSecurity{UserID: id}
-	err := DB.Take(&state, "user_id = ?", id).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return &state, nil
-	}
+	err := DB.Where("user_id = ?", id).Limit(1).Find(&state).Error
 	return &state, err
 }
 
@@ -162,23 +161,16 @@ func (state *AccountSecurity) GrantSubject(subject string) string {
 	return subject + ":" + securityDigest(state.EncryptedSeed)
 }
 
-func HasCurrentMFAGrant(id int, subject, token string) bool {
-	if subject == "" || token == "" {
-		return false
-	}
-	state, err := SecurityState(id)
-	return err == nil && ProofExpiry("step-up", state.GrantSubject(subject), token) != 0
-}
-
 func (state *AccountSecurity) enrollmentSubject(subject, sealed string) string {
 	return subject + ":" + securityDigest(state.EncryptedSeed) + ":" + securityDigest(sealed)
 }
 
 type MFAIdentity struct {
-	Password   string `json:"password"`
-	LoginProof string `json:"login_proof"`
-	Recovery   string `json:"recovery_code"`
-	Replace    bool   `json:"replace"`
+	Password      string `json:"password"`
+	LoginProof    string `json:"login_proof"`
+	Recovery      string `json:"recovery_code"`
+	RecoveryProof string `json:"-"`
+	Replace       bool   `json:"replace"`
 }
 
 func (identity MFAIdentity) confirm(user *User) (*AccountSecurity, error) {
@@ -267,7 +259,7 @@ func StartEnrollment(user *User, subject, grant string, identity MFAIdentity, se
 	}
 	if state.Enabled() {
 		authorized := identity.Replace && ProofExpiry("step-up", state.GrantSubject(subject), grant) != 0
-		if !authorized && !state.matchesRecoveryCode(identity.Recovery) {
+		if !authorized && !state.matchesRecoveryCode(identity.Recovery) && state.RecoveryExpiry(user, identity.RecoveryProof) == 0 {
 			return "", "", ErrSecurityCheck
 		}
 	} else if identity.Replace || identity.Recovery != "" {
@@ -350,6 +342,9 @@ func VerifyMFA(user *User, subject, code, sealed, ticket string) (*MFAVerificati
 		updates["recovery_digest"] = digest
 		updates["pending_digest"] = ""
 		updates["reset_digest"] = ""
+		updates["reset_sent_at"] = 0
+		updates["login_digest"] = ""
+		updates["login_expires_at"] = 0
 	}
 	if !replacing {
 		active := AccountSecurity{EncryptedSeed: sealed}

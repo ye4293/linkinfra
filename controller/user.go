@@ -68,6 +68,23 @@ func Login(c *gin.Context) {
 }
 
 func setupLogin(user *model.User, c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	challenge, err := model.BeginMFALogin(user)
+	if err != nil {
+		mfaFailure(c, err)
+		return
+	}
+	if challenge != "" {
+		// 尚未完成登录，不签发会话、管理令牌或第三方登录证明。
+		auditlog.SetActor(c, user.Id, user.Username, user.Role)
+		auditlog.SetAction(c, "auth.login_challenge")
+		c.JSON(http.StatusOK, gin.H{"success": false, "code": "mfa_required", "challenge": challenge})
+		return
+	}
+	finishLogin(user, c, "")
+}
+
+func finishLogin(user *model.User, c *gin.Context, recoveryProof string) {
 	// 登录请求没有登录态，审计记录的操作者在这里确定。
 	auditlog.SetActor(c, user.Id, user.Username, user.Role)
 	c.Header("Cache-Control", "no-store")
@@ -108,12 +125,11 @@ func setupLogin(user *model.User, c *gin.Context) {
 	if user.Password == "" {
 		proof, _ = model.SignSecurityProof("oauth-login", user.CredentialTag())
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"message":     "",
-		"success":     true,
-		"data":        cleanUser,
-		"login_proof": proof,
-	})
+	response := gin.H{"success": true, "message": "", "data": cleanUser, "login_proof": proof}
+	if recoveryProof != "" {
+		response["recovery_proof"] = recoveryProof
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func clearLoginCookie(c *gin.Context) {
@@ -777,6 +793,9 @@ func UpdateSelf(c *gin.Context) {
 	}
 	// 模型层在保存密码时一并轮换令牌，所有终端重新登录。
 	if updatePassword {
+		if !middleware.RequireMFAIfEnabled(c) {
+			return
+		}
 		if err := model.VerifyCurrentPassword(c.GetInt("id"), request.OriginalPassword); err != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,

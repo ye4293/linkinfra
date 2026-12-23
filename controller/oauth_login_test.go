@@ -386,3 +386,32 @@ func TestGitHubLoginPreservesInviteRelation(t *testing.T) {
 		t.Errorf("inviter_id = %d, want %d", got.InviterId, inviter.Id)
 	}
 }
+
+func TestOAuthEnrolledAccountStopsBeforeSession(t *testing.T) {
+	db := setupTestDB(t)
+	withOAuthConfig(t, true)
+	r := newOAuthTestRouter()
+	for _, provider := range []string{"github", "google"} {
+		path := "/api/" + provider + "/login"
+		body := `{"id":"provider-` + provider + `","name":"` + provider + `","email":""}`
+		res := postOAuth(t, r, path, body)
+		if !res.Success {
+			t.Fatalf("%s initial login failed", provider)
+		}
+		if err := db.Create(&model.AccountSecurity{UserID: res.Data.Id, EncryptedSeed: "enrolled"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(oauthLoginSecretHeader, config.OAuthLoginSecret)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		var result map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result["success"] != false || result["code"] != "mfa_required" || result["challenge"] == nil || result["data"] != nil || result["login_proof"] != nil || len(w.Result().Cookies()) != 0 {
+			t.Fatalf("%s must complete MFA before receiving login credentials", provider)
+		}
+	}
+}

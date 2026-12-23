@@ -25,7 +25,8 @@ func ListPersonalAccessTokens(c *gin.Context) {
 func CreatePersonalAccessToken(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	var request struct {
-		Name string `json:"name"`
+		Name     string `json:"name"`
+		Password string `json:"password"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid request body."})
@@ -35,6 +36,14 @@ func CreatePersonalAccessToken(c *gin.Context) {
 	if name == "" || utf8.RuneCountInString(name) > 80 {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Enter a name with 1 to 80 characters."})
 		return
+	}
+	if !c.GetBool("mfa_enabled") {
+		identity := model.MFAIdentity{Password: request.Password, LoginProof: c.GetHeader("X-Login-Proof")}
+		user := c.MustGet("mfa_user").(*model.User)
+		if err := model.ConfirmUnenrolledIdentity(user, identity); err != nil {
+			mfaFailure(c, err)
+			return
+		}
 	}
 	token, secret, err := model.CreatePersonalAccessToken(c.GetInt("id"), middleware.PersonalAccessTokenPasswordTag(c), name)
 	if err != nil {
