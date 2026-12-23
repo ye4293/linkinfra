@@ -80,6 +80,9 @@ func BearerAuthHeaders(apiKey string) map[string]string {
 
 // UploadVideoBase64ToR2 将base64编码的视频数据上传到Cloudflare R2并返回URL
 func UploadVideoBase64ToR2(base64Data string, userId int, videoFormat string) (string, error) {
+	if config.CfFileEndpoint == "" || config.CfFileAccessKey == "" || config.CfFileSecretKey == "" || config.CfBucketFileName == "" {
+		return "", fmt.Errorf("file storage is not configured")
+	}
 	// 参数检查
 	if base64Data == "" {
 		return "", fmt.Errorf("base64 data is required")

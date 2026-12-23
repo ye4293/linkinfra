@@ -53,6 +53,15 @@ func DownloadImage(url string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// fileStorageConfigured 判断共享 S3/R2 存储配置是否齐全。
+// 配置为空（例如已弃用的服务被停用）时调用方应直接降级或报错，不构造客户端、不发网络请求。
+func fileStorageConfigured() bool {
+	return commonConfig.CfFileEndpoint != "" && commonConfig.CfFileAccessKey != "" &&
+		commonConfig.CfFileSecretKey != "" && commonConfig.CfBucketFileName != ""
+}
+
+var errFileStorageDisabled = fmt.Errorf("file storage is not configured")
+
 func UploadToR2WithURL(ctx context.Context, imageData []byte, bucketName, objectKey, accessKey, secretKey, endpoint string) (string, error) {
 	// 参数检查
 	if bucketName == "" {
@@ -113,6 +122,10 @@ func UploadToR2WithURL(ctx context.Context, imageData []byte, bucketName, object
 }
 
 func DeleteFileR2(ctx context.Context, filename string) error {
+	if !fileStorageConfigured() {
+		// 存储未配置时没有远端对象可删，直接视为成功以便本地记录可清理
+		return nil
+	}
 	cfg, err := config.LoadDefaultConfig(ctx,
 		config.WithHTTPClient(outbound.Client),
 		config.WithRegion("us-east-1"),
@@ -148,6 +161,9 @@ func DeleteFileR2(ctx context.Context, filename string) error {
 }
 
 func UploadFileR2WithUrl(ctx context.Context, file multipart.File, filename, contentType string) (string, error) {
+	if !fileStorageConfigured() {
+		return "", errFileStorageDisabled
+	}
 	if contentType == "" {
 		ext := filepath.Ext(filename)
 		contentType = mime.TypeByExtension(ext)
@@ -338,6 +354,9 @@ func DeletiFile(c *gin.Context) {
 
 // UploadVideoBase64ToR2 将base64编码的视频数据上传到Cloudflare R2并返回URL
 func UploadVideoBase64ToR2(base64Data string, userId int, videoFormat string) (string, error) {
+	if !fileStorageConfigured() {
+		return "", errFileStorageDisabled
+	}
 	// 参数检查
 	if base64Data == "" {
 		return "", fmt.Errorf("base64 data is required")

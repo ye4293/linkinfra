@@ -8,6 +8,15 @@
 
 ## 2026-12-23
 
+### fix(storage): 关闭已弃用 rains3 S3 存储调用
+
+- 分支 `main`，类型 fix。
+- rains3.com 已 502 弃用：控制面移除两台 linkf 服务器 `.env` 中的 `CF_FILE_*`、删除 SSM 参数 `/linkinfra/cf_file_*` 与 deploy-config 映射，并清空数据库 `options` 表中 `CfFileAccessKey`/`CfFileEndpoint` 等值。
+- `controller/fileGo.go`、`relay/channel/video_helper.go`：上传/删除入口在存储配置为空时直接返回错误（删除视为无操作），不再构造 S3 客户端发请求；视频/图片结果自动降级保留 base64。
+- 新增 `controller/file_storage_disabled_test.go`。
+
+## 2026-12-23
+
 ### release v0.1.62 控制台强制 MFA 与账号安全
 
 - 分支 `main`，类型 release。涉及 `VERSION`、`common/config`、`common/outbound`、`controller`、`middleware`、`model`、`relay`、`router`、`service` 和部署文档。
