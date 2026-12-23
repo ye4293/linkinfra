@@ -8,6 +8,12 @@
 
 ## 2026-12-24
 
+### fix(channel) 局部编辑时保留多密钥设置
+
+- 分支 `main`，类型修复。涉及 `controller/channel.go`、`router/channel_inline_edit_test.go`。
+- 渠道启停、修改优先级和权重时保留未提交的密钥选择与导入模式，仍支持显式设置为轮询和覆盖。空白密钥输入不再替换原密钥，前端编辑其他字段时不重复导入已有密钥。
+- 关联计划 `docs/plans/2026-12-24-channel-inline-edit.md`。
+
 ### v0.1.67 渠道重试与出站代理
 
 - 分支 `main`，类型 release。更新 `VERSION` 和 `docs/CHANGELOG.md`，前后端同步标记为 `v0.1.67`。前端同时包含个人令牌自定义权限的全选和清空操作。

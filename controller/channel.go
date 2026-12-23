@@ -510,7 +510,8 @@ func updateChannelFields(target *model.Channel, source *model.Channel, rawBody m
 	}
 
 	// 直接赋值的字段（允许空值）
-	if _, exists := rawBody["key"]; exists {
+	// 多密钥由 updateMultiKeyChannel 校验并合并，空白输入须保留原密钥。
+	if _, exists := rawBody["key"]; exists && !target.MultiKeyInfo.IsMultiKey {
 		target.Key = source.Key
 	}
 	if _, exists := rawBody["group"]; exists {
@@ -711,16 +712,8 @@ func UpdateChannel(c *gin.Context) {
 
 	// 基于现有渠道信息创建更新对象
 	channel := *existingChannel
-	if pat {
-		if _, ok := rawBody["key_selection_mode"]; !ok {
-			requestData.KeySelectionMode = int(channel.MultiKeyInfo.KeySelectionMode)
-		}
-		if _, ok := rawBody["batch_import_mode"]; !ok {
-			requestData.BatchImportMode = int(channel.MultiKeyInfo.BatchImportMode)
-		}
-		if _, ok := rawBody["config"]; ok && !mergePersonalChannelConfig(c, channel.Config, &requestData.Channel) {
-			return
-		}
+	if _, ok := rawBody["config"]; pat && ok && !mergePersonalChannelConfig(c, channel.Config, &requestData.Channel) {
+		return
 	}
 
 	// 智能更新字段
@@ -770,6 +763,13 @@ func UpdateChannel(c *gin.Context) {
 
 	// 处理多密钥渠道
 	if channel.MultiKeyInfo.IsMultiKey {
+		// 管理页启停与调整权重只发送变更字段。缺省应保留原值，显式 0 表示轮询或覆盖。
+		if _, ok := rawBody["key_selection_mode"]; !ok {
+			requestData.KeySelectionMode = int(channel.MultiKeyInfo.KeySelectionMode)
+		}
+		if _, ok := rawBody["batch_import_mode"]; !ok {
+			requestData.BatchImportMode = int(channel.MultiKeyInfo.BatchImportMode)
+		}
 		if pat {
 			// 追加密钥会原地改动映射，保留请求读取时的快照用于检查并发变更。
 			channel.MultiKeyInfo.KeyStatusList = maps.Clone(existingChannel.MultiKeyInfo.KeyStatusList)
