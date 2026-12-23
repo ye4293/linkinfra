@@ -11,7 +11,7 @@ import (
 	"github.com/songquanpeng/one-api/model"
 )
 
-// 邮件只发送短期验证码。重置时必须同时验证邮件码和已绑定的动态码。
+// 邮件只发送短期验证码。已启用两步验证的账号必须同时提交动态码。
 var sendPasswordResetMail = message.SendEmail
 var resetMailSlots = make(chan struct{}, 8)
 

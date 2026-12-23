@@ -27,12 +27,15 @@ func IssuePasswordReset(email string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := ensureSecurityRow(user.Id); err != nil {
+		return "", err
+	}
 	token, err := newSecurityCode()
 	if err != nil {
 		return "", err
 	}
 	now := time.Now().Unix()
-	query := DB.Model(&AccountSecurity{}).Where("user_id = ? AND reset_sent_at <= ? AND encrypted_seed <> ?", user.Id, now-60, "")
+	query := DB.Model(&AccountSecurity{}).Where("user_id = ? AND reset_sent_at <= ?", user.Id, now-60)
 	result := query.Updates(map[string]any{"reset_digest": resetDigest(user, token), "reset_sent_at": now})
 	if result.Error != nil || result.RowsAffected != 1 {
 		return "", ErrSecurityCheck
@@ -50,22 +53,25 @@ func CompletePasswordReset(email, token, password, code string) (*User, error) {
 		return nil, ErrSecurityCheck
 	}
 	state, err := SecurityState(user.Id)
-	if err != nil || !state.Enabled() || state.ResetSentAt <= time.Now().Unix()-600 ||
+	if err != nil || state.ResetSentAt <= time.Now().Unix()-600 ||
 		subtle.ConstantTimeCompare([]byte(resetDigest(user, token)), []byte(state.ResetDigest)) != 1 {
 		return nil, ErrSecurityCheck
 	}
-	if _, err = reserveAttempt(user.Id); err != nil {
-		return nil, err
+	updates := map[string]any{"reset_digest": "", "login_digest": "", "login_expires_at": 0, "pending_digest": "", "attempts": 0}
+	if state.Enabled() {
+		if _, err = reserveAttempt(user.Id); err != nil {
+			return nil, err
+		}
+		seed, err := openSeed(user.Id, state.EncryptedSeed)
+		if err != nil {
+			return nil, ErrSecurityCheck
+		}
+		counter, err := matchCounter(seed, code, state.LastCounter)
+		if err != nil {
+			return nil, err
+		}
+		updates["last_counter"] = counter
 	}
-	seed, err := openSeed(user.Id, state.EncryptedSeed)
-	if err != nil {
-		return nil, ErrSecurityCheck
-	}
-	counter, err := matchCounter(seed, code, state.LastCounter)
-	if err != nil {
-		return nil, err
-	}
-	updates := map[string]any{"reset_digest": "", "last_counter": counter, "attempts": 0}
 	hash, err := common.Password2Hash(password)
 	if err != nil {
 		return nil, err

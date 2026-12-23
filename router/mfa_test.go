@@ -1,6 +1,8 @@
 package router
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 const mfaPath = "/api/user/mfa/"
@@ -33,8 +36,7 @@ type stepUp struct {
 
 func securityConsole(t *testing.T) *consoleEnv {
 	t.Helper()
-	setSecurityKeys(t)
-	return buildConsoleEnv(t, false, &model.AccountSecurity{}, &model.PersonalAccessToken{})
+	return newConsoleEnv(t, &model.PersonalAccessToken{})
 }
 
 func startFactor(t *testing.T, client *consoleClient, proof map[string]string) enrollment {
@@ -78,7 +80,7 @@ func TestMFAOptionalAdminDetailsAndConcurrentVerification(t *testing.T) {
 	client := env.as(root)
 	var identity struct{ Role int }
 	client.get("/test/whoami").decode(t, &identity)
-	require.Equal(t, common.RoleCommonUser, identity.Role)
+	require.Equal(t, common.RoleRootUser, identity.Role)
 	device, _ := enrollFactor(t, client)
 	client.get("/test/whoami").decode(t, &identity)
 	require.Equal(t, common.RoleRootUser, identity.Role)
@@ -113,18 +115,14 @@ func TestMFAEnforcedForSensitiveActions(t *testing.T) {
 	client := env.as(root)
 	require.True(t, client.get("/api/user/self").Success)
 	require.NotContains(t, client.get("/api/user/self").Raw, root.AccessToken)
-	for _, request := range []struct{ method, path string }{
-		{"GET", "/api/option/"}, {"PUT", "/api/option/"}, {"GET", "/api/channel/test"},
-		{"POST", "/api/channel/fetch_models"}, {"PUT", "/api/channel/"}, {"POST", "/api/user/manage"},
-		{"POST", "/api/token/"}, {"GET", "/api/token/search"}, {"DELETE", "/api/token/1"},
-		{"GET", "/api/user/token"}, {"PUT", "/api/user/self"}, {"POST", personalTokensPath},
-		{"GET", "/api/oauth/email/bind"}, {"POST", "/api/sub-user/quota"},
-		{"POST", "/api/user/topup"}, {"POST", "/api/charge/create_order"}, {"POST", mfaPath + "logout-all"},
-	} {
-		result := client.call(request.method, request.path, nil)
-		require.Equal(t, http.StatusForbidden, result.Status, request.path)
-		require.Contains(t, result.Raw, "mfa_required")
+	require.True(t, client.get("/api/option/").Success)
+	require.True(t, client.get(personalTokensPath).Success)
+	create := func(c *consoleClient) apiResult {
+		return c.call("POST", personalTokensPath, map[string]string{"name": "deploy"})
 	}
+	require.Equal(t, http.StatusForbidden, create(client).Status)
+	require.False(t, client.call("POST", personalTokensPath, map[string]string{"name": "deploy", "password": "wrong"}).Success)
+	createTestPersonalToken(t, client, "password-confirmed")
 	require.Equal(t, root.AccessToken, env.reload(root.Id).AccessToken)
 	require.False(t, client.call("POST", mfaPath+"setup", map[string]string{"password": "not-correct"}).Success)
 	client.sessionID = "first"
@@ -137,14 +135,27 @@ func TestMFAEnforcedForSensitiveActions(t *testing.T) {
 	require.NotContains(t, client.get(mfaPath+"status").Raw, device.Secret)
 	require.False(t, client.call("POST", mfaPath+"setup", map[string]string{"password": consolePassword}).Success)
 	other := env.as(env.addUser("other", common.RoleRootUser))
+	enrollFactor(t, other)
 	other.grant, other.sessionID = proof.Grant, "first"
-	require.Equal(t, 403, other.get("/api/option/").Status)
+	require.Equal(t, 403, create(other).Status)
 	client.sessionID = "second"
-	require.Equal(t, 403, client.get("/api/option/").Status)
+	for _, path := range []string{"/api/user/self", "/api/option/", "/api/token/", personalTokensPath} {
+		require.True(t, client.get(path).Success, path)
+	}
+	require.True(t, client.call("PUT", "/api/user/self", map[string]string{"display_name": "Renamed"}).Success)
+	for _, request := range []struct{ method, path string }{
+		{"GET", "/api/user/token"}, {"PUT", "/api/user/self"}, {"DELETE", "/api/user/self"},
+		{"POST", personalTokensPath}, {"GET", "/api/oauth/email/bind"},
+		{"POST", mfaPath + "disable"}, {"POST", mfaPath + "recovery-codes"},
+	} {
+		result := client.call(request.method, request.path, map[string]string{"name": "sensitive", "original_password": consolePassword, "password": "new-password"})
+		require.Equal(t, http.StatusForbidden, result.Status, request.path)
+		require.Contains(t, result.Raw, "mfa_required")
+	}
 	client.sessionID = "first"
 	client.grant, err = securecookie.New([]byte(config.SessionSecret), nil).Encode("step-up:"+state.GrantSubject(root.MFASubject("bearer:first")), time.Now().Unix()-1)
 	require.NoError(t, err)
-	require.Equal(t, 403, client.get("/api/option/").Status)
+	require.Equal(t, 403, create(client).Status)
 	client.grant = proof.Grant
 	pat := createTestPersonalToken(t, client, "test")
 	automation := env.withToken("Bearer " + pat.Token)
@@ -154,7 +165,7 @@ func TestMFAEnforcedForSensitiveActions(t *testing.T) {
 	}
 	for _, changed := range []string{"different-device", ""} {
 		require.NoError(t, env.db.Model(&model.AccountSecurity{}).Where("user_id = ?", root.Id).Update("encrypted_seed", changed).Error)
-		require.Equal(t, 403, client.get("/api/option/").Status)
+		require.Equal(t, 403, create(client).Status)
 	}
 }
 
@@ -166,7 +177,7 @@ func TestMFARejectsReplayAndRevokesLogins(t *testing.T) {
 	require.True(t, second.login(root.Username).Success)
 	device, proof := enrollFactor(t, first)
 	second.grant = proof.Grant
-	require.Equal(t, 403, second.get("/api/option/").Status)
+	require.Equal(t, 403, second.call("POST", personalTokensPath, map[string]string{"name": "foreign"}).Status)
 	require.True(t, first.get("/api/option/").Success)
 	state, err := model.SecurityState(root.Id)
 	require.NoError(t, err)
@@ -213,7 +224,7 @@ func TestMFASelfServiceSettings(t *testing.T) {
 	first := startFactor(t, member, map[string]string{"password": consolePassword})
 	second := startFactor(t, member, map[string]string{"password": consolePassword})
 	require.False(t, member.call("POST", mfaPath+"verify", first.confirmation(t, 0)).Success)
-	require.Equal(t, 403, member.get("/api/token/").Status)
+	require.True(t, member.get("/api/token/").Success)
 	result := member.call("POST", mfaPath+"verify", second.confirmation(t, 0))
 	require.True(t, result.Success)
 	var proof stepUp
@@ -257,7 +268,7 @@ func TestMFASelfServiceSettings(t *testing.T) {
 	require.Equal(t, 401, member.get("/api/user/self").Status)
 	require.Equal(t, 401, otherBrowser.get("/api/user/self").Status)
 	current := env.as(env.reload(owner.Id))
-	require.Equal(t, 403, current.get("/api/token/").Status)
+	require.True(t, current.get("/api/token/").Success)
 	require.False(t, current.call("POST", mfaPath+"setup", map[string]string{"password": consolePassword, "recovery_code": codes.Codes[1]}).Success)
 }
 
@@ -268,6 +279,9 @@ func TestMFAOAuthBootstrapAndRateLimit(t *testing.T) {
 	require.False(t, client.call("POST", mfaPath+"setup", map[string]string{}).Success)
 	loginProof, err := model.SignSecurityProof("oauth-login", user.CredentialTag())
 	require.NoError(t, err)
+	require.False(t, client.call("POST", personalTokensPath, map[string]string{"name": "new", "login_proof": loginProof}).Success)
+	client.loginProof = loginProof
+	require.True(t, client.call("POST", personalTokensPath, map[string]string{"name": "new"}).Success)
 	device := startFactor(t, client, map[string]string{"login_proof": loginProof})
 	invalid := device.confirmation(t, 0)
 	invalid["ticket"] += "invalid"
@@ -284,9 +298,11 @@ func TestPasswordResetProofAndMFA(t *testing.T) {
 	email := "owner@example.com"
 	user := env.addUser("owner", common.RoleRootUser, func(user *model.User) { user.Email = email })
 	client := env.as(user)
-	_, err := model.IssuePasswordReset(email)
-	require.Error(t, err)
+	before, err := model.IssuePasswordReset(email)
+	require.NoError(t, err)
 	device, _ := enrollFactor(t, client)
+	_, err = model.CompletePasswordReset(email, before, "new-password", "")
+	require.Error(t, err)
 	token, err := model.IssuePasswordReset(email)
 	require.NoError(t, err)
 	_, err = model.IssuePasswordReset(email)
@@ -307,8 +323,6 @@ func TestPasswordResetProofAndMFA(t *testing.T) {
 func TestPasswordResetExpiresAndCannotSurviveRotation(t *testing.T) {
 	env := securityConsole(t)
 	user := env.addUser("member", common.RoleCommonUser, func(user *model.User) { user.Email = "member@example.com" })
-	_, err := model.IssuePasswordReset(user.Email)
-	require.ErrorIs(t, err, model.ErrSecurityCheck)
 	client := env.as(user)
 	device, _ := enrollFactor(t, client)
 	code := otpCode(t, device.Secret, 30*time.Second)
@@ -324,4 +338,154 @@ func TestPasswordResetExpiresAndCannotSurviveRotation(t *testing.T) {
 	_, err = model.CompletePasswordReset(user.Email, token, "new-password", code)
 	require.Error(t, err)
 	require.Equal(t, user.Password, env.reload(user.Id).Password)
+}
+
+func loginChallenge(t *testing.T, browser *consoleClient, user model.User) string {
+	t.Helper()
+	res := browser.login(user.Username)
+	require.False(t, res.Success)
+	require.NotContains(t, res.Raw, "access_token")
+	require.NotContains(t, res.Raw, "login_proof")
+	require.NotContains(t, res.Raw, user.AccessToken)
+	var step struct{ Code, Challenge string }
+	require.NoError(t, json.Unmarshal([]byte(res.Raw), &step))
+	require.Equal(t, "mfa_required", step.Code)
+	require.NotEmpty(t, step.Challenge)
+	require.Equal(t, http.StatusUnauthorized, browser.get("/api/user/self").Status)
+	return step.Challenge
+}
+
+func TestMFALoginChallengeAndRecovery(t *testing.T) {
+	env := securityConsole(t)
+	user := env.addUser("alice", common.RoleRootUser)
+	device, proof := enrollFactor(t, env.as(user))
+	browser := env.browser()
+	finish := func(challenge, code string) apiResult {
+		return browser.call("POST", "/api/user/login/mfa", map[string]string{"challenge": challenge, "code": code})
+	}
+	old := loginChallenge(t, browser, user)
+	challenge := loginChallenge(t, browser, user)
+	code := otpCode(t, device.Secret, 30*time.Second)
+	require.False(t, finish(old, code).Success)
+	require.False(t, finish(challenge, "invalid").Success)
+	require.Equal(t, 401, browser.get("/api/user/self").Status)
+	require.True(t, finish(challenge, code).Success)
+	require.True(t, browser.get("/api/option/").Success)
+	require.Contains(t, browser.call("POST", personalTokensPath, map[string]string{"name": "sensitive"}).Raw, "mfa_required")
+	require.False(t, finish(challenge, proof.Codes[0]).Success)
+	browser = env.browser()
+	challenge = loginChallenge(t, browser, user)
+	require.False(t, finish(challenge, code).Success)
+	require.True(t, finish(challenge, proof.Codes[0]).Success)
+	require.Contains(t, browser.get(mfaPath+"status").Raw, `"recovery_count":3`)
+	browser = env.browser()
+	challenge = loginChallenge(t, browser, user)
+	require.False(t, finish(challenge, proof.Codes[0]).Success)
+	require.NoError(t, env.db.Model(&model.AccountSecurity{}).Where("user_id = ?", user.Id).Update("login_expires_at", time.Now().Unix()-1).Error)
+	require.False(t, finish(challenge, proof.Codes[1]).Success)
+	challenge = loginChallenge(t, browser, user)
+	env.setUserColumns(user.Id, map[string]any{"access_token": "replaced-token"})
+	require.False(t, finish(challenge, proof.Codes[1]).Success)
+	require.Equal(t, 401, browser.get("/api/user/self").Status)
+}
+
+func TestMFADisableRequiresCurrentIdentityAndRevokesLogins(t *testing.T) {
+	env := securityConsole(t)
+	user := env.addUser("account", common.RoleCommonUser)
+	member := env.as(user)
+	_, proof := enrollFactor(t, member)
+	browser := env.browser()
+	challenge := loginChallenge(t, browser, user)
+	require.False(t, member.call("POST", mfaPath+"disable", map[string]string{"password": "wrong"}).Success)
+	require.True(t, member.call("POST", mfaPath+"disable", map[string]string{"password": consolePassword}).Success)
+	require.Equal(t, 401, member.get("/api/user/self").Status)
+	require.False(t, browser.call("POST", "/api/user/login/mfa", map[string]string{"challenge": challenge, "code": proof.Recovery}).Success)
+	require.True(t, browser.login(user.Username).Success)
+	require.Contains(t, browser.get(mfaPath+"status").Raw, `"enabled":false`)
+}
+
+func TestPasswordResetWithoutAuthenticator(t *testing.T) {
+	env := securityConsole(t)
+	user := env.addUser("owner", common.RoleCommonUser, func(u *model.User) { u.Email = "owner@example.com" })
+	token, err := model.IssuePasswordReset(user.Email)
+	require.NoError(t, err)
+	_, err = model.CompletePasswordReset(user.Email, token, "replacement", "")
+	require.NoError(t, err)
+	require.True(t, common.ValidatePasswordAndHash("replacement", env.reload(user.Id).Password))
+	_, err = model.CompletePasswordReset(user.Email, token, "replacement", "")
+	require.Error(t, err)
+	require.Equal(t, 401, env.as(user).get("/api/user/self").Status)
+}
+
+func TestMFALastBackupCanReplaceOnly(t *testing.T) {
+	env := securityConsole(t)
+	user := env.addUser("owner", common.RoleCommonUser)
+	_, step := enrollFactor(t, env.as(user))
+	var browser *consoleClient
+	for _, code := range step.Codes {
+		browser = env.browser()
+		challenge := loginChallenge(t, browser, user)
+		res := browser.call("POST", "/api/user/login/mfa", map[string]string{"challenge": challenge, "code": code})
+		require.True(t, res.Success)
+		var payload struct {
+			Proof string `json:"recovery_proof"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(res.Raw), &payload))
+		require.NotEmpty(t, payload.Proof)
+		browser.recoveryProof = payload.Proof
+	}
+	require.Contains(t, browser.get(mfaPath+"status").Raw, `"recovery_count":0`)
+	require.NotContains(t, browser.get(mfaPath+"status").Raw, browser.recoveryProof)
+	browser.grant = browser.recoveryProof
+	require.Equal(t, 403, browser.call("POST", personalTokensPath, map[string]string{"name": "deploy"}).Status)
+	require.Equal(t, 403, browser.call("POST", mfaPath+"disable", map[string]string{"password": consolePassword}).Status)
+	require.False(t, browser.call("POST", mfaPath+"setup", map[string]string{"password": "invalid"}).Success)
+	device := startFactor(t, browser, map[string]string{"password": consolePassword})
+	require.True(t, browser.call("POST", mfaPath+"verify", device.confirmation(t, 0)).Success)
+	require.Equal(t, 401, browser.get("/api/user/self").Status)
+	current := env.as(env.reload(user.Id))
+	current.recoveryProof = browser.recoveryProof
+	require.False(t, current.call("POST", mfaPath+"setup", map[string]string{"password": consolePassword}).Success)
+}
+
+func TestMFALoginConcurrencyAndAccountStatus(t *testing.T) {
+	env := securityConsole(t)
+	user := env.addUser("account", common.RoleCommonUser)
+	_, step := enrollFactor(t, env.as(user))
+	challenge := loginChallenge(t, env.browser(), user)
+	start := make(chan struct{})
+	completed := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			_, err := model.CompleteMFALogin(challenge, step.Codes[0])
+			completed <- err
+		}()
+	}
+	close(start)
+	first, second := <-completed, <-completed
+	require.NotEqual(t, first == nil, second == nil)
+	state, err := model.SecurityState(user.Id)
+	require.NoError(t, err)
+	require.Equal(t, 3, state.RecoveryCount())
+	challenge = loginChallenge(t, env.browser(), user)
+	env.setUserColumns(user.Id, map[string]any{"status": common.UserStatusDisabled})
+	_, err = model.CompleteMFALogin(challenge, step.Codes[1])
+	require.ErrorIs(t, err, model.ErrSecurityCheck)
+}
+
+func TestMFASecurityLookupFailureBlocksLoginAndCreation(t *testing.T) {
+	env := securityConsole(t)
+	user := env.addUser("account", common.RoleCommonUser)
+	require.NoError(t, env.db.Callback().Query().Before("gorm:query").Register("test:fail_security_lookup", func(tx *gorm.DB) {
+		if tx.Statement.Table == "account_securities" {
+			tx.AddError(errors.New("test: security state unavailable"))
+		}
+	}))
+	browser := env.browser()
+	require.Equal(t, http.StatusServiceUnavailable, browser.login(user.Username).Status)
+	require.Equal(t, http.StatusUnauthorized, browser.get("/api/user/self").Status)
+	client := env.as(user)
+	require.Equal(t, http.StatusServiceUnavailable, client.call("POST", personalTokensPath, map[string]string{"name": "deploy", "password": consolePassword}).Status)
+	require.JSONEq(t, "[]", string(client.get(personalTokensPath).Data))
 }

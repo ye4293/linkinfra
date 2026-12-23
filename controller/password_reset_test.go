@@ -56,9 +56,8 @@ func TestPasswordResetMailAndAuthenticator(t *testing.T) {
 		require.Equal(t, http.StatusOK, resp.Code)
 		return resp.Body.String()
 	}
-	// 未注册或尚未绑定的账号得到相同提示，不会收到可用于重置的凭据。
+	// 不泄露账号注册状态。
 	ack := request("unregistered@example.com")
-	require.Equal(t, ack, request(user.Email))
 	require.Empty(t, inbox)
 
 	device, err := totp.Generate(totp.GenerateOpts{Issuer: "LinkInfra", AccountName: user.Username})

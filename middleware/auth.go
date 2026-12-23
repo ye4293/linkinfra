@@ -265,8 +265,7 @@ func TryUserAuth() func(c *gin.Context) {
 			}
 			role := user.Role
 			if role >= common.RoleAdminUser {
-				subject := consoleMFASubject(c, user, credential)
-				if !model.HasCurrentMFAGrant(user.Id, subject, c.GetHeader(grantHeader)) {
+				if credential == consoleCredentialPersonalAccessToken {
 					role = common.RoleCommonUser
 				} else {
 					c.Header("Cache-Control", "private, no-store")

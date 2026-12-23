@@ -82,7 +82,7 @@ func TestBillingTagDiscountFollowsFinalChannel(t *testing.T) {
 
 	r := gin.New()
 	r.Use(sessions.Sessions("billing-tag", cookie.NewStore([]byte("test-session-secret-only"))))
-	r.Use(verifiedTestIdentity(t))
+	setupSecurityFixture(t)
 	SetApiRouter(r)
 	SetRelayRouter(r)
 	gateway := httptest.NewServer(r)

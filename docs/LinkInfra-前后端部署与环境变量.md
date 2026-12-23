@@ -2,13 +2,24 @@
 
 适用于现有 AWS 多节点后端、Docker Compose、外部 PostgreSQL 和 Redis，以及独立部署的 `linkinfra-web` 前端。按 2026-12-23 的 MFA 版本整理。后端沿用现有 AWS 分发流程，前端以 Vercel 为例。
 
-**这次后端改 3 项，前端改 2 项，共 4 份独立密钥。只有 `OAUTH_LOGIN_SECRET` 在前后端共用。** 修改配置前先确认是否已初始化 MFA。轮换登录密钥会让用户重新登录，沿用原 MFA 密钥可保留验证器绑定。
+**从 v0.1.62 至 v0.1.64 升级到 v0.1.65，MFA 功能无需新增环境变量，也无需修改 Compose。** 继续使用原来的 `MFA_ENCRYPTION_KEY` 或持久化密钥文件。所有节点共用同一份密钥，已有验证器无需重新绑定。若跨过存储配置版本，请另行核对 [v0.1.63 和 v0.1.64 的存储变更](CHANGELOG.md)。
+
+仅做本次功能升级时，可直接从第 3 节核对发布版本。首次部署、尚未完成安全加固或正在处置凭据泄露时，按第 1、2 节核对密钥。其中只有 `OAUTH_LOGIN_SECRET` 在两端共用。
+
+| 操作 | 未开启 MFA | 已开启 MFA |
+| --- | --- | --- |
+| 密码、GitHub 或 Google 登录 | 正常登录 | 通过主凭据后，5 分钟内输入动态码或一次性备用码 |
+| 访问控制台、查看个人访问令牌、日常管理 | 按账号权限访问 | 按账号权限访问 |
+| 创建个人访问令牌 | 确认当前密码。纯第三方账号需在登录后 5 分钟内创建 | 需要当前会话的操作授权，登录验证不代替操作授权 |
+| 邮箱找回密码 | 符合条件的账号提交邮件码和新密码 | 还需提交验证器动态码 |
+
+用户在头像菜单的「安全设置」中自行开启或关闭 MFA。关闭或换机后，原有登录会话失效。此前已经签发的个人访问令牌、模型 API 密钥需单独管理。
 
 **发布顺序**　隔离和备份 → 确认 MFA 密钥 → 准备两端配置与发布版本 → 更新一个 Master → 验证并更新副本 → 发布前端 → 管理员绑定或验证 → 恢复访问。若是正在发生的安全事件，先执行第 3 节的隔离措施。
 
-## 1. 确定本次要改的值
+## 1. 首次部署或事故处置时核对密钥
 
-| 变量 | 后端所有节点 | 前端生产环境 | 本次处理 |
+| 变量 | 后端所有节点 | 前端生产环境 | 首次配置或轮换 |
 | --- | --- | --- | --- |
 | `SESSION_SECRET` | 更新 | 不配置 | 轮换后端登录会话密钥，所有节点使用同一个值 |
 | `OAUTH_LOGIN_SECRET` | 更新 | 更新或补齐 | 生成一次，两端服务端逐字一致，供 GitHub 和 Google 登录使用 |
@@ -90,7 +101,7 @@ OAUTH_LOGIN_SECRET=<本次两端共享的OAuth密钥>
    ```
 
 3. 通过原流程先更新唯一的 Master。确保使用新镜像和新环境变量重新创建容器。单独执行 [docker compose restart](https://docs.docker.com/reference/cli/docker/compose/restart/) 不会加载变更后的变量。
-4. 等待主节点自动迁移 `account_securities`、`mfa_key_identities`，确认没有 `MFA initialization failed` 或数据库错误。完成下方检查，再逐批更新其余副本。每台通过后才加入流量池。
+4. 等待主节点自动迁移 `account_securities`、`mfa_key_identities`。本版为 `account_securities` 新增 `login_digest`、`login_expires_at` 两列。确认没有 `MFA initialization failed` 或数据库错误。完成下方检查，再逐批更新其余副本。每台通过后才加入流量池。
 
 ### 每台后端的只读检查
 
@@ -124,15 +135,16 @@ print("API OK", data.get("data", {}).get("version", ""))'
 ## 5. 再发布前端
 
 1. 在 Vercel 现有 `linkinfra-web` 项目进入 **Settings → Environment Variables**，选择 **Production**。若使用其他平台，在对应生产项目设置相同变量。
-2. 更新第 2 节的前端两项，核对控制台和 API 域名。前端无需配置 `SESSION_SECRET`、`MFA_ENCRYPTION_KEY`、数据库或 Redis 凭据。任何密钥都不能加 `NEXT_PUBLIC_` 前缀。公开变量会在构建时写入客户端代码，详见 [Next.js 环境变量说明](https://nextjs.org/docs/14/app/building-your-application/configuring/environment-variables)。
+2. 按需核对第 2 节的前端两项，核对控制台和 API 域名。前端无需配置 `SESSION_SECRET`、`MFA_ENCRYPTION_KEY`、数据库或 Redis 凭据。任何密钥都不能加 `NEXT_PUBLIC_` 前缀。公开变量会在构建时写入客户端代码，详见 [Next.js 环境变量说明](https://nextjs.org/docs/14/app/building-your-application/configuring/environment-variables)。
 3. 选择包含安全设置页面的目标提交，发起新的生产构建。仅修改环境变量不会更新旧部署。确认生产域名指向新版本，管理入口仍暂时限制访问。见 [Vercel 环境变量更新](https://vercel.com/docs/environment-variables/managing-environment-variables)。
 4. 如启用 GitHub 或 Google 登录，核对提供方回调地址为 `https://platform.linkinfra.ai/api/auth/callback/github` 或 `https://platform.linkinfra.ai/api/auth/callback/google`，分别完成一次登录验证。
 
 ## 6. 验收后恢复访问
 
-- [ ] **旧登录失效。** 用更新前已登录的浏览器访问受保护页面，应要求重新登录。确认后端旧会话也无法授权。
+- [ ] **核对登录状态。** 本次升级本身不会撤销已有登录。事故处置时需轮换两端会话密钥并撤销受影响的管理令牌，验证旧凭据已失效。
 - [ ] **先保护管理员。** 在可信网络登录 Root 和其他管理员，进入右上角头像 → 安全设置，或访问 `/dashboard/security`。首次绑定时验证密码、扫码、输入六位动态码，离线保存只展示一次的 4 个备用码。已有绑定直接验证原设备。如发现陌生绑定，暂停开放并核查。
-- [ ] **敏感操作受保护。** 从另一个刚登录且未验证的会话打开令牌管理，应提示 MFA。后端返回 `403` 和 `mfa_required`。验证成功后可操作，5 分钟后需再次验证。原会话的授权不能替代新会话的验证。
+- [ ] **按操作验证。** 用两个浏览器登录已开启 MFA 的测试账号。完成登录后访问管理页和令牌列表，不出现整页验证。点击「创建令牌」时再输入新的动态码。缺少操作授权时后端返回 `403` 和 `mfa_required`。操作授权在本会话内可复用 5 分钟，不能跨浏览器使用。
+- [ ] **验证自主开关。** 未绑定账号无需先绑定即可使用控制台。用测试账号确认关闭 MFA 会退出全部设备，再次登录无需动态码。
 - [ ] **多节点一致。** 在负载均衡后确认同一会话切换到另一节点仍有效。用测试账号在不同节点分别验证，每次等待新的动态码，避免重复使用同一码。
 - [ ] **业务可用。** 验证密码登录、已启用的第三方登录、正常模型请求及必要上游。检查异常登录、令牌和渠道变更记录。
 - [ ] **处置泄露凭据。** 若本次为事故处置，修改受影响账号密码，逐项核查并撤销已泄露的管理令牌、个人访问令牌、模型 API Key 和第三方凭据。会话密钥轮换不能代替这些操作。确认所有旧实例退出流量池且未发现持续异常，再恢复对外访问。参阅 [OWASP 密钥管理指南](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)。
@@ -149,4 +161,4 @@ print("API OK", data.get("data", {}).get("version", ""))'
 
 **发布失败时停止继续分发，摘除异常节点，保持管理入口隔离。** 优先修正配置。需要回退时选用与当前数据库和 MFA 机制兼容、已验证安全的一对前后端版本，保留正确的 MFA 密钥和已轮换的凭据。若回退到仅支持文件的版本，先在每台宿主机恢复同一密钥至 `./data/.linkinfra/mfa.key`，目录权限 `0700`、文件权限 `0600`，确认服务账号可读。不要恢复已泄露的密钥、清空安全表或让旧漏洞版本重新对公网提供服务。重新完成节点检查和登录验收后再开放。
 
-更多账号恢复、换机和审计说明见[强制 MFA 上线与应急检查](security-hardening-rollout.md)。
+更多账号恢复、换机和审计说明见[自主 MFA 上线与应急检查](security-hardening-rollout.md)。

@@ -146,6 +146,8 @@ var auditActions = map[string]string{
 	"POST /api/user/reset":                        "auth.reset_password",
 	"POST /api/user/mfa/setup":                    "auth.mfa_setup",
 	"POST /api/user/mfa/verify":                   "auth.mfa_verify",
+	"POST /api/user/mfa/disable":                  "auth.mfa_disable",
+	"POST /api/user/login/mfa":                    "auth.login_mfa",
 	"POST /api/user/mfa/recovery-codes":           "auth.mfa_recovery_codes",
 	"POST /api/user/mfa/logout-all":               "auth.logout_all",
 	"GET /api/oauth/email/bind":                   "user.bind_email",
@@ -220,7 +222,7 @@ var auditRouteValueFields = map[string]map[string]bool{
 }
 
 // 名字像凭据的字段任何时候都不记录值（白名单之外的第二道保险）。
-var auditSensitiveField = regexp.MustCompile(`(?i)(pass|secret|token|code|credential|cookie|session|signature|sig$|^key$|_key$|apikey|private)`)
+var auditSensitiveField = regexp.MustCompile(`(?i)(pass|secret|token|code|challenge|proof|credential|cookie|session|signature|sig$|^key$|_key$|apikey|private)`)
 
 const (
 	auditBodyLimit     = 64 << 10
