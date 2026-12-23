@@ -1,6 +1,6 @@
 # LinkInfra 前后端部署与环境变量
 
-适用于现有 AWS 多节点后端、Docker Compose、外部 PostgreSQL 和 Redis，以及独立部署的 `linkinfra-web` 前端。按 2026-12-23 的 MFA 版本整理。后端沿用现有 AWS 分发流程，前端以 Vercel 为例。
+适用于现有 AWS 多节点后端、Docker Compose、外部 PostgreSQL 和 Redis，以及独立部署的 `linkinfra-web` 前端。包含 2026-12-23 的 MFA 和个人访问令牌分权限发布说明。后端沿用现有 AWS 分发流程，前端以 Vercel 为例。
 
 **从 v0.1.62 至 v0.1.64 升级到 v0.1.65，MFA 功能无需新增环境变量，也无需修改 Compose。** 继续使用原来的 `MFA_ENCRYPTION_KEY` 或持久化密钥文件。所有节点共用同一份密钥，已有验证器无需重新绑定。若跨过存储配置版本，请另行核对 [v0.1.63 和 v0.1.64 的存储变更](CHANGELOG.md)。
 
@@ -15,7 +15,7 @@
 
 用户在头像菜单的「安全设置」中自行开启或关闭 MFA。关闭或换机后，原有登录会话失效。此前已经签发的个人访问令牌、模型 API 密钥需单独管理。
 
-**升级到支持分权限令牌的版本**　无需新增环境变量。先让一个 Master 执行既有的 AutoMigrate，在 `personal_access_tokens` 增加 `scopes`、`expires_at`、`last_used_at`、`last_used_ip`，原记录保留个人只读权限。全部后端节点升级后再发布前端并开放签发、改权。新令牌在旧节点上无法认证，已改权的旧令牌在旧节点上仍按原权限执行。回退前暂停签发和改权，撤销已改权的旧令牌并停止使用新令牌。保留新增列。详见[授权模板和验收](plans/2026-12-23-scoped-personal-access-tokens.md)。
+**升级到 v0.1.66 分权限令牌版本**　无需新增环境变量。先让一个 Master 执行既有的 AutoMigrate，在 `personal_access_tokens` 增加 `scopes`、`expires_at`、`last_used_at`、`last_used_ip`，原记录保留个人只读权限。全部后端节点升级后再发布前端并开放签发、改权。新令牌与已改权的旧令牌在旧节点上均无法认证，未改权的旧令牌保持个人只读。回退前暂停签发和改权，并通知依赖分权限令牌的集成方。保留新增列。详见[授权模板和验收](plans/2026-12-23-scoped-personal-access-tokens.md)。
 
 **发布顺序**　隔离和备份 → 确认 MFA 密钥 → 准备两端配置与发布版本 → 更新一个 Master → 验证并更新副本 → 发布前端 → 管理员绑定或验证 → 恢复访问。若是正在发生的安全事件，先执行第 3 节的隔离措施。
 

@@ -87,6 +87,12 @@ type auditResponse struct {
 func (writer *auditResponse) Write(body []byte) (int, error) {
 	outcome := gjson.GetBytes(body, "success")
 	writer.success = outcome.Type == gjson.True
+	// 渠道类型、模型列表和详情沿用两种列表响应格式，不带 success。
+	if !outcome.Exists() && !gjson.GetBytes(body, "error").Exists() && gjson.GetBytes(body, "data").IsArray() {
+		code := gjson.GetBytes(body, "code")
+		writer.success = gjson.GetBytes(body, "object").Str == "list" ||
+			(code.Type == gjson.Number && code.Num == 0 && gjson.GetBytes(body, "msg").Str == "success")
+	}
 	return writer.ResponseWriter.Write(body)
 }
 

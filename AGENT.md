@@ -67,7 +67,7 @@ git worktree remove /tmp/dev-test    # 用完清理
 3. 最小化修复并本地验证
 4. 更新此文件记录教训
 
-修改控制台鉴权时同步检查 MFA、SecurityAudit 和 BehaviorAudit 对旧鉴权函数的引用。共享的个人和管理查询要用管理员签发的个人令牌与其他账号的数据验证隔离，例如 `/api/user/topup/self`，审计仍应保留签发人真实角色。
+修改控制台鉴权时同步检查 MFA、SecurityAudit 和 BehaviorAudit 对旧鉴权函数的引用。共享的个人和管理查询要用管理员签发的个人令牌与其他账号的数据验证隔离，例如 `/api/user/topup/self`，审计仍应保留签发人真实角色。渠道类型、模型列表返回 `object: list`，模型详情使用 `code: 0` 和 `msg: success`，均无 `success` 布尔值。审核和测试应按相应接口的响应结构判断结果。
 
 百炼在线验证中，`stream_options` 只随 `stream:true` 请求发送；非流式用例携带该参数会被上游拒绝（HTTP 400），应修正测试输入，不让网关静默删除参数掩盖错误。
 

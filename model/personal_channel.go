@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"reflect"
 
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/helper"
@@ -66,6 +67,9 @@ func UpdateScopedChannel(before, next *Channel, fields map[string]any) error {
 		}
 		if current.Config != before.Config || current.Key != before.Key || current.Type != before.Type || current.GetBaseURL() != before.GetBaseURL() {
 			return errors.New("channel configuration changed")
+		}
+		if keys && !reflect.DeepEqual(current.MultiKeyInfo, before.MultiKeyInfo) {
+			return errors.New("channel key state changed")
 		}
 		if err := tx.Model(&current).Select(columns).Updates(next).Error; err != nil {
 			return err

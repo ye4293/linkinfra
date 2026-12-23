@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -764,6 +765,11 @@ func UpdateChannel(c *gin.Context) {
 
 	// 处理多密钥渠道
 	if channel.MultiKeyInfo.IsMultiKey {
+		if pat {
+			// 追加密钥会原地改动映射，保留请求读取时的快照用于检查并发变更。
+			channel.MultiKeyInfo.KeyStatusList = maps.Clone(existingChannel.MultiKeyInfo.KeyStatusList)
+			channel.MultiKeyInfo.KeyMetadata = maps.Clone(existingChannel.MultiKeyInfo.KeyMetadata)
+		}
 		updateMultiKeyChannel(c.Request.Context(), &channel, existingChannel, &requestData)
 	}
 

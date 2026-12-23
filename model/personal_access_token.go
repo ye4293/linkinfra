@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const PersonalAccessTokenPrefix = "pat_"
@@ -32,6 +33,12 @@ func personalAccessTokenDigest(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// 由旧摘要派生，使首次改权也能原子地切换到新格式，无需取回令牌明文。
+// 旧节点只认识旧摘要，不能再按个人只读权限接受已改权的令牌。
+func scopedTokenDigest(legacyDigest string) string {
+	return personalAccessTokenDigest("scoped:" + legacyDigest)
+}
+
 func ListPersonalAccessTokens(userId int, passwordTag string) ([]PersonalAccessToken, error) {
 	tokens := []PersonalAccessToken{}
 	err := DB.Omit("digest", "password_tag").
@@ -48,8 +55,7 @@ func CreatePersonalAccessToken(userId int, passwordTag, name string, scopes []st
 	secret := PersonalAccessTokenPrefix + hex.EncodeToString(random[:])
 	token := PersonalAccessToken{
 		UserId: userId, Name: name, LastFour: secret[len(secret)-4:],
-		// 旧节点不理解 scopes 和过期时间，不能把新令牌当成永久个人令牌。
-		Digest:      personalAccessTokenDigest("scoped:" + secret),
+		Digest:      scopedTokenDigest(personalAccessTokenDigest(secret)),
 		PasswordTag: passwordTag, Scopes: scopes, ExpiresAt: expiresAt,
 	}
 	if err := DB.Create(&token).Error; err != nil {
@@ -67,7 +73,15 @@ func UpdatePersonalAccessToken(userID, tokenID int, passwordTag, name string, sc
 				Where("id = ? AND user_id = ? AND password_tag = ?", tokenID, userID, passwordTag).
 				Where("expires_at = 0 OR expires_at > ?", time.Now().Unix())
 		}
-		if err := own().Select("name", "scopes").Updates(&PersonalAccessToken{Name: name, Scopes: scopes}).Error; err != nil {
+		var current PersonalAccessToken
+		if err := own().Clauses(clause.Locking{Strength: "UPDATE"}).Select("digest", "scopes").Take(&current).Error; err != nil {
+			return err
+		}
+		if current.Scopes == nil {
+			current.Digest = scopedTokenDigest(current.Digest)
+		}
+		current.Name, current.Scopes = name, scopes
+		if err := own().Select("name", "scopes", "digest").Updates(&current).Error; err != nil {
 			return err
 		}
 		return own().Omit("digest", "password_tag").Take(&token).Error
@@ -90,8 +104,9 @@ func ValidatePersonalAccessToken(secret string) (*User, *PersonalAccessToken, er
 		return nil, nil, nil
 	}
 	var token PersonalAccessToken
-	scoped := personalAccessTokenDigest("scoped:" + secret)
-	err := DB.Where("digest IN ?", []string{scoped, personalAccessTokenDigest(secret)}).Take(&token).Error
+	legacy := personalAccessTokenDigest(secret)
+	scoped := scopedTokenDigest(legacy)
+	err := DB.Where("digest IN ?", []string{scoped, legacy}).Take(&token).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil, nil
 	}

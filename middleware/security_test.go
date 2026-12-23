@@ -50,6 +50,11 @@ func TestSecurityAuditUsesBusinessResult(t *testing.T) {
 	}{
 		{`{"success":false,"data":{"success":true}}`, false},
 		{`{"message":"failure"}`, false},
+		{`{"object":"list","data":[]}`, true},
+		{`{"code":0,"data":[],"msg":"success"}`, true},
+		{`{"code":1,"data":[],"msg":"success"}`, false},
+		{`{"object":"list","data":[],"success":false}`, false},
+		{`{"object":"list","data":[],"error":"failed"}`, false},
 		{`{"success":true,"data":{}}`, true},
 	} {
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())

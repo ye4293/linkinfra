@@ -231,6 +231,22 @@ func TestScopedLegacyTokenAndMFA(t *testing.T) {
 	require.Equal(t, common.RoleRootUser, event.ActorRole)
 	require.True(t, old.get("/api/user/self").Success)
 	require.Equal(t, 403, old.get("/api/channel/types").Status)
+	// 首次改权后同一个令牌只能用于新范围；旧节点按旧摘要查询时应找不到。
+	legacyURL := fmt.Sprintf("%s/%d", personalTokensPath, legacy.Id)
+	patch := map[string]any{"name": "limited", "scopes": []string{"channels:read"}, "password": consolePassword}
+	for i := 0; i < 2; i++ {
+		changed := owner.call("PUT", legacyURL, patch)
+		require.True(t, changed.Success, changed.Raw)
+		require.NotContains(t, changed.Raw, key)
+		require.NotContains(t, changed.Raw, legacy.Digest)
+		require.Equal(t, 403, old.get("/api/user/self").Status)
+		types := old.get("/api/channel/types")
+		require.Equal(t, 200, types.Status)
+		require.Contains(t, types.Raw, `"object":"list"`)
+		var count int64
+		require.NoError(t, e.db.Model(&legacyPersonalToken{}).Where("digest = ?", legacy.Digest).Count(&count).Error)
+		require.Zero(t, count)
+	}
 	_, grant := enrollFactor(t, owner)
 	owner.grant = grant.Grant
 	tok, client := issueScoped(t, owner, []string{"settings:read", "settings:write"})
@@ -328,4 +344,61 @@ func TestScopedExpirationChoices(t *testing.T) {
 		require.NoError(t, e.db.Model(&stored).Update("scopes", nil).Error)
 		require.Equal(t, 401, e.withToken(result.Token).get("/api/user/self").Status)
 	}
+}
+
+func TestScopedOperationAuditActions(t *testing.T) {
+	e := newConsoleEnv(t, &model.Channel{}, &model.Ability{}, &model.PersonalAccessToken{}, &model.UserAuditLog{})
+	owner := e.as(e.addUser("ops", common.RoleAdminUser))
+	ch := model.Channel{Name: "test", Type: 1, Models: "x", Key: "upstream-credential", Group: "default"}
+	require.NoError(t, ch.Insert())
+	token, client := issueScoped(t, owner, "management")
+	for _, op := range []struct {
+		method, path, action string
+		success              bool
+	}{
+		// 对不存在的渠道发起测试，避免连接上游，同时验证失败事件。
+		{"POST", "/api/channel/test/999", "channel.test", false},
+		{"POST", "/api/channel/disabled", "channel.disable_batch", true},
+		{"DELETE", "/api/channel/disabled", "channel.enable_batch", true},
+		{"POST", "/api/channel/copy/1", "channel.copy", true},
+		{"POST", "/api/channel/batchdelete", "channel.delete_batch", true},
+		{"POST", "/api/redemption/batchdelete", "redemption.delete_batch", false},
+	} {
+		res := client.call(op.method, op.path, map[string]any{"ids": []int{ch.Id}})
+		require.Equal(t, op.success, res.Success, "%s %s", op.path, res.Raw)
+		events := auditRows(t, e, op.action)
+		require.Len(t, events, 1, op.action)
+		require.Equal(t, op.success, events[0].Success)
+		require.Contains(t, events[0].Detail, fmt.Sprintf(`"personal_token_id":%d`, token.Id))
+		require.NotContains(t, events[0].Detail, "upstream-credential")
+	}
+	require.Empty(t, auditRows(t, e, "channel.create"))
+	require.Empty(t, auditRows(t, e, "channel.delete"))
+}
+
+func TestScopedChannelKeysPreserveConcurrentChanges(t *testing.T) {
+	e := newConsoleEnv(t, &model.Channel{}, &model.Ability{}, &model.PersonalAccessToken{}, &model.UserAuditLog{})
+	owner := e.as(e.addUser("admin", common.RoleAdminUser))
+	_, client := issueScoped(t, owner, "management")
+	created := client.call("POST", "/api/channel/", map[string]any{
+		"name": "multi", "type": 1, "models": "x", "key": "value-1\nvalue-2", "batch_import_mode": 1,
+	})
+	require.True(t, created.Success, created.Raw)
+	appended := client.call("PUT", "/api/channel/", map[string]any{"id": 1, "key": "value-3"})
+	require.True(t, appended.Success, appended.Raw)
+	require.NotContains(t, appended.Raw, "value-")
+	before, err := model.GetChannelById(1, true)
+	require.NoError(t, err)
+	require.Len(t, before.ParseKeys(), 3)
+	require.Len(t, before.MultiKeyInfo.KeyStatusList, 3)
+	next := *before
+	next.MultiKeyInfo.KeySelectionMode = model.KeySelectionRandom
+	concurrent, err := model.GetChannelById(1, true)
+	require.NoError(t, err)
+	concurrent.MultiKeyInfo.KeyStatusList[1] = common.ChannelStatusManuallyDisabled
+	require.NoError(t, e.db.Model(concurrent).Select("multi_key_info").Updates(concurrent).Error)
+	require.Error(t, model.UpdateScopedChannel(before, &next, map[string]any{"id": 1, "key_selection_mode": 1}))
+	saved, err := model.GetChannelById(1, true)
+	require.NoError(t, err)
+	require.Equal(t, concurrent.MultiKeyInfo, saved.MultiKeyInfo)
 }
