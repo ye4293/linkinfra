@@ -21,6 +21,11 @@
 - 多个后端实例可通过 `MFA_ENCRYPTION_KEY` 使用同一密钥。未设置时保留文件模式，显式配置错误时拒绝启动。已有绑定可沿用原密钥迁移。[实现计划](plans/2026-12-23-mfa-encryption-key.md)
 
 
+### release v0.1.63 存储凭据迁移到环境变量
+
+- 分支 `main`，类型 release。涉及 `VERSION`。
+- 发布 `e3a1aa8d`：S3/R2 存储凭据改为 `CF_FILE_*` / `CF_IMAGE_*` 环境变量，测试脚本移除写死密钥。部署前需在后端 `.env` 配置上述变量。
+
 ### fix(security): 存储凭据迁移到环境变量
 
 - 分支 `main`，类型 fix。关联计划：[存储凭据迁移到环境变量](plans/2026-12-23-env-secrets.md)。
