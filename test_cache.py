@@ -5,11 +5,14 @@ Prompt Caching 测试脚本
 """
 
 import json
+import os
 import time
 import requests
 
 API_BASE = "https://api.ezlinkai.com/v1/messages"
-API_KEY = "dfoc9bnUFJZGf1Z57fC2D4Af93864e0f93890f3f5458E7Ec"
+API_KEY = os.environ.get("EZLINK_API_KEY", "")
+if not API_KEY:
+    raise SystemExit("请设置环境变量 EZLINK_API_KEY")
 
 MODELS = [
     "claude-haiku-4-5",

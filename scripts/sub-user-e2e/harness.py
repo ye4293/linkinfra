@@ -39,6 +39,7 @@ import urllib.request
 
 
 # 设了这两个环境变量就用 PostgreSQL，不设就用临时目录里的 SQLite 库（见本文件开头）。
+E2E_ROOT_PASSWORD = "e2e-root-password-123"
 PG_DSN = os.environ.get("E2E_PG_DSN", "")
 PG_QUERY = os.environ.get("E2E_PG_QUERY", "")
 if bool(PG_DSN) != bool(PG_QUERY):
@@ -102,6 +103,7 @@ class Server:
             "PORT": str(self.port),
             "GIN_MODE": "release",
             "SESSION_SECRET": "e2e-session-secret",
+            "INITIAL_ROOT_PASSWORD": E2E_ROOT_PASSWORD,
         }
         if PG_DSN:
             env["SQL_DSN"] = PG_DSN
@@ -174,6 +176,13 @@ class Server:
 
     def login(self, username, password):
         result = self.call("POST", "/api/user/login", body={"username": username, "password": password})
+        return result
+
+    def login_root(self):
+        """root 登录。新版本读 INITIAL_ROOT_PASSWORD；旧版本（v0.1.49 等）仍写死 12345678，回退试一次。"""
+        result = self.login("root", E2E_ROOT_PASSWORD)
+        if not result.ok:
+            result = self.login("root", "12345678")
         return result
 
 

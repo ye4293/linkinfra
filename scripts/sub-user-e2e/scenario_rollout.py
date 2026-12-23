@@ -46,7 +46,7 @@ print("== A. v0.1.49 建库")
 old = Server(OLD, RUN, 39221, master=True, name="a-old-master").start()
 try:
     check(old.call("GET", "/api/status").ok, "旧版本的实例在运行")
-    root = old.login("root", "12345678").data["access_token"]
+    root = old.login_root().data["access_token"]
     for name in ("owner", "plain"):
         check(old.call("POST", "/api/user/", root, {"username": name, "password": name + "-pass-1"}).ok, "创建用户 " + name)
     owner_login = old.login("owner", "owner-pass-1").data
@@ -70,7 +70,7 @@ try:
     check("parent_id" not in columns(RUN, "users"), "非主节点没有去改表结构")
     check("top_up_refunds" not in tables(RUN), "非主节点没有建退款进度表")
     top_up_columns = set(columns(RUN, "top_ups"))
-    login = follower.login("root", "12345678")
+    login = follower.login_root()
     check(login.ok and login.data["sub_user_seats"] == -1 and login.data["parent_id"] == 0, "root 可以登录，席位读出来是 -1", login)
     root = login.data["access_token"]
     owner = follower.login("owner", "owner-pass-1").data["access_token"]
@@ -165,7 +165,7 @@ print("== D. 回滚到 v0.1.49")
 old = Server(OLD, RUN, 39224, master=True, name="d-old-master").start()
 try:
     check({"parent_id", "sub_user_seats"} <= set(columns(RUN, "users")) and "sub_user_transfers" in tables(RUN), "旧版本启动后新的列和表还在")
-    root = old.login("root", "12345678").data["access_token"]
+    root = old.login_root().data["access_token"]
     owner = old.login("owner", "owner-pass-1").data["access_token"]
     check(old.call("GET", "/api/user/self", owner).data["quota"] == 7 * DOLLAR, "owner 的余额是划拨之后的 7 美元")
     alice_login = old.login("alice", "alice-pass-1")

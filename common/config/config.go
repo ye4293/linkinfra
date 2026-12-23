@@ -78,19 +78,18 @@ var StripePromotionCodesEnabled = false
 var CfR2storeEnabled = true
 var CfBucketFileName = "ezlinkai-file"
 
-// var CfFileAccessKey = "42a3d63d1371f46956f7d3de36b3b9a5"
-// var CfFileSecretKey = "31db6128dbf10f3a4a823cea1e52af23934e77353d06f1d1f966288e217073f9"
-// var CfFileEndpoint = "https://f19328743901865dd8223e016b2ff78d.r2.cloudflarestorage.com"
-
-var CfFileAccessKey = "GQwDfmzqBlTMsBjf"
-var CfFileSecretKey = "JrL2Sy9ojWemCKv45iJukOKKrlBw64"
-var CfFileEndpoint = "https://hua.cn-nb1.rains3.com"
-var CfFilePublicUrl = "" // 公共访问 URL（如自定义域），为空时使用 Endpoint
+// 文件存储（S3 兼容）凭据只从环境变量读取，不再写进源码。
+// 数据库里的同名 option 仅在没有设置对应环境变量时生效；环境变量优先，
+// 避免管理员把明文密钥存进 options 表后被当作唯一来源。
+var CfFileAccessKey = env.String("CF_FILE_ACCESS_KEY", "")
+var CfFileSecretKey = env.String("CF_FILE_SECRET_KEY", "")
+var CfFileEndpoint = env.String("CF_FILE_ENDPOINT", "")
+var CfFilePublicUrl = env.String("CF_FILE_PUBLIC_URL", "") // 公共访问 URL（如自定义域），为空时使用 Endpoint
 
 var CfBucketImageName = ""
-var CfImageAccessKey = ""
-var CfImageSecretKey = ""
-var CfImageEndpoint = ""
+var CfImageAccessKey = env.String("CF_IMAGE_ACCESS_KEY", "")
+var CfImageSecretKey = env.String("CF_IMAGE_SECRET_KEY", "")
+var CfImageEndpoint = env.String("CF_IMAGE_ENDPOINT", "")
 
 var EmailDomainRestrictionEnabled = false
 var EmailDomainWhitelist = []string{

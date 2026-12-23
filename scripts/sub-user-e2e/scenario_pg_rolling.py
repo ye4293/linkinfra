@@ -147,7 +147,7 @@ try:
     # ---------------------------------------------------------------- 旧版本建库、造数据
     print("== 上一个版本建库")
     old_master = start(OLD, 39241, True, "old-master")
-    root = old_master.login("root", "12345678").data["access_token"]
+    root = old_master.login_root().data["access_token"]
     check(old_master.call("POST", "/api/user/", root, {"username": "owner", "password": "owner-pass-1"}).ok, "创建用户 owner")
     owner_login = old_master.login("owner", "owner-pass-1").data
     owner, owner_id = owner_login["access_token"], owner_login["id"]
@@ -176,7 +176,7 @@ try:
     low_probe = low_balance_probe(survivor, low_key, "lowbal")
     probes = relay_probes(survivor, owner_key, "owner") + [
         low_probe,
-        ("控制台  登录（root）", lambda: survivor.login("root", "12345678")),
+        ("控制台  登录（root）", lambda: survivor.login_root()),
         ("控制台  登录（owner）", lambda: survivor.login("owner", "owner-pass-1")),
         ("控制台  GET /api/user/self", lambda: survivor.call("GET", "/api/user/self", owner)),
         ("控制台  PUT /api/user/self", lambda: survivor.call("PUT", "/api/user/self", owner, {"display_name": "Owner"})),

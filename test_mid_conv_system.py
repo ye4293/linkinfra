@@ -9,10 +9,13 @@
 
 import requests
 import json
+import os
 import sys
 
 BASE_URL = "https://api.ezlinkai.com"
-API_KEY = "dfoc9bnUFJZGf1Z57fC2D4Af93864e0f93890f3f5458E7Ec"
+API_KEY = os.environ.get("EZLINK_API_KEY", "")
+if not API_KEY:
+    raise SystemExit("请设置环境变量 EZLINK_API_KEY")
 
 HEADERS = {
     "Content-Type": "application/json",

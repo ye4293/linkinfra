@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"gorm.io/gorm"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +12,15 @@ import (
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
 )
+
+// envOrDB 返回配置值：环境变量优先。凭据类配置只从环境变量读取，
+// 数据库里遗留的同名 option 反而不应盖过部署环境。
+func envOrDB(envName, dbValue string) string {
+	if v := os.Getenv(envName); v != "" {
+		return v
+	}
+	return dbValue
+}
 
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
@@ -452,35 +462,23 @@ func updateOptionMap(key string, value string) (err error) {
 			config.CfBucketFileName = value
 		}
 	case "CfFileAccessKey":
-		if value != "" {
-			config.CfFileAccessKey = value
-		}
+		config.CfFileAccessKey = envOrDB("CF_FILE_ACCESS_KEY", value)
 	case "CfFileSecretKey":
-		if value != "" {
-			config.CfFileSecretKey = value
-		}
+		config.CfFileSecretKey = envOrDB("CF_FILE_SECRET_KEY", value)
 	case "CfFileEndpoint":
-		if value != "" {
-			config.CfFileEndpoint = value
-		}
+		config.CfFileEndpoint = envOrDB("CF_FILE_ENDPOINT", value)
 	case "CfFilePublicUrl":
-		config.CfFilePublicUrl = value // 允许为空，为空时使用 Endpoint
+		config.CfFilePublicUrl = envOrDB("CF_FILE_PUBLIC_URL", value) // 允许为空，为空时使用 Endpoint
 	case "CfBucketImageName":
 		if value != "" {
 			config.CfBucketImageName = value
 		}
 	case "CfImageAccessKey":
-		if value != "" {
-			config.CfImageAccessKey = value
-		}
+		config.CfImageAccessKey = envOrDB("CF_IMAGE_ACCESS_KEY", value)
 	case "CfImageSecretKey":
-		if value != "" {
-			config.CfImageSecretKey = value
-		}
+		config.CfImageSecretKey = envOrDB("CF_IMAGE_SECRET_KEY", value)
 	case "CfImageEndpoint":
-		if value != "" {
-			config.CfImageEndpoint = value
-		}
+		config.CfImageEndpoint = envOrDB("CF_IMAGE_ENDPOINT", value)
 	case "FeishuWebhookUrls":
 		config.FeishuWebhookUrls = value
 	case "PingIntervalSeconds":

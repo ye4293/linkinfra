@@ -20,7 +20,7 @@ try:
     check(len(query(RUN, "SELECT * FROM options WHERE key = 'MigratedSubUserSeatsV1'")) == 1, "默认席位的迁移标记已写入")
 
     print("== 准备账号")
-    login = server.login("root", "12345678")
+    login = server.login_root()
     check(login.ok, "root 登录", login)
     root = login.data["access_token"]
     check(login.data.get("parent_id") == 0, "登录响应里 root 的 parent_id 是 0", login.data)

@@ -20,6 +20,16 @@
 - 涉及 `model/mfa_key.go`、`model/mfa_key_test.go`、`.env.example` 和 `docs/security-hardening-rollout.md`。
 - 多个后端实例可通过 `MFA_ENCRYPTION_KEY` 使用同一密钥。未设置时保留文件模式，显式配置错误时拒绝启动。已有绑定可沿用原密钥迁移。[实现计划](plans/2026-12-23-mfa-encryption-key.md)
 
+
+### fix(security): 存储凭据迁移到环境变量
+
+- 分支 `main`，类型 fix。关联计划：[存储凭据迁移到环境变量](plans/2026-12-23-env-secrets.md)。
+- `common/config/config.go`、`model/option.go`：移除写死的 S3/R2 AccessKey/SecretKey/Endpoint 与注释掉的旧 Cloudflare 凭据，改为读取 `CF_FILE_*` / `CF_IMAGE_*` 环境变量；环境变量存在时数据库同名 option 不再覆盖。
+- `test_cache.py`、`test_mid_conv_system.py`、`scripts/sub-user-e2e/*`：移除写死的 API Key 与 root 密码（root 密码由 harness 传 `INITIAL_ROOT_PASSWORD`）。
+- 测试：`model/env_secrets_test.go`、`model/option_env_test.go`、`controller/option_filter_test.go`。
+- **注意**：历史提交中的旧 S3 凭据和 API Key 应视为已泄露并轮换。
+
+
 ## 2026-12-22
 
 ### release v0.1.61 安全加固与审计日志
