@@ -98,6 +98,10 @@ func GetRandomSatisfiedChannel(group string, model string) (*Channel, error) {
 }
 
 func (channel *Channel) AddAbilities() error {
+	return channel.addAbilities(DB)
+}
+
+func (channel *Channel) addAbilities(db *gorm.DB) error {
 	models_ := strings.Split(channel.Models, ",")
 	groups_ := strings.Split(channel.Group, ",")
 	abilities := make([]Ability, 0, len(models_)*len(groups_))
@@ -132,7 +136,7 @@ func (channel *Channel) AddAbilities() error {
 			end = len(abilities)
 		}
 		batch := abilities[i:end]
-		if err := DB.Create(&batch).Error; err != nil {
+		if err := db.Create(&batch).Error; err != nil {
 			return err
 		}
 	}

@@ -25,7 +25,7 @@ import (
 func BehaviorAudit() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		method, route := c.Request.Method, c.FullPath()
-		if !shouldAudit(method, route) {
+		if !shouldAudit(method, route) && !hasPersonalTokenHeader(c) {
 			c.Next()
 			return
 		}
@@ -50,7 +50,7 @@ func BehaviorAudit() gin.HandlerFunc {
 		}
 		// 操作者：鉴权中间件设置的登录态优先，其次是 handler 确认的身份（登录、找回密码）。
 		record.UserId, record.Username, record.ActorRole = c.GetInt("id"), c.GetString("username"), c.GetInt("role")
-		if record.UserId == 0 && ev.ActorId != 0 {
+		if ev.ActorId != 0 && (record.UserId == 0 || UsingPersonalAccessToken(c)) {
 			record.UserId, record.Username, record.ActorRole = ev.ActorId, ev.ActorName, ev.ActorRole
 		}
 		if record.Username == "" {
@@ -154,6 +154,7 @@ var auditActions = map[string]string{
 	"PUT /api/user/self":                          "user.update_self",
 	"DELETE /api/user/self":                       "user.delete_self",
 	"GET /api/user/token":                         "access_token.regenerate",
+	"PUT /api/user/personal-access-tokens/:id":    "personal_token.update",
 	"POST /api/user/personal-access-tokens":       "personal_token.create",
 	"DELETE /api/user/personal-access-tokens/:id": "personal_token.revoke",
 	"POST /api/user/":                             "user.create",
@@ -189,6 +190,11 @@ func defaultAuditAction(method, route string) string {
 	}
 	resource := auditResource(route)
 	switch method {
+	case http.MethodGet:
+		if !auditedGETs[route] {
+			return resource + ".read"
+		}
+		return resource + ".action"
 	case http.MethodPost:
 		return resource + ".create"
 	case http.MethodPut, http.MethodPatch:

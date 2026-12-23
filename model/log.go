@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -335,6 +336,16 @@ func GetCurrentUserLogsAndCount(userId int, logType int, startTimestamp int64, e
 
 // userLogColumns 是用户查日志时取的列。主用户查子用户的日志（GetSubUserLogsAndCount）取同样的列。
 const userLogColumns = "id, request_id, user_id, created_at, type, username, token_name, model_name, quota, prompt_tokens, completion_tokens, cached_tokens, channel_id, duration, is_stream, first_word_latency, content, x_request_id, x_response_id, other, metrics_source_key"
+
+// 只允许搜索消费记录的模型名和用户名，避免匹配原始日志内容。
+func SearchConsumptionLogs(keyword string) (logs []*Log, err error) {
+	query := LOG_DB.Where("type = ?", LogTypeConsume)
+	if keyword != "" && keyword != strconv.Itoa(LogTypeConsume) {
+		query = query.Where("("+likeClause("model_name")+" OR "+likeClause("username")+")", likePrefix(keyword), likePrefix(keyword))
+	}
+	err = query.Order("id DESC").Limit(config.MaxRecentItems).Find(&logs).Error
+	return
+}
 
 func SearchAllLogs(keyword string) (logs []*Log, err error) {
 	// Log.Type 是 int：直接把用户输入的字符串比给整型列，PG 会报

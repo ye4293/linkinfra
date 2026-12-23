@@ -67,6 +67,8 @@ git worktree remove /tmp/dev-test    # 用完清理
 3. 最小化修复并本地验证
 4. 更新此文件记录教训
 
+修改控制台鉴权时同步检查 MFA、SecurityAudit 和 BehaviorAudit 对旧鉴权函数的引用。共享的个人和管理查询要用管理员签发的个人令牌与其他账号的数据验证隔离，例如 `/api/user/topup/self`，审计仍应保留签发人真实角色。
+
 百炼在线验证中，`stream_options` 只随 `stream:true` 请求发送；非流式用例携带该参数会被上游拒绝（HTTP 400），应修正测试输入，不让网关静默删除参数掩盖错误。
 
 Responses 状态来源缓存采用首次写入保留语义；不同路由测试必须使用独立 response id，避免先前用例的来源绑定污染断言。模拟上游等待响应头时先读取请求体，再等待 r.Context().Done()，否则 HTTP/1 服务端可能因未消费请求体而无法感知连接关闭。

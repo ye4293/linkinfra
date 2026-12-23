@@ -16,6 +16,7 @@ import (
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/common/outbound"
+	"github.com/songquanpeng/one-api/middleware"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/channel/baidu"
 	"github.com/songquanpeng/one-api/relay/channel/vercel"
@@ -67,6 +68,10 @@ func GetAllChannels(c *gin.Context) {
 	pagesize, _ := strconv.Atoi(c.Query("pagesize"))
 	currentPage := page
 
+	if middleware.UsingPersonalAccessToken(c) {
+		listPersonalChannels(c, "", nil, nil, page, pagesize)
+		return
+	}
 	channels, total, err := model.GetChannelsAndCount(page, pagesize)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -121,6 +126,10 @@ func SearchChannels(c *gin.Context) {
 	}
 
 	currentPage := page
+	if middleware.UsingPersonalAccessToken(c) {
+		listPersonalChannels(c, keyword, status, channelType, page, pagesize)
+		return
+	}
 	channels, total, typeCounts, err := model.SearchChannelsAndCount(keyword, status, channelType, page, pagesize)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -152,6 +161,15 @@ func GetChannel(c *gin.Context) {
 		return
 	}
 
+	if middleware.UsingPersonalAccessToken(c) {
+		summary, err := model.GetChannelSummary(id)
+		if err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "Channel not found."})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": summary})
+		return
+	}
 	channel, err := model.GetChannelById(id, true)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -194,6 +212,11 @@ func AddChannel(c *gin.Context) {
 	}
 
 	channel := requestData.Channel
+	if middleware.UsingPersonalAccessToken(c) {
+		// 不接受由调用方指定的数据库 ID、累计使用量或多密钥内部状态。
+		channel.Id, channel.UsedQuota, channel.Balance = 0, 0, 0
+		channel.MultiKeyInfo = model.MultiKeyInfo{}
+	}
 	if !validateChannelURL(c, channel.GetBaseURL()) {
 		return
 	}
@@ -653,10 +676,11 @@ func UpdateChannel(c *gin.Context) {
 	}
 
 	// 获取原始请求体用于字段检查
-	rawBodyBytes, _ := c.GetRawData()
+	rawBodyBytes, readErr := c.GetRawData()
 	rawBody := make(map[string]interface{})
-	if len(rawBodyBytes) > 0 {
-		json.Unmarshal(rawBodyBytes, &rawBody)
+	if readErr != nil || json.Unmarshal(rawBodyBytes, &rawBody) != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid request body."})
+		return
 	}
 
 	// 重新绑定JSON数据
@@ -668,6 +692,10 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
+	pat := middleware.UsingPersonalAccessToken(c)
+	if pat && !allowPersonalChannelUpdate(c, rawBody, &requestData.Channel) {
+		return
+	}
 	// 获取现有渠道信息
 	existingChannel, err := model.GetChannelById(requestData.Channel.Id, true)
 	if err != nil {
@@ -680,6 +708,17 @@ func UpdateChannel(c *gin.Context) {
 
 	// 基于现有渠道信息创建更新对象
 	channel := *existingChannel
+	if pat {
+		if _, ok := rawBody["key_selection_mode"]; !ok {
+			requestData.KeySelectionMode = int(channel.MultiKeyInfo.KeySelectionMode)
+		}
+		if _, ok := rawBody["batch_import_mode"]; !ok {
+			requestData.BatchImportMode = int(channel.MultiKeyInfo.BatchImportMode)
+		}
+		if _, ok := rawBody["config"]; ok && !mergePersonalChannelConfig(c, channel.Config, &requestData.Channel) {
+			return
+		}
+	}
 
 	// 智能更新字段
 	updateChannelFields(&channel, &requestData.Channel, rawBody)
@@ -728,6 +767,14 @@ func UpdateChannel(c *gin.Context) {
 		updateMultiKeyChannel(c.Request.Context(), &channel, existingChannel, &requestData)
 	}
 
+	if pat {
+		if err := model.UpdateScopedChannel(existingChannel, &channel, rawBody); err != nil {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "message": "Unable to update channel. Check the configuration and retry."})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": channel.Id}})
+		return
+	}
 	err = channel.Update()
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{

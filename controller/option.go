@@ -11,6 +11,7 @@ import (
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/outbound"
+	"github.com/songquanpeng/one-api/middleware"
 	"github.com/songquanpeng/one-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -92,10 +93,22 @@ func validateOptionUpdate(option model.Option) string {
 	return ""
 }
 
+// 仅开放展示和统计开关。凭据、认证、请求头和支付配置留给已登录的 Root。
+func personalOption(key string) bool {
+	switch key {
+	case "SystemName", "DisplayInCurrencyEnabled", "DisplayTokenStatEnabled", "ModelMetricsEnabled":
+		return true
+	}
+	return false
+}
+
 func GetOptions(c *gin.Context) {
 	var options []*model.Option
 	config.OptionMapRWMutex.Lock()
 	for k, v := range config.OptionMap {
+		if middleware.UsingPersonalAccessToken(c) && !personalOption(k) {
+			continue
+		}
 		if strings.HasSuffix(k, "Token") || strings.HasSuffix(k, "Secret") ||
 			(strings.HasSuffix(k, "Key") && k != "TurnstileSiteKey" && k != "StripePublicKey") ||
 			k == "FeishuWebhookUrls" || strings.HasSuffix(k, "Password") {
@@ -123,6 +136,10 @@ func UpdateOption(c *gin.Context) {
 			"success": false,
 			"message": "Invalid parameter",
 		})
+		return
+	}
+	if middleware.UsingPersonalAccessToken(c) && !personalOption(option.Key) {
+		middleware.RequirePrimaryCredential(c)
 		return
 	}
 	if errMsg := validateOptionUpdate(option); errMsg != "" {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/songquanpeng/one-api/middleware"
 	"github.com/songquanpeng/one-api/model"
 )
 
@@ -159,6 +160,15 @@ func GetAllLogs(c *gin.Context) {
 	xRequestId := c.Query("x_request_id")
 	xResponseId := c.Query("x_response_id")
 	channel, _ := strconv.Atoi(c.Query("channel"))
+	if middleware.UsingPersonalAccessToken(c) {
+		logType = model.LogTypeConsume
+		if pagesize <= 0 {
+			pagesize = 10
+		}
+		if page < 1 {
+			page, currentPage = 1, 1
+		}
+	}
 	logs, total, err := model.GetCurrentAllLogsAndCount(logType, startTimestamp, endTimestamp, modelName, username, tokenName, xRequestId, xResponseId, page, pagesize, channel)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -168,6 +178,9 @@ func GetAllLogs(c *gin.Context) {
 		return
 	}
 	model.FillLogSources(logs)
+	if middleware.UsingPersonalAccessToken(c) {
+		redactUsageLogs(logs)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -228,9 +241,23 @@ func GetUserLogs(c *gin.Context) {
 	return
 }
 
+// 上游错误、请求元数据和原始日志内容可能含有敏感信息。
+func redactUsageLogs(logs []*model.Log) {
+	for _, log := range logs {
+		log.Content, log.Other, log.HttpReferer, log.Title = "", "", "", ""
+	}
+}
+
 func SearchAllLogs(c *gin.Context) {
 	keyword := c.Query("keyword")
-	logs, err := model.SearchAllLogs(keyword)
+	var logs []*model.Log
+	var err error
+	if middleware.UsingPersonalAccessToken(c) {
+		logs, err = model.SearchConsumptionLogs(keyword)
+		redactUsageLogs(logs)
+	} else {
+		logs, err = model.SearchAllLogs(keyword)
+	}
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,

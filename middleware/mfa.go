@@ -6,31 +6,15 @@ import (
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
-	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/model"
 )
 
 const grantHeader = "X-MFA-Grant"
 
-// 个人访问令牌仍只用于普通只读操作，不因账号是否启用 MFA 而获得更多权限。
-func requiresPrimary(method, path string, roleRequired int) bool {
-	if roleRequired >= common.RoleAdminUser {
-		return true
-	}
-	switch path {
-	case "/api/user/mfa/status", "/api/user/mfa/setup", "/api/user/mfa/verify":
-		return false
-	case "/api/user/token", "/api/oauth/email/bind", "/api/pay/get_qrcode":
-		return true
-	}
-	return method != http.MethodGet || strings.HasPrefix(path, "/api/user/personal-access-tokens") ||
-		strings.HasPrefix(path, "/api/sub-user/") || (strings.HasPrefix(path, "/api/token/") && path != "/api/token/sources")
-}
-
 // 只在真正执行凭据变更或删除账号时确认。密码字段由 UpdateSelf 解码后单独判断。
 func needsMFA(method, path string) bool {
 	switch method + " " + path {
-	case "POST /api/user/personal-access-tokens", "GET /api/user/token", "GET /api/oauth/email/bind",
+	case "PUT /api/user/personal-access-tokens/:id", "POST /api/user/personal-access-tokens", "GET /api/user/token", "GET /api/oauth/email/bind",
 		"DELETE /api/user/self", "POST /api/user/mfa/disable", "POST /api/user/mfa/recovery-codes":
 		return true
 	}
@@ -48,12 +32,11 @@ func consoleMFASubject(ctx *gin.Context, user *model.User, credential consoleCre
 	return ""
 }
 
-func authorizeSensitiveRequest(ctx *gin.Context, user *model.User, roleRequired int, credential consoleCredential) bool {
+func authorizeSensitiveRequest(ctx *gin.Context, user *model.User, credential consoleCredential) bool {
 	path := ctx.FullPath()
 	security := strings.HasPrefix(path, "/api/user/mfa/")
-	if credential == consoleCredentialPersonalAccessToken && (security || requiresPrimary(ctx.Request.Method, path, roleRequired)) {
-		RequirePrimaryCredential(ctx)
-		return false
+	if credential == consoleCredentialPersonalAccessToken {
+		return authorizePersonalToken(ctx, user.Role)
 	}
 	sensitive := needsMFA(ctx.Request.Method, path)
 	if !sensitive && !security && !(path == "/api/user/self" && ctx.Request.Method == http.MethodPut) {

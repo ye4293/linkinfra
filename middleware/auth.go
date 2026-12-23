@@ -9,6 +9,7 @@ import (
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/auditlog"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/model"
 	"gorm.io/gorm"
@@ -36,7 +37,8 @@ func RequirePrimaryCredential(c *gin.Context) {
 	if UsingPersonalAccessToken(c) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 			"success": false,
-			"message": "Sign in to manage login credentials.",
+			"code":    "primary_credential_required",
+			"message": "This operation requires signing in to the console.",
 		})
 	}
 }
@@ -54,7 +56,7 @@ func PersonalAccessTokenPasswordTag(c *gin.Context) string {
 // user 为 nil 且 err 为 nil。
 func resolveConsoleUser(c *gin.Context) (user *model.User, credential consoleCredential, err error) {
 	session := sessions.Default(c)
-	if session.Get("username") != nil {
+	if session.Get("username") != nil && !hasPersonalTokenHeader(c) {
 		id, _ := session.Get("id").(int)
 		if id == 0 {
 			return nil, consoleCredentialSession, nil
@@ -79,8 +81,18 @@ func resolveConsoleUser(c *gin.Context) (user *model.User, credential consoleCre
 	if accessToken == "" {
 		return nil, consoleCredentialNone, nil
 	}
-	if token := strings.TrimPrefix(accessToken, "Bearer "); strings.HasPrefix(token, model.PersonalAccessTokenPrefix) {
-		user, err = model.ValidatePersonalAccessToken(token)
+	if token := personalTokenHeader(c); token != "" {
+		c.Header("Cache-Control", "private, no-store")
+		c.Set(ctxKeyAuthMethod, consoleCredentialPersonalAccessToken.auditName())
+		user, grant, err := model.ValidatePersonalAccessToken(token)
+		if grant != nil {
+			auditlog.SetActor(c, user.Id, user.Username, user.Role)
+			auditlog.AddDetail(c, "personal_token_id", grant.Id)
+			c.Set(personalTokenKey, grant)
+			if grant.Expired() {
+				return nil, consoleCredentialPersonalAccessToken, nil
+			}
+		}
 		return user, consoleCredentialPersonalAccessToken, err
 	}
 	user = model.ValidateAccessToken(accessToken)
@@ -111,6 +123,10 @@ func authHelper(c *gin.Context, minRole int) {
 	}
 	if user == nil {
 		message := "Not authorized for this operation, not logged in and no access token provided"
+		if token := personalToken(c); token != nil && token.Expired() {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "code": "token_expired", "message": "The access token has expired."})
+			return
+		}
 		switch credential {
 		case consoleCredentialAccessToken, consoleCredentialPersonalAccessToken:
 			message = "Not authorized to perform this operation, access token is invalid"
@@ -164,8 +180,12 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Set(personalAccessTokenPasswordTagContextKey, user.PersonalAccessTokenPasswordTag())
 	// 所属主用户的 id，主用户自己是 0（见 MainAccountOnly）。
 	c.Set(ctxKeyParentId, user.ParentId)
-	if !authorizeSensitiveRequest(c, user, minRole, credential) {
+	if !authorizeSensitiveRequest(c, user, credential) {
 		return
+	}
+	// 部分个人接口（如充值记录）也由管理员复用。个人授权不能继承全站查询范围。
+	if credential == consoleCredentialPersonalAccessToken && minRole == common.RoleCommonUser {
+		c.Set("role", common.RoleCommonUser)
 	}
 	c.Next()
 }
@@ -258,6 +278,10 @@ func TryUserAuth() func(c *gin.Context) {
 		case !usable:
 			logger.Info(ctx, "TryUserAuth: account is not usable, treating the request as anonymous")
 		default:
+			if credential == consoleCredentialPersonalAccessToken && personalToken(c).Scopes != nil && !HasPersonalScope(c, "profile:read") {
+				c.Next()
+				return
+			}
 			if credential == consoleCredentialSession {
 				logger.Info(ctx, "TryUserAuth: resolved from session, username="+user.Username)
 			} else {

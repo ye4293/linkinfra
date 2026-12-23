@@ -93,7 +93,10 @@ func (writer *auditResponse) Write(body []byte) (int, error) {
 func SecurityAudit() gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		path := ctx.FullPath()
-		if ctx.Request.Method == "GET" && !requiresPrimary("GET", path, 0) &&
+		if ctx.Request.Method == "GET" && !hasPersonalTokenHeader(ctx) &&
+			!auditedGETs[path] && path != "/api/pay/get_qrcode" &&
+			!strings.HasPrefix(path, "/api/sub-user/") && !strings.HasPrefix(path, "/api/user/personal-access-tokens") &&
+			!strings.HasPrefix(path, "/api/token/") &&
 			!strings.HasPrefix(path, "/api/channel/") && path != "/api/option/" && path != "/api/user/logout" {
 			ctx.Next()
 			return

@@ -352,6 +352,9 @@ func GetUser(c *gin.Context) {
 	// 编辑表单会把读到的整个对象带回 UpdateUser。access token 本身不再返回，改带它的指纹，
 	// UpdateUser 据此判断打开表单之后 token 是否被换过（见 accessTokenChangedSinceLoaded）。
 	tokenTag := model.SessionTokenTag(user.AccessToken)
+	if middleware.UsingPersonalAccessToken(c) {
+		tokenTag = ""
+	}
 	hideAccessTokens(user)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -555,6 +558,21 @@ func UpdateUser(c *gin.Context) {
 			}
 		}
 	}
+	if middleware.UsingPersonalAccessToken(c) {
+		// 仅允许修改普通用户的显示名、分组、席位和额度。拒绝未识别或变体字段。
+		if json.Unmarshal(body, &submitted) != nil {
+			middleware.RequirePrimaryCredential(c)
+			return
+		}
+		for field := range submitted {
+			switch field {
+			case "id", "display_name", "group", "quota_delta", "sub_user_seats", "billing_tag_discounts":
+			default:
+				middleware.RequirePrimaryCredential(c)
+				return
+			}
+		}
+	}
 	if !deltaValid {
 		// 不是整数的差额：整个请求不处理，不能当成 0 悄悄放过。
 		c.JSON(http.StatusOK, gin.H{
@@ -589,6 +607,10 @@ func UpdateUser(c *gin.Context) {
 			"success": false,
 			"message": err.Error(),
 		})
+		return
+	}
+	if middleware.UsingPersonalAccessToken(c) && originUser.Role >= common.RoleAdminUser {
+		middleware.RequirePrimaryCredential(c)
 		return
 	}
 	myRole := c.GetInt("role")
@@ -771,6 +793,10 @@ func UpdateSelf(c *gin.Context) {
 		})
 		return
 	}
+	if middleware.UsingPersonalAccessToken(c) && user.Username != "" && user.Username != c.GetString("username") {
+		middleware.RequirePrimaryCredential(c)
+		return
+	}
 	if err := validateProfileChanges(&user); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -912,6 +938,10 @@ func DeleteUser(c *gin.Context) {
 			"success": false,
 			"message": err.Error(),
 		})
+		return
+	}
+	if middleware.UsingPersonalAccessToken(c) && originUser.Role >= common.RoleAdminUser {
+		middleware.RequirePrimaryCredential(c)
 		return
 	}
 	myRole := c.GetInt("role")

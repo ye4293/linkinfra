@@ -8,6 +8,12 @@
 
 ## 2026-12-23
 
+### 个人访问令牌支持分权限签发和修改
+
+- 分支 `main`，类型 feat、fix。个人令牌可按账号当前角色选择模板及有效期，支持独立改权、撤销、最近使用信息及审计。站点监控仅返回渠道摘要、消费记录和用量统计，渠道写入逐字段授权，原有令牌不会自动获得管理权限。
+- 涉及 `model/{personal_access_token,personal_channel,ability,log}.go`、`middleware/{auth,mfa,personal_access_scopes,behavior_audit,logger}.go`、`controller/{personal_access_token,personal_channel,channel,log,option,redemption,user}.go`、`router/{api-router,scoped_access_token_test}.go`、`AGENT.md` 和两份部署及安全说明。配套前端改动涉及访问令牌页面、鉴权代理、审计文案及测试。
+- 先由 Master 迁移四个新增列，再依次升级所有后端与前端。见[设计与验收](plans/2026-12-23-scoped-personal-access-tokens.md)和[部署说明](LinkInfra-前后端部署与环境变量.md)。
+
 ### v0.1.65 自主开启 MFA，登录和关键操作按需确认
 
 - 分支 `main`，类型 feat、fix。涉及 `model/mfa_login.go`、账号安全和密码重置模型、认证中间件、用户及令牌控制器、路由、审计和回归测试，配套 `linkinfra-web` 同名标签。

@@ -76,6 +76,7 @@ func SetApiRouter(router *gin.Engine) {
 				personalTokens := selfRoute.Group("/personal-access-tokens", middleware.RequirePrimaryCredential)
 				personalTokens.GET("", controller.ListPersonalAccessTokens)
 				personalTokens.POST("", controller.CreatePersonalAccessToken)
+				personalTokens.PUT("/:id", controller.UpdatePersonalAccessToken)
 				personalTokens.DELETE("/:id", controller.RevokePersonalAccessToken)
 				selfRoute.GET("/aff", mainOnly, controller.GetAffCode)
 				selfRoute.GET("/aff/stats", mainOnly, controller.GetAffStats)
