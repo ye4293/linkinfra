@@ -94,11 +94,7 @@ func TestResponsesFailureLifecycle(t *testing.T) {
 			if mode == "http429" || mode == "first_event429" || mode == "created429" || mode == "provider_filtered" {
 				require.Equal(t, 429, res.StatusCode, string(body))
 				require.NotContains(t, string(body), "event: ping")
-				expectedAttempts := 2
-				if mode == "provider_filtered" {
-					expectedAttempts = 1
-				}
-				fixture.assertFailure(t, expectedAttempts)
+				fixture.assertFailure(t, 3)
 			} else {
 				require.Equal(t, 200, res.StatusCode)
 				require.Equal(t, 1, strings.Count(string(body), "event: response.failed"), string(body))
@@ -117,13 +113,15 @@ func TestResponsesFailureLifecycle(t *testing.T) {
 				require.Contains(t, diagnostics, "action=retry")
 				require.Contains(t, diagnostics, "before_boundary=1 after_boundary=0")
 				require.Contains(t, diagnostics, "provider_match:false state_match:true")
-				require.Contains(t, diagnostics, "event=selection_failed")
-				require.NotContains(t, diagnostics, "event=channel_selected")
+				require.Contains(t, diagnostics, "event=channel_selected attempt=2 channel=1 ")
+				require.Contains(t, diagnostics, "event=channel_selected attempt=3 channel=1 ")
+				require.Contains(t, diagnostics, "reason=retry_limit_reached")
 			} else if mode == "http429" || mode == "first_event429" || mode == "created429" {
 				require.Contains(t, diagnostics, "action=retry")
-				require.Contains(t, diagnostics, "event=channel_selected attempt=2")
+				require.Contains(t, diagnostics, "event=channel_selected attempt=2 channel=2 ")
+				require.Contains(t, diagnostics, "event=channel_selected attempt=3 channel=2 ")
 				require.Contains(t, diagnostics, "before_boundary=1 after_boundary=1")
-				require.Contains(t, diagnostics, "reason=provider_channels_exhausted")
+				require.Contains(t, diagnostics, "reason=retry_limit_reached")
 				require.NotContains(t, diagnostics, "event=first_write")
 			} else {
 				require.Contains(t, diagnostics, `reason=\"response_already_started\"`)
@@ -335,7 +333,7 @@ func runResponsesCodexLiveQuotaFailure(t *testing.T, key, codexBin string, withP
 	require.Contains(t, safeOutput, "Quota exceeded")
 	require.NotContains(t, safeOutput, "Reconnecting")
 	require.NotContains(t, safeOutput, "stream closed before response.completed")
-	fixture.assertFailure(t, 2)
+	fixture.assertFailure(t, 3)
 	fixture.mu.Lock()
 	wire := fixture.wire.String()
 	fixture.mu.Unlock()
@@ -651,7 +649,7 @@ func TestResponsesPreludeRetryBoundaries(t *testing.T) {
 		name, errorEvent string
 		status, attempts int
 	}{
-		{name: "eof", status: 502, attempts: 2},
+		{name: "eof", status: 502, attempts: 3},
 		{name: "invalid_history", errorEvent: `{"type":"error","code":"invalid_encrypted_content","message":"Cannot decrypt history"}`, status: 400, attempts: 1},
 		{name: "state_bound", errorEvent: `{"type":"error","code":"rate_limit_exceeded","message":"Too many requests"}`, status: 429, attempts: 3},
 		{name: "state_bound_disabled", errorEvent: `{"type":"error","code":"rate_limit_exceeded","message":"Too many requests"}`, status: 429, attempts: 1},

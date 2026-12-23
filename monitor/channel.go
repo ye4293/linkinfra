@@ -83,19 +83,41 @@ func disableChannelInternalWithStatusCode(channel *model.Channel, channelId int,
 		return
 	}
 
+	if autoDisableChannel(channelId, channelName, reason, modelName) {
+		notifyDisabledChannel(channelId, channelName, reason, modelName, statusCode)
+	}
+}
+
+// DisableRelayChannel 先提交禁用状态，避免最低档重试再次选中失效渠道。通知不阻塞重试。
+func DisableRelayChannel(channelId int, channelName, reason, modelName string, statusCode int) {
+	if !autoDisableChannel(channelId, channelName, reason, modelName) {
+		return
+	}
+	if config.FeishuWebhookUrls == "" && config.MessagePusherAddress == "" && (config.ResendApiKey == "" || config.ResendFrom == "") {
+		return
+	}
+	common.ChannelDisablePool.Go(func() {
+		notifyDisabledChannel(channelId, channelName, reason, modelName, statusCode)
+	})
+}
+
+func autoDisableChannel(channelId int, channelName, reason, modelName string) bool {
 	disabled, err := model.AutoDisableChannelById(channelId, reason, modelName)
 	if err != nil {
 		logger.SysError(fmt.Sprintf("Failed to auto disable channel %d: %s", channelId, err.Error()))
-		return
+		return false
 	}
 
 	if !disabled {
 		logger.SysLog(fmt.Sprintf("channel #%d (%s) auto disable skipped because it was already disabled or not eligible, reason: %s", channelId, channelName, reason))
-		return
+		return false
 	}
 
 	logger.SysLog(fmt.Sprintf("channel #%d has been disabled: %s", channelId, reason))
+	return true
+}
 
+func notifyDisabledChannel(channelId int, channelName, reason, modelName string, statusCode int) {
 	// 发送飞书通知（带详细信息）
 	if config.FeishuWebhookUrls != "" {
 		err := message.SendFeishuChannelDisableNotification(channelId, channelName, statusCode, reason, modelName)

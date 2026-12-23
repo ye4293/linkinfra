@@ -8,6 +8,13 @@
 
 ## 2026-12-24
 
+### fix(relay) 在允许的最低优先级用完剩余重试次数
+
+- 分支 `main`，类型 fix。保留首档补一次和逐档下降的顺序。允许的来源都试过后，在最低档优先选未尝试的渠道，再轮换仍启用的渠道，直到成功、用完重试次数或触发停止条件。
+- 每次重试只选择一次 Key。下一次选渠前完成自动禁用，通知异步发送。普通选渠仍严格排除指定 ID，保留令牌路由、互通范围、Responses 历史绑定和已开始输出时的限制。
+- 涉及 `model/{cache,channel,channel_select,provider_interop_select_test}.go`、`controller/{relay,retry_policy,provider_retry_test}.go`、`monitor/channel.go`、`router/{cross_provider_error,provider_interop,responses_lifecycle,race_on,race_off}_test.go`、`AGENT.md` 和 [选渠说明](token-provider-routing.md)。移除跨 Provider 测试的竞态跳过逻辑。
+- 无需改配置或迁移数据。详见[方案与验收](plans/2026-12-24-provider-retry-floor.md)。
+
 ### feat(channel) 逐渠道设置出站代理
 
 - 分支 `main`，类型 feat。渠道支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H 代理及用户名密码认证，留空直连。推理、渠道测试、余额查询、模型拉取与巡检、异步任务查询使用对应渠道的配置。代理和上游均执行地址检查，代理凭据从列表和搜索结果中移除。

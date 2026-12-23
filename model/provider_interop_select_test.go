@@ -40,8 +40,7 @@ func seedInteropChannels(t *testing.T) *gorm.DB {
 	return db
 }
 
-// retriesAfter 模拟一次请求的失败重试：首选渠道失败后不断选下一个渠道并记为失败，直到选不出来。
-// 返回依次重试到的渠道。有重试范围时选不出来就停止（不重新循环），与重试循环的行为一致。
+// retriesAfter 仅验证硬排除下的正常降档顺序。转发循环在最低档的轮换由 controller 和 router 测试覆盖。
 func retriesAfter(t *testing.T, ctx context.Context, first int) []int {
 	t.Helper()
 	failed := []int{first}

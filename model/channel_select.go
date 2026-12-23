@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
+	"slices"
 
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/logger"
@@ -30,12 +32,12 @@ type channelSelector struct {
 	// 其他来源同一优先级的渠道照常可用。互通规则扩大了重试范围（候选里有多个来源）时使用；
 	// 否则所有失败渠道一起计算，与引入来源路由之前相同。
 	descendPerSource bool
+	// 只在转发重试时允许在最低档轮换，普通选渠必须严格排除指定渠道。
+	retryAtLowest bool
 	// quiet 为 true 时不逐档记录选不到渠道的日志。
 	quiet bool
 
-	tiers        map[int]*channelTier    // 已读取的优先级档，同一次选渠的各层共用
-	failed       map[string]failedSource // 各来源已失败渠道的个数和最低优先级，按需读取一次
-	failedLoaded bool
+	tiers map[int]*channelTier // 已读取的优先级档，同一次选渠的各层共用
 	// routingBlocked 记录是否有渠道满足其他条件、只因为令牌的来源路由被排除。
 	routingBlocked bool
 }
@@ -65,9 +67,34 @@ func (f failedSource) allows(priority int) bool {
 
 // pick 依次在每一层里选渠，前面的层没有可选渠道才进入后面的层。
 func (s *channelSelector) pick(priorities []int, skipPriorityLevels int) (*Channel, error) {
+	// 所有路由层共用本次请求的失败记录。已自动禁用的渠道也计入降档进度。
+	descending := s.descend && skipPriorityLevels == 0 && len(s.excludeIds) > 0
+	var failed map[string]failedSource
+	var lowest int64
+	if descending {
+		var err error
+		if s.descendPerSource {
+			failed, err = s.failedBySource()
+			lowest = math.MaxInt64
+			for _, entry := range failed {
+				lowest = min(lowest, entry.lowest)
+			}
+		} else {
+			lowest, err = s.lowestFailedPriority()
+			// 优先级已按降序排列，跳过不再参与正常降档的前缀。
+			history := failedSource{count: len(s.excludeIds), lowest: lowest}
+			for len(priorities) > 0 && !history.allows(priorities[0]) {
+				priorities = priorities[1:]
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var miss error
 	for layer := 0; layer < s.routing.layerCount(); layer++ {
-		channel, layerMiss, err := s.pickInLayer(layer, priorities, skipPriorityLevels)
+		channel, layerMiss, err := s.pickInLayer(layer, priorities, skipPriorityLevels, failed)
 		if err != nil {
 			return nil, err
 		}
@@ -76,51 +103,52 @@ func (s *channelSelector) pick(priorities []int, skipPriorityLevels int) (*Chann
 		}
 		miss = layerMiss
 	}
+	// 先给允许互通的其他来源正常降档的机会。所有来源都走完，才在最低档续试。
+	if descending && s.retryAtLowest {
+		channel, err := s.pickAtLowest(int(lowest))
+		if err != nil || channel != nil {
+			return channel, err
+		}
+	}
 	if s.routingBlocked {
 		return nil, fmt.Errorf("%w (%s): %v", ErrTokenProviderRoutingNoChannel, s.routing, miss)
 	}
 	return nil, miss
 }
 
-// pickInLayer 在一层来源里选渠。这一层没有可选渠道时返回 (nil, 原因, nil)，查询失败返回 (nil, nil, err)。
-func (s *channelSelector) pickInLayer(layer int, priorities []int, skipPriorityLevels int) (*Channel, error, error) {
-	// failed 不为 nil 时按来源分别应用降档规则。
-	var failed map[string]failedSource
-	if s.descend && skipPriorityLevels == 0 && len(s.excludeIds) > 0 {
-		// Provider 首次失败后先在原档补重试一次，之后每次失败都降档。
-		// 失败渠道可能已被自动禁用，因此不能从当前可用优先级的索引推算进度。
-		// 用失败历史中的最低优先级作为上界，降级后不再返回更高档。
-		if s.descendPerSource {
-			var err error
-			if failed, err = s.failedBySource(); err != nil {
-				return nil, nil, err
+// pickAtLowest 只放宽失败历史的排除条件。按实时状态、分组、模型、Provider 和令牌路由
+// 重新取这一档，优先按路由顺序和权重选未试过的渠道。全试过后，从最早失败的渠道开始轮换。
+func (s *channelSelector) pickAtLowest(priority int) (*Channel, error) {
+	tier, err := s.loadTier(priority, nil)
+	if err != nil {
+		return nil, err
+	}
+	var oldest *Channel
+	oldestIndex := len(s.excludeIds)
+	for layer := 0; layer < s.routing.layerCount(); layer++ {
+		candidates := tier.eligible(layer, s.routing.layerCount(), priority, nil)
+		var fresh []Channel
+		for i := range candidates {
+			index := slices.Index(s.excludeIds, candidates[i].Id)
+			if index < 0 {
+				fresh = append(fresh, candidates[i])
+			} else if index < oldestIndex {
+				oldest, oldestIndex = &candidates[i], index
 			}
-		} else {
-			failedPriority, err := s.lowestFailedPriority()
-			if err != nil {
-				return nil, nil, err
-			}
-			retryPriorities := make([]int, 0, len(priorities))
-			if len(s.excludeIds) == 1 {
-				// 只为第一次重试保留原档；同档无可用渠道时直接向下查找。
-				for _, priority := range priorities {
-					if int64(priority) == failedPriority {
-						retryPriorities = append(retryPriorities, priority)
-						break
-					}
-				}
-			}
-			for _, priority := range priorities {
-				if int64(priority) < failedPriority {
-					retryPriorities = append(retryPriorities, priority)
-				}
-			}
-			// 没有更低档时停止，不重新消耗当前档或更高档的剩余渠道。
-			// 后续查询继续应用失败排除、provider、模型和用户组约束。
-			priorities = retryPriorities
+		}
+		if len(fresh) > 0 {
+			logResponsesRetryCandidates(s.ctx, priority, tier.all, fresh)
+			return pickChannelByWeight(fresh)
 		}
 	}
+	if oldest != nil {
+		logResponsesRetryCandidates(s.ctx, priority, tier.all, []Channel{*oldest})
+	}
+	return oldest, nil
+}
 
+// pickInLayer 在一层来源里选渠。这一层没有可选渠道时返回 (nil, 原因, nil)，查询失败返回 (nil, nil, err)。
+func (s *channelSelector) pickInLayer(layer int, priorities []int, skipPriorityLevels int, failed map[string]failedSource) (*Channel, error, error) {
 	if len(priorities) == 0 {
 		s.logMiss(layer, fmt.Sprintf("No priorities found for group=%s, model=%s, excludeIds=%v", s.group, s.model, s.excludeIds))
 		return nil, errors.New("no priorities available"), nil
@@ -172,7 +200,7 @@ func (s *channelSelector) logMiss(layer int, message string) {
 		return
 	}
 	if s.routing.IsEmpty() {
-		if s.descendPerSource {
+		if s.descendPerSource || (s.retryAtLowest && s.descend) {
 			logger.Info(s.ctx, message)
 		} else {
 			logger.Error(s.ctx, message)
@@ -199,9 +227,6 @@ func (s *channelSelector) lowestFailedPriority() (int64, error) {
 // failedBySource 按来源汇总已失败的渠道：每个来源失败了几个、其中最低的优先级。
 // 同一次选渠里只读取一次。
 func (s *channelSelector) failedBySource() (map[string]failedSource, error) {
-	if s.failedLoaded {
-		return s.failed, nil
-	}
 	var channels []Channel
 	err := DB.WithContext(s.ctx).Model(&Channel{}).
 		Select("id, type, priority, config").Where("id IN ?", s.excludeIds).Find(&channels).Error
@@ -222,7 +247,6 @@ func (s *channelSelector) failedBySource() (map[string]failedSource, error) {
 		entry.count++
 		failed[source] = entry
 	}
-	s.failed, s.failedLoaded = failed, true
 	return failed, nil
 }
 
@@ -232,13 +256,25 @@ func (s *channelSelector) tier(priority int) (*channelTier, error) {
 	if tier, ok := s.tiers[priority]; ok {
 		return tier, nil
 	}
+	tier, err := s.loadTier(priority, s.excludeIds)
+	if err != nil {
+		return nil, err
+	}
+	if s.tiers == nil {
+		s.tiers = make(map[int]*channelTier)
+	}
+	s.tiers[priority] = tier
+	return tier, nil
+}
+
+func (s *channelSelector) loadTier(priority int, excludeIDs []int) (*channelTier, error) {
 	tier := &channelTier{}
-	query := DB.Table("channels").
+	query := DB.WithContext(s.ctx).Table("channels").
 		Joins("JOIN abilities ON channels.id = abilities.channel_id").
 		Where("abilities."+s.groupCol+" = ? AND abilities.model = ? AND abilities.enabled = ? AND abilities.priority = ? AND channels.status = ?",
 			s.group, s.model, s.trueVal, priority, common.ChannelStatusEnabled)
-	if len(s.excludeIds) > 0 {
-		query = query.Where("channels.id NOT IN ?", s.excludeIds)
+	if len(excludeIDs) > 0 {
+		query = query.Where("channels.id NOT IN ?", excludeIDs)
 	}
 	if err := query.Find(&tier.all).Error; err != nil {
 		return nil, err
@@ -268,10 +304,6 @@ func (s *channelSelector) tier(priority int) (*channelTier, error) {
 			tier.sources = append(tier.sources, source)
 		}
 	}
-	if s.tiers == nil {
-		s.tiers = make(map[int]*channelTier)
-	}
-	s.tiers[priority] = tier
 	return tier, nil
 }
 

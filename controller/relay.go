@@ -111,14 +111,11 @@ func Relay(c *gin.Context) {
 	channelId := c.GetInt("channel_id")
 	userId := c.GetInt("id")
 	reportChannelError := func(channelID int, channelName string, keyIndex int, err *model.ErrorWithStatusCode, modelName string) {
-		if relayMode == relayconstant.RelayModeSystemOne {
-			// 本地额度/配置失败不应改变上游健康状态；原生非流式请求在返回前完成错误状态处理。
-			if c.GetBool("metrics_upstream_started") {
-				processChannelRelayError(ctx, userId, channelID, channelName, keyIndex, err, modelName)
-			}
+		// 本地额度和配置失败不应改变上游健康状态。
+		if relayMode == relayconstant.RelayModeSystemOne && !c.GetBool("metrics_upstream_started") {
 			return
 		}
-		go processChannelRelayError(ctx, userId, channelID, channelName, keyIndex, err, modelName)
+		processChannelRelayError(ctx, userId, channelID, channelName, keyIndex, err, modelName)
 	}
 
 	logger.Infof(ctx, "Relay START: path=%s, relayMode=%d, channelId=%d, userId=%d",
@@ -161,7 +158,7 @@ func Relay(c *gin.Context) {
 	channelName := c.GetString("channel_name")
 	group := c.GetString("group")
 	originalModel := c.GetString("original_model")
-	keyIndex := c.GetInt("key_index") // 在异步调用前获取keyIndex
+	keyIndex := c.GetInt("key_index")
 
 	retryTimes := config.RetryTimes
 	if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
@@ -174,7 +171,6 @@ func Relay(c *gin.Context) {
 	// 添加初始失败的渠道
 	channelHistory = append(channelHistory, channelId)
 
-	// 初始就排除首次失败渠道，确保同优先级补重试不会再次命中它
 	failedChannelIds := []int{channelId}
 	// 首次尝试的错误。重试换到另一个 provider 后得到不可重试的错误时返回它，见 errorAfterCrossProviderRetry。
 	firstErr, restoredFirstErr := bizErr, false
@@ -239,14 +235,9 @@ func Relay(c *gin.Context) {
 		// 获取重试原因 - 直接使用原始错误消息
 		retryReason := bizErr.Error.Message
 
-		// 获取新渠道的key信息
-		newKeyIndex := 0
-		isMultiKey := false
-		if channel.MultiKeyInfo.IsMultiKey {
-			isMultiKey = true
-			// 获取下一个可用key的索引
-			_, newKeyIndex, _ = channel.GetNextAvailableKey()
-		}
+		middleware.SetupContextForSelectedChannel(c, channel, originalModel)
+		newKeyIndex := c.GetInt("key_index")
+		isMultiKey := channel.MultiKeyInfo.IsMultiKey
 
 		// 生成详细的重试日志
 		retryLog := formatRetryLog(ctx, channelId, channelName, keyIndex,
@@ -258,7 +249,6 @@ func Relay(c *gin.Context) {
 		// 记录重试使用的渠道
 		channelHistory = append(channelHistory, channel.Id)
 
-		middleware.SetupContextForSelectedChannel(c, channel, originalModel)
 		// 重新构建请求体 - 修复Content-Length错误
 		requestBody, err := common.GetRequestBody(c)
 		if err != nil {
@@ -290,9 +280,8 @@ func Relay(c *gin.Context) {
 
 		channelId = c.GetInt("channel_id")
 		channelName = c.GetString("channel_name")
-		keyIndex = c.GetInt("key_index") // 在异步调用前获取keyIndex
+		keyIndex = c.GetInt("key_index")
 
-		// 将本次失败的渠道ID添加到排除列表，避免重复选择
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		// 把本次重试失败追加到 retryAttempts
@@ -737,10 +726,14 @@ func recordXAIContentViolationCharge(ctx context.Context, c *gin.Context, channe
 		userId, channelId, originalModel, quota)
 }
 
+// 最低档允许复用仍启用的渠道，渠道和 Key 的禁用状态必须先于下一次选渠提交。
 func processChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, keyIndex int, err *model.ErrorWithStatusCode, modelName string) {
 	logger.Errorf(ctx, "relay error (userId #%d,channel #%d): %s", userId, channelId, err.Error.Message)
 
-	// 获取渠道信息
+	if !util.ShouldDisableChannel(&err.Error, err.StatusCode) {
+		monitor.Emit(channelId, false)
+		return
+	}
 	channel, getErr := dbmodel.GetChannelById(channelId, true)
 	if getErr != nil {
 		logger.Errorf(ctx, "failed to get channel %d: %s", channelId, getErr.Error())
@@ -748,29 +741,17 @@ func processChannelRelayError(ctx context.Context, userId int, channelId int, ch
 		return
 	}
 
-	// 处理多Key渠道的错误
-	if channel.MultiKeyInfo.IsMultiKey {
+	// 对历史多 Key 标志不一致的记录继续按单个 Key 处理。
+	if channel.MultiKeyInfo.IsMultiKey || channel.MultiKeyInfo.KeyCount > 1 {
 		processMultiKeyChannelError(ctx, channel, keyIndex, err, modelName)
-	} else {
-		// 单Key渠道的原有逻辑（不使用keyIndex参数）
-		// 添加保护检查：如果KeyCount > 1但IsMultiKey=false，可能存在逻辑错误
-		if channel.MultiKeyInfo.KeyCount > 1 {
-			logger.Info(ctx, fmt.Sprintf("WARNING: Channel %d has KeyCount=%d but IsMultiKey=false, this may indicate a logic error. Using multi-key logic instead.", channelId, channel.MultiKeyInfo.KeyCount))
-			processMultiKeyChannelError(ctx, channel, keyIndex, err, modelName)
-			return
-		}
-
-		if util.ShouldDisableChannel(&err.Error, err.StatusCode) {
-			if channel.AutoDisabled {
-				monitor.DisableChannelWithStatusCode(channelId, channelName, err.Error.Message, modelName, err.StatusCode)
-			} else {
-				logger.Infof(ctx, "channel #%d (%s) should be disabled but auto-disable is turned off", channelId, channelName)
-				monitor.Emit(channelId, false)
-			}
-		} else {
-			monitor.Emit(channelId, false)
-		}
+		return
 	}
+	if !channel.AutoDisabled {
+		logger.Infof(ctx, "channel #%d (%s) should be disabled but auto-disable is turned off", channelId, channelName)
+		monitor.Emit(channelId, false)
+		return
+	}
+	monitor.DisableRelayChannel(channelId, channelName, err.Error.Message, modelName, err.StatusCode)
 }
 
 // processMultiKeyChannelError 处理多Key渠道的错误
@@ -785,23 +766,13 @@ func processMultiKeyChannelError(ctx context.Context, channel *dbmodel.Channel, 
 		}
 	}
 
-	if util.ShouldDisableChannel(&err.Error, err.StatusCode) {
-		// ① 同步：立即更新本次请求的重试排除列表，保证当前请求重试时跳过该 Key
-		if ginCtx != nil {
-			addExcludedKeyIndexToContext(ginCtx, keyIndex)
-		}
+	if ginCtx != nil {
+		addExcludedKeyIndexToContext(ginCtx, keyIndex)
+	}
 
-		// ② 异步：缓存更新 + DB 持久化，不阻塞主流程
-		//    显式捕获不可变参数，避免闭包持有可能被外层修改的变量
-		chSnapshot := channel
-		errMsg := err.Error.Message
-		errCode := err.StatusCode
-		chId := channel.Id
-		common.ChannelDisablePool.Go(func() {
-			if keyErr := chSnapshot.HandleKeyError(keyIndex, errMsg, errCode, modelName); keyErr != nil {
-				logger.Error(ctx, fmt.Sprintf("HandleKeyError channel %d key %d: %v", chId, keyIndex, keyErr))
-			}
-		})
+	// Key 状态在本次选渠前生效，HandleKeyError 内部异步发送通知。
+	if keyErr := channel.HandleKeyError(keyIndex, err.Error.Message, err.StatusCode, modelName); keyErr != nil {
+		logger.Error(ctx, fmt.Sprintf("HandleKeyError channel %d key %d: %v", channel.Id, keyIndex, keyErr))
 	}
 
 	// 发送监控事件
@@ -886,7 +857,7 @@ func RelayVideoGenerate(c *gin.Context) {
 	group := c.GetString("group")
 	keyIndex := c.GetInt("key_index")
 
-	go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+	processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 
 	retryTimes := config.RetryTimes
 	if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
@@ -904,7 +875,6 @@ func RelayVideoGenerate(c *gin.Context) {
 	// 添加初始失败的渠道
 	channelHistory = append(channelHistory, originalChannelId)
 
-	// 初始就排除首次失败渠道，确保同优先级只补重试一次
 	failedChannelIds := []int{originalChannelId}
 
 	lastVideoChannel := getLastRetryFallbackChannel(originalChannelId)
@@ -925,14 +895,9 @@ func RelayVideoGenerate(c *gin.Context) {
 		// 获取重试原因 - 直接使用原始错误消息
 		retryReason := bizErr.Error.Message
 
-		// 获取新渠道的key信息
-		newKeyIndex := 0
-		isMultiKey := false
-		if channel.MultiKeyInfo.IsMultiKey {
-			isMultiKey = true
-			// 获取下一个可用key的索引
-			_, newKeyIndex, _ = channel.GetNextAvailableKey()
-		}
+		middleware.SetupContextForSelectedChannel(c, channel, modelName)
+		newKeyIndex := c.GetInt("key_index")
+		isMultiKey := channel.MultiKeyInfo.IsMultiKey
 
 		// 生成详细的重试日志
 		retryLog := formatRetryLog(ctx, originalChannelId, originalChannelName, originalKeyIndex,
@@ -944,8 +909,6 @@ func RelayVideoGenerate(c *gin.Context) {
 		// 记录重试使用的渠道
 		channelHistory = append(channelHistory, channel.Id)
 
-		// 使用新通道的配置更新上下文
-		middleware.SetupContextForSelectedChannel(c, channel, modelName)
 		requestBody, err := common.GetRequestBody(c)
 		c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
 
@@ -959,7 +922,6 @@ func RelayVideoGenerate(c *gin.Context) {
 		// 记录失败渠道
 		channelId = c.GetInt("channel_id")
 
-		// 将本次失败的渠道ID添加到排除列表，避免重复选择
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		channelName = c.GetString("channel_name")
@@ -967,11 +929,11 @@ func RelayVideoGenerate(c *gin.Context) {
 
 		if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
 			logger.Warnf(ctx, "Retry stopped: status %d is not retryable, stopping further retries", bizErr.StatusCode)
-			go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+			processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 			break
 		}
 
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 	}
 
 	// 所有重试都失败后的处理
@@ -1183,7 +1145,7 @@ func RelayRecraft(c *gin.Context) {
 	channelName := c.GetString("channel_name")
 	group := c.GetString("group")
 	keyIndex := c.GetInt("key_index")
-	go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+	processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 
 	retryTimes := config.RetryTimes
 	if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
@@ -1196,7 +1158,6 @@ func RelayRecraft(c *gin.Context) {
 	// 添加初始失败的渠道
 	channelHistory = append(channelHistory, channelId)
 
-	// 初始就排除首次失败渠道，确保同优先级只补重试一次
 	failedChannelIds := []int{channelId}
 
 	lastRecraftChannel := getLastRetryFallbackChannel(channelId)
@@ -1239,16 +1200,15 @@ func RelayRecraft(c *gin.Context) {
 		channelName = channel.Name
 		keyIndex = c.GetInt("key_index")
 
-		// 将本次失败的渠道ID添加到排除列表，避免重复选择
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
 			logger.Warnf(ctx, "Retry stopped: status %d is not retryable, stopping further retries", bizErr.StatusCode)
-			go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+			processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 			break
 		}
 
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 	}
 
 	// 所有重试都失败后的处理
@@ -1555,7 +1515,7 @@ func RelayImageGenerateAsync(c *gin.Context) {
 	channelName := c.GetString("channel_name")
 	group := c.GetString("group")
 	keyIndex := c.GetInt("key_index")
-	go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+	processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 
 	retryTimes := config.RetryTimes
 	if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
@@ -1568,7 +1528,6 @@ func RelayImageGenerateAsync(c *gin.Context) {
 	// 添加初始失败的渠道
 	channelHistory = append(channelHistory, channelId)
 
-	// 初始就排除首次失败渠道，确保同优先级只补重试一次
 	failedChannelIds := []int{channelId}
 
 	lastImageChannel := getLastRetryFallbackChannel(channelId)
@@ -1611,16 +1570,15 @@ func RelayImageGenerateAsync(c *gin.Context) {
 		channelName = channel.Name
 		keyIndex = c.GetInt("key_index")
 
-		// 将本次失败的渠道ID添加到排除列表，避免重复选择
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
 			logger.Warnf(ctx, "Retry stopped: status %d is not retryable, stopping further retries", bizErr.StatusCode)
-			go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+			processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 			break
 		}
 
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, bizErr, modelName)
 	}
 
 	// 所有重试都失败后的处理
@@ -1695,7 +1653,7 @@ func RelayRunway(c *gin.Context) {
 
 	// 使用空的错误对象调用 processChannelRelayError，让它自己处理
 	keyIndex := c.GetInt("key_index")
-	go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
+	processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
 		StatusCode: statusCode,
 		Error:      model.Error{Message: "Request failed"},
 	}, modelName)
@@ -1724,7 +1682,6 @@ func RelayRunway(c *gin.Context) {
 	// 添加初始失败的渠道
 	channelHistory = append(channelHistory, originalChannelId)
 
-	// 初始就排除首次失败渠道，确保同优先级只补重试一次
 	failedChannelIds := []int{originalChannelId}
 
 	lastRunwayChannel := getLastRetryFallbackChannel(originalChannelId)
@@ -1747,14 +1704,9 @@ func RelayRunway(c *gin.Context) {
 		// 获取重试原因 - 直接使用状态码
 		retryReason := fmt.Sprintf("HTTP状态码: %d", statusCode)
 
-		// 获取新渠道的key信息
-		newKeyIndex := 0
-		isMultiKey := false
-		if channel.MultiKeyInfo.IsMultiKey {
-			isMultiKey = true
-			// 获取下一个可用key的索引
-			_, newKeyIndex, _ = channel.GetNextAvailableKey()
-		}
+		middleware.SetupContextForSelectedChannel(c, channel, modelName)
+		newKeyIndex := c.GetInt("key_index")
+		isMultiKey := channel.MultiKeyInfo.IsMultiKey
 
 		// 生成详细的重试日志
 		retryLog := formatRetryLog(ctx, originalChannelId, originalChannelName, originalKeyIndex,
@@ -1766,8 +1718,6 @@ func RelayRunway(c *gin.Context) {
 		// 记录重试使用的渠道
 		channelHistory = append(channelHistory, channel.Id)
 
-		// 使用新通道的配置更新上下文
-		middleware.SetupContextForSelectedChannel(c, channel, modelName)
 		requestBody, err := common.GetRequestBody(c)
 		if err != nil {
 			logger.Errorf(ctx, "Failed to get request body for retry %d/%d: %v", currentAttempt, retryTimes, err)
@@ -1786,7 +1736,6 @@ func RelayRunway(c *gin.Context) {
 
 		channelId = c.GetInt("channel_id")
 
-		// 将本次失败的渠道ID添加到排除列表，避免重复选择
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		channelName = c.GetString("channel_name")
@@ -1794,7 +1743,7 @@ func RelayRunway(c *gin.Context) {
 			currentAttempt, retryTimes, channelId, channelName, statusCode)
 
 		keyIndex := c.GetInt("key_index")
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
 			StatusCode: statusCode,
 			Error:      model.Error{Message: "Retry failed"},
 		}, modelName)
@@ -1993,7 +1942,7 @@ func relayXaiVideoWithRetry(c *gin.Context, endpoint string) {
 		endpoint, channelId, channelName, statusCode, truncateString(errorMessage, 100))
 
 	keyIndex := c.GetInt("key_index")
-	go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
+	processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
 		StatusCode: statusCode,
 		Error:      model.Error{Message: errorMessage},
 	}, modelName)
@@ -2033,19 +1982,15 @@ func relayXaiVideoWithRetry(c *gin.Context, endpoint string) {
 		lastChannel = channel
 
 		retryReason := fmt.Sprintf("HTTP状态码: %d", statusCode)
-		newKeyIndex := 0
-		isMultiKey := false
-		if channel.MultiKeyInfo.IsMultiKey {
-			isMultiKey = true
-			_, newKeyIndex, _ = channel.GetNextAvailableKey()
-		}
+		middleware.SetupContextForSelectedChannel(c, channel, modelName)
+		newKeyIndex := c.GetInt("key_index")
+		isMultiKey := channel.MultiKeyInfo.IsMultiKey
 		retryLog := formatRetryLog(ctx, originalChannelId, originalChannelName, originalKeyIndex,
 			channel.Id, channel.Name, newKeyIndex, modelName, retryReason,
 			currentAttempt, retryTimes, isMultiKey, userId, requestID)
 		logger.Infof(ctx, retryLog)
 
 		channelHistory = append(channelHistory, channel.Id)
-		middleware.SetupContextForSelectedChannel(c, channel, modelName)
 
 		requestBody, err := common.GetRequestBody(c)
 		if err != nil {
@@ -2069,7 +2014,7 @@ func relayXaiVideoWithRetry(c *gin.Context, endpoint string) {
 			endpoint, currentAttempt, retryTimes, channelId, channelName, statusCode)
 
 		keyIndex = c.GetInt("key_index")
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
 			StatusCode: statusCode,
 			Error:      model.Error{Message: errorMessage},
 		}, modelName)
@@ -2196,7 +2141,7 @@ func RelaySoraCharacter(c *gin.Context) {
 		userId, channelId, channelName, statusCode, errorMessage)
 
 	keyIndex := c.GetInt("key_index")
-	go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
+	processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
 		StatusCode: statusCode,
 		Error:      model.Error{Message: errorMessage},
 	}, modelName)
@@ -2218,26 +2163,22 @@ func RelaySoraCharacter(c *gin.Context) {
 	for i := retryTimes; i > 0; i-- {
 		logger.Infof(ctx, "RelaySoraCharacter retry attempt %d/%d", retryTimes-i+1, retryTimes)
 
-		channel, _, err := dbmodel.CacheGetRandomSatisfiedChannel(ctx, group, modelName, 0, "", failedChannelIds)
+		channel, err := dbmodel.SelectRetryChannel(ctx, group, modelName, failedChannelIds)
 		if err != nil {
-			logger.Errorf(ctx, "CacheGetRandomSatisfiedChannel failed on retry %d/%d: %v", retryTimes-i+1, retryTimes, err)
+			logger.Errorf(ctx, "SelectRetryChannel failed on retry %d/%d: %v", retryTimes-i+1, retryTimes, err)
 			break
 		}
 
 		retryReason := fmt.Sprintf("HTTP状态码: %d", statusCode)
-		newKeyIndex := 0
-		isMultiKey := false
-		if channel.MultiKeyInfo.IsMultiKey {
-			isMultiKey = true
-			_, newKeyIndex, _ = channel.GetNextAvailableKey()
-		}
+		middleware.SetupContextForSelectedChannel(c, channel, modelName)
+		newKeyIndex := c.GetInt("key_index")
+		isMultiKey := channel.MultiKeyInfo.IsMultiKey
 
 		retryLog := formatRetryLog(ctx, originalChannelId, originalChannelName, originalKeyIndex,
 			channel.Id, channel.Name, newKeyIndex, modelName, retryReason,
 			retryTimes-i+1, retryTimes, isMultiKey, userId, requestID)
 		logger.Infof(ctx, retryLog)
 
-		middleware.SetupContextForSelectedChannel(c, channel, modelName)
 		requestBody, err := common.GetRequestBody(c)
 		if err != nil {
 			logger.Errorf(ctx, "Failed to get request body for retry %d/%d: %v", retryTimes-i+1, retryTimes, err)
@@ -2252,14 +2193,14 @@ func RelaySoraCharacter(c *gin.Context) {
 		}
 
 		channelId = c.GetInt("channel_id")
-		failedChannelIds = append(failedChannelIds, channelId)
+		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 		channelName = c.GetString("channel_name")
 
 		logger.Errorf(ctx, "RelaySoraCharacter retry %d/%d FAILED on channel #%d (%s) - statusCode: %d, error: %s",
 			retryTimes-i+1, retryTimes, channelId, channelName, statusCode, retryErrorMessage)
 
 		keyIndex := c.GetInt("key_index")
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
 			StatusCode: statusCode,
 			Error:      model.Error{Message: retryErrorMessage},
 		}, modelName)
@@ -2385,7 +2326,7 @@ func RelaySoraVideo(c *gin.Context) {
 
 	// 使用具体的错误消息调用 processChannelRelayError
 	keyIndex := c.GetInt("key_index")
-	go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
+	processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
 		StatusCode: statusCode,
 		Error:      model.Error{Message: errorMessage},
 	}, modelName)
@@ -2414,7 +2355,6 @@ func RelaySoraVideo(c *gin.Context) {
 	// 添加初始失败的渠道
 	channelHistory = append(channelHistory, originalChannelId)
 
-	// 记录所有已失败的渠道ID，用于重试时排除
 	failedChannelIds := []int{originalChannelId}
 	lastSoraChannel := getLastRetryFallbackChannel(originalChannelId)
 
@@ -2436,14 +2376,9 @@ func RelaySoraVideo(c *gin.Context) {
 		// 获取重试原因 - 直接使用状态码
 		retryReason := fmt.Sprintf("HTTP状态码: %d", statusCode)
 
-		// 获取新渠道的key信息
-		newKeyIndex := 0
-		isMultiKey := false
-		if channel.MultiKeyInfo.IsMultiKey {
-			isMultiKey = true
-			// 获取下一个可用key的索引
-			_, newKeyIndex, _ = channel.GetNextAvailableKey()
-		}
+		middleware.SetupContextForSelectedChannel(c, channel, modelName)
+		newKeyIndex := c.GetInt("key_index")
+		isMultiKey := channel.MultiKeyInfo.IsMultiKey
 
 		// 生成详细的重试日志
 		retryLog := formatRetryLog(ctx, originalChannelId, originalChannelName, originalKeyIndex,
@@ -2455,8 +2390,6 @@ func RelaySoraVideo(c *gin.Context) {
 		// 记录重试使用的渠道
 		channelHistory = append(channelHistory, channel.Id)
 
-		// 使用新通道的配置更新上下文
-		middleware.SetupContextForSelectedChannel(c, channel, modelName)
 		requestBody, err := common.GetRequestBody(c)
 		if err != nil {
 			logger.Errorf(ctx, "Failed to get request body for retry %d/%d: %v", currentAttempt, retryTimes, err)
@@ -2475,7 +2408,6 @@ func RelaySoraVideo(c *gin.Context) {
 
 		channelId = c.GetInt("channel_id")
 
-		// 将本次失败的渠道ID添加到排除列表，避免重复选择
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		channelName = c.GetString("channel_name")
@@ -2483,7 +2415,7 @@ func RelaySoraVideo(c *gin.Context) {
 			currentAttempt, retryTimes, channelId, channelName, statusCode, retryErrorMessage)
 
 		keyIndex := c.GetInt("key_index")
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, &model.ErrorWithStatusCode{
 			StatusCode: statusCode,
 			Error:      model.Error{Message: retryErrorMessage},
 		}, modelName)
@@ -2790,9 +2722,8 @@ func RelayGemini(c *gin.Context) {
 	// 普通失败不再每次写 DB，统一在所有重试结束后由 recordFinalErrorLog 写一条
 
 	// 处理首次失败的渠道错误（包括自动禁用逻辑）
-	go processChannelRelayError(ctx, userId, originalChannelId, originalChannelName, originalKeyIndex, geminiErr, originalModel)
+	processChannelRelayError(ctx, userId, originalChannelId, originalChannelName, originalKeyIndex, geminiErr, originalModel)
 
-	// 记录所有已失败的渠道ID，用于重试时排除
 	failedChannelIds := []int{channelId}
 	lastGeminiChannel := getLastRetryFallbackChannel(originalChannelId)
 	// 首次尝试的错误，见 errorAfterCrossProviderRetry。
@@ -2820,14 +2751,9 @@ func RelayGemini(c *gin.Context) {
 		// 获取重试原因 - 直接使用原始错误消息
 		retryReason := geminiErr.Error.Message
 
-		// 获取新渠道的key信息
-		newKeyIndex := 0
-		isMultiKey := false
-		if channel.MultiKeyInfo.IsMultiKey {
-			isMultiKey = true
-			// 获取下一个可用key的索引
-			_, newKeyIndex, _ = channel.GetNextAvailableKey()
-		}
+		middleware.SetupContextForSelectedChannel(c, channel, originalModel)
+		newKeyIndex := c.GetInt("key_index")
+		isMultiKey := channel.MultiKeyInfo.IsMultiKey
 
 		// 生成详细的重试日志
 		retryLog := formatRetryLog(ctx, originalChannelId, originalChannelName, originalKeyIndex,
@@ -2847,7 +2773,6 @@ func RelayGemini(c *gin.Context) {
 
 		logger.Infof(ctx, "Using channel #%d to retry Gemini request (remain times %d)", channel.Id, i)
 
-		middleware.SetupContextForSelectedChannel(c, channel, originalModel)
 		requestBody, _ := common.GetRequestBody(c)
 		c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
 		util.PublishFailedRetryHistory(c, retryAttempts)
@@ -2865,7 +2790,6 @@ func RelayGemini(c *gin.Context) {
 		channelName := c.GetString("channel_name")
 		keyIndex := c.GetInt("key_index")
 
-		// 将本次失败的渠道ID添加到排除列表，避免重复选择
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		// 追加本次重试失败到聚合栈
@@ -2882,12 +2806,12 @@ func RelayGemini(c *gin.Context) {
 
 		if !shouldRetry(c, geminiErr.StatusCode, geminiErr.Error.Message) {
 			logger.Warnf(ctx, "Retry stopped: status %d is not retryable, stopping further retries", geminiErr.StatusCode)
-			go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, geminiErr, originalModel)
+			processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, geminiErr, originalModel)
 			geminiErr, _ = errorAfterCrossProviderRetry(c, firstErr, geminiErr)
 			break
 		}
 
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, geminiErr, originalModel)
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, geminiErr, originalModel)
 	}
 
 	if geminiErr != nil {
@@ -2959,9 +2883,8 @@ func RelayClaude(c *gin.Context) {
 	// 普通失败不再每次写 DB，统一在所有重试结束后由 recordFinalErrorLog 写一条
 
 	// 处理首次失败的渠道错误（包括自动禁用逻辑）
-	go processChannelRelayError(ctx, userId, originalChannelId, originalChannelName, originalKeyIndex, relayError, originalModel)
+	processChannelRelayError(ctx, userId, originalChannelId, originalChannelName, originalKeyIndex, relayError, originalModel)
 
-	// 记录所有已失败的渠道ID，用于重试时排除
 	failedChannelIds := []int{channelId}
 	lastClaudeChannel := getLastRetryFallbackChannel(originalChannelId)
 	// 首次尝试的错误，见 errorAfterCrossProviderRetry。
@@ -2988,14 +2911,9 @@ func RelayClaude(c *gin.Context) {
 		// 获取重试原因 - 直接使用原始错误消息
 		retryReason := relayError.Error.Message
 
-		// 获取新渠道的key信息
-		newKeyIndex := 0
-		isMultiKey := false
-		if channel.MultiKeyInfo.IsMultiKey {
-			isMultiKey = true
-			// 获取下一个可用key的索引
-			_, newKeyIndex, _ = channel.GetNextAvailableKey()
-		}
+		middleware.SetupContextForSelectedChannel(c, channel, originalModel)
+		newKeyIndex := c.GetInt("key_index")
+		isMultiKey := channel.MultiKeyInfo.IsMultiKey
 
 		// 生成详细的重试日志
 		retryLog := formatRetryLog(ctx, originalChannelId, originalChannelName, originalKeyIndex,
@@ -3015,7 +2933,6 @@ func RelayClaude(c *gin.Context) {
 
 		logger.Infof(ctx, "Using channel #%d to retry Claude request (remain times %d)", channel.Id, i)
 
-		middleware.SetupContextForSelectedChannel(c, channel, originalModel)
 		requestBody, _ := common.GetRequestBody(c)
 		c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
 		util.PublishFailedRetryHistory(c, retryAttempts)
@@ -3034,7 +2951,6 @@ func RelayClaude(c *gin.Context) {
 		channelName := c.GetString("channel_name")
 		keyIndex := c.GetInt("key_index")
 
-		// 将本次失败的渠道ID添加到排除列表，避免重复选择
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		// 追加本次重试失败到聚合栈
@@ -3051,12 +2967,12 @@ func RelayClaude(c *gin.Context) {
 
 		if !shouldRetry(c, relayError.StatusCode, relayError.Error.Message) {
 			logger.Warnf(ctx, "Retry stopped: status %d is not retryable, stopping further retries", relayError.StatusCode)
-			go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, relayError, originalModel)
+			processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, relayError, originalModel)
 			relayError, _ = errorAfterCrossProviderRetry(c, firstErr, relayError)
 			break
 		}
 
-		go processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, relayError, originalModel)
+		processChannelRelayError(ctx, userId, channelId, channelName, keyIndex, relayError, originalModel)
 	}
 
 	if relayError != nil {
@@ -3139,7 +3055,6 @@ func RelayResponse(c *gin.Context) {
 		processChannelRelayError(ctx, userId, originalChannelId, originalChannelName, originalKeyIndex, relayError, originalModel)
 	}
 
-	// 记录所有已失败的渠道ID，用于重试时排除
 	failedChannelIds := []int{channelId}
 	// 首次尝试的错误，见 errorAfterCrossProviderRetry。
 	firstErr := relayError
@@ -3232,7 +3147,6 @@ func RelayResponse(c *gin.Context) {
 		channelName := c.GetString("channel_name")
 		keyIndex := c.GetInt("key_index")
 
-		// 记录失败的渠道ID，下次重试时排除
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
 		// 追加本次重试失败到聚合栈

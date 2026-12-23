@@ -1,16 +1,14 @@
 package router
 
 import (
-	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
@@ -65,9 +63,6 @@ func newCrossProviderEnv(t *testing.T, channelType int, modelName string) *cross
 		require.NoError(t, common.UpdateProviderInteropRulesByJSONString(""))
 		_ = sqlDB.Close()
 	})
-	// 部分重试循环在协程里处理渠道错误（要读库）。后注册的清理先执行：
-	// 等这些协程结束，再执行上面的清理把全局的数据库还原，它们不会读到别的测试的库。
-	t.Cleanup(func() { waitForChannelErrorGoroutines(t) })
 	model.DB, model.LOG_DB = db, db
 	common.RedisEnabled, config.BatchUpdateEnabled, config.LogConsumeEnabled = false, false, true
 	config.RetryTimes, config.AutomaticDisableChannelEnabled, config.MemoryCacheEnabled = 3, false, false
@@ -119,32 +114,6 @@ func newCrossProviderEnv(t *testing.T, channelType int, modelName string) *cross
 	env.gateway = httptest.NewServer(r)
 	t.Cleanup(env.gateway.Close)
 	return env
-}
-
-// waitForChannelErrorGoroutines 等通用（非 systemone）、Claude 和 Gemini 重试循环里
-// 异步处理渠道错误的协程（go processChannelRelayError）结束。
-// 它们在测试结束后才运行的话，会读到已经被还原的全局数据库。
-func waitForChannelErrorGoroutines(t *testing.T) {
-	t.Helper()
-	const prefix = "created by github.com/songquanpeng/one-api/controller."
-	require.Eventually(t, func() bool {
-		buf := make([]byte, 1<<20)
-		for {
-			n := runtime.Stack(buf, true)
-			if n < len(buf) {
-				buf = buf[:n]
-				break
-			}
-			buf = make([]byte, 2*len(buf))
-		}
-		// 协程的创建者：Claude 和 Gemini 是重试循环本身；通用循环是 Relay 或它里面的闭包。
-		for _, creator := range []string{"RelayClaude ", "RelayGemini ", "Relay ", "Relay.func"} {
-			if bytes.Contains(buf, []byte(prefix+creator)) {
-				return false
-			}
-		}
-		return true
-	}, 10*time.Second, 2*time.Millisecond)
 }
 
 // setProviders 改两个渠道的 provider，空串表示不填。
@@ -213,8 +182,6 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 		rateLimited, unsupported, overloaded upstreamReply
 		// rateLimitText 是首次的 429 返回给客户端时的文案。
 		rateLimitText string
-		// asyncChannelErrors 表示这个重试循环在协程里处理渠道错误（go processChannelRelayError）。
-		asyncChannelErrors bool
 	}{
 		{
 			name: "通用（systemone）", channelType: common.ChannelTypeTypesafe, model: "jev-latest", path: "/v1/systemone",
@@ -225,7 +192,7 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 			rateLimitText: crossFirstMessage,
 		},
 		{
-			name: "通用（chat）", channelType: common.ChannelTypeOpenAI, model: "gpt-test", path: "/v1/chat/completions", asyncChannelErrors: true,
+			name: "通用（chat）", channelType: common.ChannelTypeOpenAI, model: "gpt-test", path: "/v1/chat/completions",
 			body:          `{"model":"gpt-test","messages":[{"role":"user","content":"hi"}]}`,
 			rateLimited:   openAIError(429, crossFirstMessage, "rate_limit_error"),
 			unsupported:   openAIError(400, crossOtherMessage, "invalid_request_error"),
@@ -233,7 +200,7 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 			rateLimitText: saturatedMessage,
 		},
 		{
-			name: "Claude", channelType: common.ChannelTypeAnthropic, model: "claude-test", path: "/v1/messages", asyncChannelErrors: true,
+			name: "Claude", channelType: common.ChannelTypeAnthropic, model: "claude-test", path: "/v1/messages",
 			body:          `{"model":"claude-test","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
 			rateLimited:   upstreamReply{status: 429, body: `{"type":"error","error":{"type":"rate_limit_error","message":"` + crossFirstMessage + `"}}`},
 			unsupported:   upstreamReply{status: 400, body: `{"type":"error","error":{"type":"invalid_request_error","message":"` + crossOtherMessage + `"}}`},
@@ -241,7 +208,7 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 			rateLimitText: crossFirstMessage,
 		},
 		{
-			name: "Gemini", channelType: common.ChannelTypeGemini, model: "gemini-test", path: "/v1beta/models/gemini-test:generateContent", asyncChannelErrors: true,
+			name: "Gemini", channelType: common.ChannelTypeGemini, model: "gemini-test", path: "/v1beta/models/gemini-test:generateContent",
 			body:          `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
 			rateLimited:   upstreamReply{status: 429, body: `{"error":{"code":429,"message":"` + crossFirstMessage + `","status":"RESOURCE_EXHAUSTED"}}`},
 			unsupported:   upstreamReply{status: 400, body: `{"error":{"code":400,"message":"` + crossOtherMessage + `","status":"INVALID_ARGUMENT"}}`},
@@ -258,11 +225,6 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 		},
 	} {
 		t.Run(protocol.name, func(t *testing.T) {
-			if protocol.asyncChannelErrors && raceDetectorEnabled {
-				// 处理渠道错误的协程会读全局配置，测试没有办法和它们建立同步关系：
-				// 竞态检测会把之后任何测试对这些全局变量的写入报成竞争，即使协程早已结束。
-				t.Skip("this retry loop handles channel errors in goroutines the test cannot join; skipped under -race")
-			}
 			env := newCrossProviderEnv(t, protocol.channelType, protocol.model)
 			send := func(first, second upstreamReply) (int, string, []int) {
 				t.Helper()
@@ -271,7 +233,7 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 
 			// 没有互通规则：重试只在首选渠道的 provider 内，返回它的错误。
 			status, body, hits := send(protocol.rateLimited, protocol.unsupported)
-			require.Equal(t, []int{1}, hits)
+			require.Equal(t, []int{1, 1, 1, 1}, hits, "首选 Provider 只有一个渠道，仍可用完三次重试")
 			require.Equal(t, http.StatusTooManyRequests, status, body)
 			require.Contains(t, body, protocol.rateLimitText)
 			env.errorLog()
@@ -292,9 +254,9 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 			require.Contains(t, entry.Other, protocol.rateLimitText)
 			require.Contains(t, entry.Other, crossOtherMessage)
 
-			// 另一个 provider 的错误是可以重试的（过载）、只是没有渠道可换了：仍返回最后一次的错误。
+			// 另一个 provider 的过载可以重试，在最低档用完剩余次数，返回最后一次的错误。
 			status, body, hits = send(protocol.rateLimited, protocol.overloaded)
-			require.Equal(t, []int{1, 2}, hits)
+			require.Equal(t, []int{1, 2, 2, 2}, hits)
 			require.Equal(t, protocol.overloaded.status, status, body)
 			require.Contains(t, body, "overloaded")
 			env.errorLog()
@@ -314,6 +276,80 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, status, body)
 			require.Contains(t, body, crossOtherMessage)
 		})
+	}
+}
+
+// 同档的 401 按配置处理。关闭自动禁用时轮换，开启时只换到仍可用的渠道。
+func TestChatRetrySingleTierUnauthorized(t *testing.T) {
+	env := newCrossProviderEnv(t, common.ChannelTypeOpenAI, "gpt-4o")
+	env.setProviders("openai", "openai")
+	require.NoError(t, env.db.Model(&model.Channel{}).Where("id = ?", 2).Update("priority", 100).Error)
+	require.NoError(t, env.db.Model(&model.Ability{}).Where("channel_id = ?", 2).Update("priority", 100).Error)
+	unauthorized := upstreamReply{status: http.StatusUnauthorized, body: `{"error":{"message":"account deactivated","type":"authentication_error"}}`}
+	send := func() []int {
+		t.Helper()
+		status, body, hits := env.send("/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, unauthorized, unauthorized)
+		require.Equal(t, http.StatusUnauthorized, status, body)
+		return hits
+	}
+	hits := send()
+	require.Len(t, hits, 4)
+	require.NotEqual(t, hits[0], hits[1])
+	require.Equal(t, hits[:2], hits[2:])
+	log := env.errorLog()
+	_, history, ok := strings.Cut(log.Other, "retryHistory:")
+	require.True(t, ok)
+	var attempts []util.RetryAttempt
+	require.NoError(t, json.NewDecoder(strings.NewReader(history)).Decode(&attempts))
+	require.Len(t, attempts, len(hits))
+	for i, id := range hits {
+		require.Equal(t, i+1, attempts[i].Attempt)
+		require.Equal(t, id, attempts[i].ChannelId)
+		require.Equal(t, http.StatusUnauthorized, attempts[i].Status)
+	}
+
+	// 五个同档渠道共用两个本地模拟上游，前三次失败后仍应发出第四次请求。
+	config.AutomaticDisableChannelEnabled = true
+	var seed model.Channel
+	require.NoError(t, env.db.First(&seed, 1).Error)
+	for id := 3; id <= 5; id++ {
+		channel := seed
+		channel.Id = id
+		require.NoError(t, env.db.Create(&channel).Error)
+		require.NoError(t, env.db.Create(&model.Ability{ChannelId: id, Group: seed.Group, Model: seed.Models, Enabled: true, Priority: seed.Priority}).Error)
+	}
+	require.Len(t, send(), 4)
+	var disabled int64
+	require.NoError(t, env.db.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusAutoDisabled).Count(&disabled).Error)
+	require.EqualValues(t, 4, disabled, "四次尝试必须使用四个不同的渠道")
+	require.Len(t, send(), 1, "最后一个渠道也被禁用后必须停止")
+}
+
+// 最低档只剩一个多 Key 渠道。每次转发只应轮询一次，日志里的索引应对应实际使用的 Key。
+func TestChatRetryLowestTierPolling(t *testing.T) {
+	env := newCrossProviderEnv(t, common.ChannelTypeOpenAI, "gpt-4o")
+	keys := model.MultiKeyInfo{IsMultiKey: true, KeyCount: 2, EnabledKeyCount: 2, KeySelectionMode: model.KeySelectionPolling}
+	require.NoError(t, env.db.Model(&model.Channel{}).Where("id = ?", 1).Updates(map[string]any{
+		"key": "test-a\ntest-b", "multi_key_info": keys,
+	}).Error)
+	unauthorized := upstreamReply{status: 401, body: `{"error":{"message":"account deactivated","type":"authentication_error"}}`}
+	for _, disable := range []bool{false, true} {
+		config.AutomaticDisableChannelEnabled = disable
+		status, body, hits := env.send("/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, unauthorized, unauthorized)
+		require.Equal(t, 401, status, body)
+		if disable {
+			require.Equal(t, []int{1, 1}, hits, "两把 Key 都禁用后停止")
+		} else {
+			require.Equal(t, []int{1, 1, 1, 1}, hits)
+		}
+		_, history, ok := strings.Cut(env.errorLog().Other, "retryHistory:")
+		require.True(t, ok)
+		var attempts []util.RetryAttempt
+		require.NoError(t, json.NewDecoder(strings.NewReader(history)).Decode(&attempts))
+		require.Len(t, attempts, len(hits))
+		for i := 1; i < len(attempts); i++ {
+			require.NotEqual(t, attempts[i-1].KeyIndex, attempts[i].KeyIndex)
+		}
 	}
 }
 

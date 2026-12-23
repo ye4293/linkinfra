@@ -454,19 +454,11 @@ func getSortedSatisfiedChannelPriorities(group string, model string, groupCol st
 }
 
 func CacheGetRandomSatisfiedChannel(ctx context.Context, group string, model string, skipPriorityLevels int, responseID string, excludeChannelIds ...[]int) (*Channel, int, error) {
-	groupCol := "`group`"
-	trueVal := "1"
-	if common.UsingPostgreSQL {
-		groupCol = `"group"`
-		trueVal = "true"
-	}
-
 	// 解析排除的渠道ID列表
 	var excludeIds []int
 	if len(excludeChannelIds) > 0 && len(excludeChannelIds[0]) > 0 {
 		excludeIds = excludeChannelIds[0]
 	}
-	routing := TokenProviderRoutingFrom(ctx)
 	// 如果不使用优先级且提供了 responseID，尝试从缓存中获取 channel
 	if skipPriorityLevels == 0 && responseID != "" {
 		// 从 Redis 中获取缓存的 channel ID 和 Key 索引
@@ -506,7 +498,7 @@ func CacheGetRandomSatisfiedChannel(ctx context.Context, group string, model str
 							// 如果都匹配，直接返回该 channel。
 							// 令牌的来源路由不允许这个渠道时跳过，按正常规则选渠；
 							// 允许时继续使用，不因为它的来源排在后面而换回前面的来源。
-							routingAllowed := routing.AllowsChannel(channel)
+							routingAllowed := TokenProviderRoutingFrom(ctx).AllowsChannel(channel)
 							if groupMatched && modelMatched && RetryProviderAllows(ctx, channel) && routingAllowed {
 								logger.Info(ctx, fmt.Sprintf("[Claude Cache] Using cached channel %d (keyIndex: %d) for responseID: %s, group: %s, model: %s",
 									channelID, cachedKeyIndex, responseID, group, model))
@@ -528,17 +520,33 @@ func CacheGetRandomSatisfiedChannel(ctx context.Context, group string, model str
 		}
 	}
 
+	channel, err := selectSatisfiedChannel(ctx, group, model, skipPriorityLevels, excludeIds, false)
+	return channel, -1, err
+}
+
+// SelectRetryChannel 只供有次数上限的转发循环调用。失败历史用于降档和轮换，
+// 普通选渠传入的排除列表仍然严格生效。
+func SelectRetryChannel(ctx context.Context, group, model string, failedIDs []int) (*Channel, error) {
+	return selectSatisfiedChannel(ctx, group, model, 0, failedIDs, true)
+}
+
+func selectSatisfiedChannel(ctx context.Context, group, model string, skipPriorityLevels int, excludeIds []int, retry bool) (*Channel, error) {
+	groupCol, trueVal := "`group`", "1"
+	if common.UsingPostgreSQL {
+		groupCol, trueVal = `"group"`, "true"
+	}
 	// 查询所有优先级。这里不能应用排除条件，否则 skipPriorityLevels 会按"剩余优先级"错位。
 	priorities, err := getSortedSatisfiedChannelPriorities(group, model, groupCol, trueVal)
 	if err != nil {
-		return nil, -1, err
+		return nil, err
 	}
 
 	// 按令牌的来源路由分层选渠；层内沿用优先级、权重和 provider 重试的降档规则（见 channelSelector）。
 	selector := &channelSelector{
 		ctx: ctx, group: group, model: model, groupCol: groupCol, trueVal: trueVal,
-		excludeIds: excludeIds, routing: routing,
-		descend: RetryProvider(ctx) != "" && ResponseStateChannel(ctx) == 0,
+		excludeIds: excludeIds, routing: TokenProviderRoutingFrom(ctx),
+		descend:       RetryProvider(ctx) != "" && ResponseStateChannel(ctx) == 0,
+		retryAtLowest: retry,
 		// 互通规则扩大了重试范围时，候选里有多个来源：降档规则按来源分别计算。
 		// 没有扩大时范围只有一个 provider，候选和已失败的渠道都属于同一个来源，不需要区分。
 		descendPerSource: len(RetryProviderScope(ctx)) > 0,
@@ -546,11 +554,7 @@ func CacheGetRandomSatisfiedChannel(ctx context.Context, group string, model str
 	if HasRetryBoundary(ctx) {
 		selector.accept = func(channel *Channel) bool { return RetryProviderAllows(ctx, channel) }
 	}
-	channel, err := selector.pick(priorities, skipPriorityLevels)
-	if err != nil {
-		return nil, -1, err
-	}
-	return channel, -1, nil
+	return selector.pick(priorities, skipPriorityLevels)
 }
 
 // ChannelCapabilityFilter 渠道能力过滤器类型

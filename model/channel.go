@@ -1439,7 +1439,7 @@ func (channel *Channel) HandleKeyError(keyIndex int, errorMessage string, status
 
 	// 获取 per-channel 进程内锁，保护「读缓存 → 计算新状态 → 写缓存 → 写 DB」的原子性。
 	// 整个操作（含 DB 写入）在锁内完成，防止并发 goroutine 使用过时快照造成 lost update。
-	// HandleKeyError 在 ChannelDisablePool 中运行，锁不阻塞 HTTP 主流程。
+	// 转发重试需要先完成禁用，才能在最低档安全地复用这个渠道。
 	statusLock := getChannelStatusLock(channel.Id)
 	statusLock.Lock()
 	defer statusLock.Unlock()

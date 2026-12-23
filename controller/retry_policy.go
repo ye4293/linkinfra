@@ -21,8 +21,11 @@ func appendUniqueChannelID(channelIDs []int, channelID int) []int {
 	if channelID <= 0 {
 		return channelIDs
 	}
-	for _, existingChannelID := range channelIDs {
+	for i, existingChannelID := range channelIDs {
 		if existingChannelID == channelID {
+			// 按最近一次失败的先后轮换最低档，保留已降档的历史。
+			copy(channelIDs[i:], channelIDs[i+1:])
+			channelIDs[len(channelIDs)-1] = channelID
 			return channelIDs
 		}
 	}
@@ -58,13 +61,9 @@ func stopOnExhaustedSources(ctx context.Context) bool {
 	return dbmodel.HasRetryBoundary(ctx) || dbmodel.TokenProviderRoutingFrom(ctx).HasPublicSelectors()
 }
 
-// selectRetryChannel 选择重试渠道，始终从最高优先级开始（skipPriorityLevels=0），
-// 依靠 CacheGetRandomSatisfiedChannel 内部 fallback 自然降级。
-// 若当前轮次所有渠道已耗尽，则重置 failedChannelIds 从头循环。
+// selectRetryChannel 有 Provider 时由选渠器在最低档轮换。无来源边界时保留原来的整轮重置。
 func selectRetryChannel(ctx context.Context, group string, model string, failedChannelIds *[]int) (*dbmodel.Channel, error) {
-	channel, _, err := dbmodel.CacheGetRandomSatisfiedChannel(
-		ctx, group, model, 0, "", *failedChannelIds,
-	)
+	channel, err := dbmodel.SelectRetryChannel(ctx, group, model, *failedChannelIds)
 	if err != nil {
 		// provider 组内耗尽时明确失败，不重置失败列表或进入其他 provider。
 		if stopOnExhaustedSources(ctx) {

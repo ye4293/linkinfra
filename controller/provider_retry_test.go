@@ -52,15 +52,15 @@ func TestRetryStaysWithinOriginalProvider(t *testing.T) {
 	require.Equal(t, 5, channel.Id)
 	failed = append(failed, channel.Id)
 	channel, err = selectRetryChannel(ctx, "default", "gpt-test", &failed)
-	require.Error(t, err)
-	require.Nil(t, channel)
-	require.Equal(t, []int{1, 4, 5}, failed, "must not restart the failed-channel cycle")
+	require.NoError(t, err)
+	require.Equal(t, 5, channel.Id, "最低档只有一个可用渠道，继续在该档重试")
+	require.Equal(t, []int{1, 4, 5}, failed, "保留降档历史")
 
 	azure := model.WithRetryProvider(context.Background(), "AZURE")
 	failed = []int{2}
 	channel, err = selectRetryChannel(azure, "default", "gpt-test", &failed)
-	require.Error(t, err)
-	require.Nil(t, channel)
+	require.NoError(t, err)
+	require.Equal(t, 2, channel.Id, "只有一个符合条件的渠道时也可重试")
 
 	// 未填写 provider：保留之前的跨渠道及耗尽后重置行为。
 	failed = []int{1, 2, 3, 4, 5}
@@ -138,10 +138,19 @@ func TestProviderRetryOnceAtHighestThenLowerPriority(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, []int{6, 7}, channel.Id, "之后每次失败继续降到下一档")
 	failed = append(failed, channel.Id)
+	firstAtFloor := channel.Id
 	channel, err = selectRetryChannel(ctx, "default", "gpt-test", &failed)
-	require.Error(t, err)
-	require.Nil(t, channel, "降级耗尽后不能返回高档或跨 provider")
-	require.Len(t, failed, 4)
+	require.NoError(t, err)
+	require.Contains(t, []int{6, 7}, channel.Id)
+	require.NotEqual(t, firstAtFloor, channel.Id, "先试同档另一个渠道，不能回到高档或跨 provider")
+	secondAtFloor := channel.Id
+	for _, want := range []int{firstAtFloor, secondAtFloor, firstAtFloor} {
+		failed = appendUniqueChannelID(failed, channel.Id)
+		channel, err = selectRetryChannel(ctx, "default", "gpt-test", &failed)
+		require.NoError(t, err)
+		require.Equal(t, want, channel.Id, "最低档全部试过后轮换")
+	}
+	require.Len(t, failed, 5)
 
 	// 不带 provider 时保留同档补重试；首次选渠也仍从最高档开始。
 	failed = []int{1}
@@ -159,7 +168,7 @@ func TestProviderRetryOnceAtHighestThenLowerPriority(t *testing.T) {
 	require.Nil(t, channel)
 }
 
-func TestProviderRetryHighestTierHasOnlyOneExtraAttempt(t *testing.T) {
+func TestProviderRetrySingleTierUsesAllEligibleChannels(t *testing.T) {
 	db := setupTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
 	priority, weight := int64(100), uint(1)
@@ -170,14 +179,22 @@ func TestProviderRetryHighestTierHasOnlyOneExtraAttempt(t *testing.T) {
 	}
 	ctx := model.WithRetryProvider(context.Background(), "openai")
 	failed := []int{1}
+	for len(failed) < 3 {
+		channel, err := selectRetryChannel(ctx, "default", "gpt-test", &failed)
+		require.NoError(t, err)
+		require.NotContains(t, failed, channel.Id)
+		failed = append(failed, channel.Id)
+	}
+	require.ElementsMatch(t, []int{1, 2, 3}, failed)
+	// 即使能力表还保留启用记录，也不能复用刚被禁用的渠道。
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 1).Update("status", common.ChannelStatusAutoDisabled).Error)
 	channel, err := selectRetryChannel(ctx, "default", "gpt-test", &failed)
 	require.NoError(t, err)
-	require.Contains(t, []int{2, 3}, channel.Id)
-	failed = append(failed, channel.Id)
+	require.Equal(t, failed[1], channel.Id)
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id > ?", 1).Update("enabled", false).Error)
 	channel, err = selectRetryChannel(ctx, "default", "gpt-test", &failed)
 	require.Error(t, err)
-	require.Nil(t, channel, "没有更低档时应停止，不能继续消耗最高档的剩余渠道")
-	require.Len(t, failed, 2)
+	require.Nil(t, channel)
 }
 
 // 令牌设置了来源路由时的失败重试：按令牌的顺序逐个来源尝试，被忽略和没有选中的来源不会被重试到；
@@ -279,8 +296,8 @@ func TestRetryBoundaryStillAppliesWithTokenProviderRouting(t *testing.T) {
 		require.Equal(t, 4, channel.Id, name)
 		failed = append(failed, channel.Id)
 		channel, err = selectRetryChannel(ctx, "default", "claude-test", &failed)
-		require.Error(t, err, name)
-		require.Nil(t, channel, "%s：范围内用完后停止，不重新循环，也不到令牌允许的其他来源", name)
+		require.NoError(t, err, name)
+		require.Equal(t, 4, channel.Id, "%s：只复用允许范围的最低档", name)
 		require.Equal(t, []int{1, 2, 3, 4}, failed, name)
 	}
 

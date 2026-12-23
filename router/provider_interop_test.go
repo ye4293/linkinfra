@@ -208,6 +208,7 @@ func TestInteropRetryOrderEndToEnd(t *testing.T) {
 	var mu sync.Mutex
 	var hits []int
 	healthy := map[int]bool{}
+	var recoverOnAttempt int
 	const upstreamResponse = `{"model":"jev-1.13.0","answers":{"check":{"type":"noul","noul":0.99}},"usage":{"input_tokens":1000,"output_tokens":200}}`
 	for _, spec := range []struct {
 		id       int
@@ -222,7 +223,7 @@ func TestInteropRetryOrderEndToEnd(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
 			hits = append(hits, id)
-			ok := healthy[id]
+			ok := healthy[id] || len(hits) == recoverOnAttempt
 			mu.Unlock()
 			_, _ = io.Copy(io.Discard, r.Body)
 			if !ok {
@@ -289,20 +290,37 @@ func TestInteropRetryOrderEndToEnd(t *testing.T) {
 	none := model.TokenProviderRouting{}
 
 	// 没有互通规则：重试只在首选渠道的 provider 内，令牌的顺序不能让请求中途换 provider。
-	require.Equal(t, []int{1, 2}, order(none))
-	require.Equal(t, []int{3, 4}, order(model.TokenProviderRouting{Order: []string{"vertex"}}))
+	require.Equal(t, []int{1, 2, 2, 2, 2, 2, 2}, order(none))
+	require.Equal(t, []int{3, 4, 4, 4, 4, 4, 4}, order(model.TokenProviderRouting{Order: []string{"vertex"}}))
+
+	// 最低档第二次调用恢复，立即结束，不用完余下次数。只记一笔成功消费。
+	mu.Lock()
+	recoverOnAttempt = 3
+	mu.Unlock()
+	status, sequence, requestID := attempt(none)
+	mu.Lock()
+	recoverOnAttempt = 0
+	mu.Unlock()
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, []int{1, 2, 2}, sequence)
+	var recovered []model.Log
+	require.NoError(t, db.Where("x_request_id = ?", requestID).Find(&recovered).Error)
+	require.Len(t, recovered, 1)
+	require.Equal(t, model.LogTypeConsume, recovered[0].Type)
+	require.Equal(t, 2, recovered[0].ChannelId)
+	require.Contains(t, recovered[0].Other, "adminInfo:[1,2,2]")
 
 	require.NoError(t, common.UpdateProviderInteropRulesByJSONString(`[{"models":["^jev-"],"providers":["anthropic","vertex","aws"]}]`))
 
 	// 示例表逐行核对。
-	require.Equal(t, []int{1, 3, 5, 2, 4, 6}, order(none), "不设置：三个来源之间都可以，按管理员的优先级")
-	require.Equal(t, []int{3, 4, 1, 5, 2, 6}, order(model.TokenProviderRouting{Order: []string{"vertex"}}), "先 vertex，再到 anthropic、aws")
-	require.Equal(t, []int{3, 4, 1, 2}, order(model.TokenProviderRouting{Order: []string{"vertex", "anthropic"}, Only: true}), "先 vertex，再到 anthropic，不会到 aws")
-	require.Equal(t, []int{3, 4}, order(model.TokenProviderRouting{Order: []string{"vertex"}, Only: true}), "只在 vertex 的渠道内，用完就报错")
-	require.Equal(t, []int{1, 3, 2, 4}, order(model.TokenProviderRouting{Ignore: []string{"aws"}}), "anthropic 与 vertex 之间，不含 aws")
+	require.Equal(t, []int{1, 3, 5, 2, 4, 6, 6}, order(none), "不设置：三个来源之间都可以，按管理员的优先级")
+	require.Equal(t, []int{3, 4, 1, 5, 2, 6, 6}, order(model.TokenProviderRouting{Order: []string{"vertex"}}), "先 vertex，再到 anthropic、aws")
+	require.Equal(t, []int{3, 4, 1, 2, 4, 4, 4}, order(model.TokenProviderRouting{Order: []string{"vertex", "anthropic"}, Only: true}), "先 vertex，再到 anthropic，不会到 aws")
+	require.Equal(t, []int{3, 4, 4, 4, 4, 4, 4}, order(model.TokenProviderRouting{Order: []string{"vertex"}, Only: true}), "只在 vertex 的最低档用完重试次数")
+	require.Equal(t, []int{1, 3, 2, 4, 4, 4, 4}, order(model.TokenProviderRouting{Ignore: []string{"aws"}}), "anthropic 与 vertex 之间，不含 aws")
 
 	// 重试到另一个 provider 后成功：请求成功，消耗记在最后成功的渠道上。
-	status, sequence, requestID := attempt(none, 5)
+	status, sequence, requestID = attempt(none, 5)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, []int{1, 3, 5}, sequence)
 	var logs []model.Log
@@ -313,7 +331,7 @@ func TestInteropRetryOrderEndToEnd(t *testing.T) {
 	// 被忽略的来源即使是唯一健康的也不会用到。
 	status, sequence, _ = attempt(model.TokenProviderRouting{Ignore: []string{"aws"}}, 5, 6)
 	require.Equal(t, 529, status)
-	require.Equal(t, []int{1, 3, 2, 4}, sequence)
+	require.Equal(t, []int{1, 3, 2, 4, 4, 4, 4}, sequence)
 
 	// 重试次数仍受系统设置限制：排在后面的来源可能轮不到。
 	config.RetryTimes = 2
@@ -324,32 +342,41 @@ func TestInteropRetryOrderEndToEnd(t *testing.T) {
 	// 规则里的模型不匹配时不扩大。
 	config.RetryTimes = 6
 	require.NoError(t, common.UpdateProviderInteropRulesByJSONString(`[{"models":["^claude-"],"providers":["anthropic","vertex","aws"]}]`))
-	require.Equal(t, []int{1, 2}, order(none))
+	require.Equal(t, []int{1, 2, 2, 2, 2, 2, 2}, order(none))
 
 	// 三个来源配在同一个优先级（常见的配法，同档之间按权重随机）：降档规则按来源分别计算，
-	// 一个来源失败不会让其他来源同档的渠道轮不到。六个渠道全部失败时每个都会被尝试一次。
+	// 一个来源失败不会让其他来源同档的渠道轮不到。六个渠道全部试过后，才开始轮换。
 	require.NoError(t, common.UpdateProviderInteropRulesByJSONString(`[{"models":["^jev-"],"providers":["anthropic","vertex","aws"]}]`))
 	require.NoError(t, db.Model(&model.Channel{}).Where("1 = 1").Update("priority", 100).Error)
 	require.NoError(t, db.Model(&model.Ability{}).Where("1 = 1").Update("priority", 100).Error)
 	for i := 0; i < 10; i++ {
-		require.ElementsMatch(t, []int{1, 2, 3, 4, 5, 6}, order(none), "不设置")
-		require.ElementsMatch(t, []int{1, 2, 3, 4}, order(model.TokenProviderRouting{Ignore: []string{"aws"}}), "忽略 aws")
+		sequence := order(none)
+		require.Len(t, sequence, 7)
+		require.ElementsMatch(t, []int{1, 2, 3, 4, 5, 6}, sequence[:6], "不设置")
+		require.Equal(t, sequence[0], sequence[6])
+		sequence = order(model.TokenProviderRouting{Ignore: []string{"aws"}})
+		require.Len(t, sequence, 7)
+		require.ElementsMatch(t, []int{1, 2, 3, 4}, sequence[:4], "忽略 aws")
+		require.Equal(t, sequence[:3], sequence[4:], "轮换时也忽略 aws")
 
-		sequence := order(model.TokenProviderRouting{Order: []string{"vertex"}})
-		require.Len(t, sequence, 6)
+		sequence = order(model.TokenProviderRouting{Order: []string{"vertex"}})
+		require.Len(t, sequence, 7)
 		require.ElementsMatch(t, []int{3, 4}, sequence[:2], "先把 vertex 的两个渠道用完: %v", sequence)
-		require.ElementsMatch(t, []int{1, 2, 5, 6}, sequence[2:], "再到其余来源: %v", sequence)
+		require.ElementsMatch(t, []int{1, 2, 5, 6}, sequence[2:6], "再到其余来源: %v", sequence)
+		require.Equal(t, sequence[0], sequence[6])
 
 		// 只有 aws 的一个渠道健康：不管首选落在哪个来源，最终都能重试到它。
 		status, sequence, _ := attempt(none, 6)
 		require.Equal(t, http.StatusOK, status, "sequence: %v", sequence)
 		require.Equal(t, 6, sequence[len(sequence)-1])
 	}
-	// 没有规则时，同档的其他来源仍然不会被重试到：首选渠道所在来源的两个渠道试完就停。
+	// 没有规则时，同档的其他来源仍然不会被重试到：只轮换首选来源的两个渠道。
 	require.NoError(t, common.UpdateProviderInteropRulesByJSONString(""))
 	for i := 0; i < 10; i++ {
 		sequence := order(none)
-		require.Len(t, sequence, 2, "sequence: %v", sequence)
+		require.Len(t, sequence, 7)
+		require.NotEqual(t, sequence[0], sequence[1])
+		require.Equal(t, sequence[:5], sequence[2:])
 		require.Equal(t, (sequence[0]-1)/2, (sequence[1]-1)/2, "两次尝试在同一个来源: %v", sequence)
 	}
 	// 同一兼容组的低价与标准价，另一个兼容组也有同名低价来源。
@@ -368,10 +395,10 @@ func TestInteropRetryOrderEndToEnd(t *testing.T) {
 	}
 	low := parse(`{"only":true,"order":[{"provider_group":"openai","source":"低价"}]}`)
 	both := parse(`{"only":true,"order":[{"provider_group":"openai","source":"低价"},{"provider_group":"openai","source":"标准价"},{"provider_group":"azure"}]}`)
-	require.Equal(t, []int{1}, order(low))
+	require.Equal(t, []int{1, 1, 1, 1, 1, 1, 1}, order(low))
 	status, sequence, _ = attempt(both, 3)
 	require.Equal(t, 529, status)
-	require.Equal(t, []int{1, 2}, sequence, "Key 同时选中 Azure 也不会扩大内部重试范围")
+	require.Equal(t, []int{1, 2, 1, 2, 1, 2, 1}, sequence, "Key 同时选中 Azure 也不会扩大内部重试范围")
 	status, sequence, requestID = attempt(both, 2, 3)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, []int{1, 2}, sequence)
@@ -382,6 +409,6 @@ func TestInteropRetryOrderEndToEnd(t *testing.T) {
 	require.NoError(t, common.UpdateProviderInteropRulesByJSONString(`[{"models":["^jev-"],"providers":["state-a","state-b"]}]`))
 	status, sequence, _ = attempt(low, 2, 3)
 	require.Equal(t, 529, status)
-	require.Equal(t, []int{1}, sequence, "兼容组互通时也不会使用同名的 Azure 子来源")
+	require.Equal(t, []int{1, 1, 1, 1, 1, 1, 1}, sequence, "兼容组互通时也不会使用同名的 Azure 子来源")
 
 }
