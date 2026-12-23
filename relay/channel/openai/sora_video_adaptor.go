@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/common/safehttp"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
@@ -163,7 +164,7 @@ func (a *VideoAdaptor) handleRemixRequest(c *gin.Context, meta *util.RelayMeta) 
 	}
 
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, originalChannel.GetProxy())
 	if err != nil {
 		return nil, ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -308,7 +309,7 @@ func (a *VideoAdaptor) sendFormDataRequest(c *gin.Context, meta *util.RelayMeta,
 	}
 
 	httpClient := &http.Client{}
-	resp, err := httpClient.Do(req)
+	resp, err := outbound.Do(httpClient, req, channel.GetProxy())
 	if err != nil {
 		return nil, ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -396,7 +397,7 @@ func (a *VideoAdaptor) sendJSONRequest(c *gin.Context, meta *util.RelayMeta, sor
 	}
 
 	httpClient := &http.Client{}
-	resp, err := httpClient.Do(req)
+	resp, err := outbound.Do(httpClient, req, channel.GetProxy())
 	if err != nil {
 		return nil, ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -511,7 +512,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 	}
 
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, ch.GetProxy())
 	if err != nil {
 		return nil, ErrorWrapper(fmt.Errorf("failed to fetch video result: %v", err), "api_error", http.StatusInternalServerError)
 	}
@@ -622,7 +623,7 @@ func downloadAndUploadSoraVideoInternal(channel *dbmodel.Channel, videoId string
 			req.Header.Set("Authorization", "Bearer "+channel.Key)
 		}
 
-		resp, lastErr = client.Do(req)
+		resp, lastErr = outbound.Do(client, req, channel.GetProxy())
 		if lastErr != nil {
 			lastErr = fmt.Errorf("failed to download video: %w", lastErr)
 			continue

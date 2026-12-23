@@ -125,6 +125,7 @@ func parseKlingRequest(c *gin.Context, requestType string) (*klingRequest, error
 	}
 
 	meta.APIKey = channel.Key
+	meta.Config.Proxy = channel.GetProxy()
 	if channel.BaseURL != nil && *channel.BaseURL != "" {
 		meta.BaseURL = *channel.BaseURL
 	}
@@ -775,6 +776,7 @@ func RelayKlingTransparent(c *gin.Context) {
 	}
 
 	meta.APIKey = channel.Key
+	meta.Config.Proxy = channel.GetProxy()
 	if channel.BaseURL != nil && *channel.BaseURL != "" {
 		meta.BaseURL = *channel.BaseURL
 	}

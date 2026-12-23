@@ -183,6 +183,7 @@ var auditActions = map[string]string{
 	"GET /api/channel/update_balance/:id":         "channel.update_balance",
 	"GET /api/channel/clear_quota/:id":            "channel.clear_quota",
 	"GET /api/channel/fetch_models/:id":           "channel.fetch_models",
+	"POST /api/channel/fetch_models/:id":          "channel.fetch_models",
 	"POST /api/token/":                            "token.create",
 	"PUT /api/token/":                             "token.update",
 	"DELETE /api/token/:id":                       "token.delete",

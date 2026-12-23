@@ -89,7 +89,7 @@ func DirectRelayRunway(c *gin.Context, meta *util.RelayMeta) {
 	}
 
 	// 发送请求
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request failed: " + err.Error()})
 		return
@@ -416,7 +416,7 @@ func GetRunwayResult(c *gin.Context, taskId string) {
 	req.Header.Set("Accept", "application/json")
 
 	// 发送请求
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request failed: " + err.Error()})
 		return
@@ -1090,7 +1090,7 @@ func DirectRelaySoraVideo(c *gin.Context, meta *util.RelayMeta) {
 	}
 
 	// 发送请求
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request failed: " + err.Error()})
 		return
@@ -1228,7 +1228,7 @@ func GetSoraVideoResult(c *gin.Context, videoId string) {
 	req.Header.Set("Accept", "application/json")
 
 	// 发送请求
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		logger.Errorf(ctx, "GetSoraVideoResult: request failed: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Request to upstream failed"})
@@ -1355,7 +1355,7 @@ func GetSoraVideoContent(c *gin.Context, videoId string) {
 	}
 
 	// 发送请求
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		logger.Errorf(ctx, "GetSoraVideoContent: request failed: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("request failed: %v", err)})
@@ -1762,7 +1762,7 @@ func DirectRelaySoraCharacter(c *gin.Context, meta *util.RelayMeta) {
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request failed: " + err.Error()})
 		return
@@ -1875,7 +1875,7 @@ func GetSoraCharacter(c *gin.Context, characterId string) {
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		logger.Errorf(ctx, "GetSoraCharacter: request failed: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Request to upstream failed"})
@@ -1982,7 +1982,7 @@ func DirectRelaySoraVideoRemix(c *gin.Context, originalVideoId string) {
 	req.Header.Set("Accept", "application/json")
 
 	// 发送请求
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request failed: " + err.Error()})
 		return
@@ -2304,7 +2304,7 @@ func DirectRelaySoraVideoEdit(c *gin.Context) {
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request failed: " + err.Error()})
 		return
@@ -2458,7 +2458,7 @@ func DirectRelaySoraVideoExtension(c *gin.Context) {
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request failed: " + err.Error()})
 		return

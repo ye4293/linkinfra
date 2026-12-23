@@ -39,11 +39,19 @@
 | 后端 | `NODE_TYPE` | 只保留一个 `master` 负责迁移。其他节点沿用副本角色，例如 `slave` |
 | 后端 | `INITIAL_ROOT_PASSWORD` | 升级已有库时不设置。仅确认全新空库后首次启动使用 14–20 位独立随机密码，初始化后移除 |
 | 后端 | `TRUSTED_PROXIES` | 留空沿用现有 ALB 私网代理默认范围。建议只填已核实的代理 IP 或 CIDR，逗号分隔。无反代填 `none` |
-| 后端 | `UPSTREAM_ALLOWED_IPS` | 默认留空。若原先使用 `ALLOW_PRIVATE_UPSTREAM=true`，请改为逐个填写获批上游 IP，逗号分隔，并在网络层限制端口 |
+| 后端 | `UPSTREAM_ALLOWED_IPS` | 默认留空。若原先使用 `ALLOW_PRIVATE_UPSTREAM=true`，请改为逐个填写获批上游或渠道代理的 IP，逗号分隔，并在网络层限制端口 |
 | 后端 | `CALLBACK_SECRET` | 使用可灵回调时核对。已有独立密钥就沿用，未单独配置时回调签名依赖 `SESSION_SECRET`。轮换前核对在途任务，切换后复查未完成回调 |
 | 前端 | `AUTH_URL` 或 `NEXTAUTH_URL` | 控制台地址为 `https://platform.linkinfra.ai`。优先读取 `AUTH_URL`，避免两个值冲突 |
 | 前端 | `NEXT_PUBLIC_API_BASE_URL` | 保留已验证的后端 HTTPS 地址，末尾不加斜杠、`/api` 或 `/v1`。不要填控制台域名。若正式后端为 `https://api.linkinfra.ai`，就填该地址 |
 | 前端服务端 | `GITHUB_ID`、`GITHUB_SECRET`、`GOOGLE_ID`、`GOOGLE_SECRET` | 使用环境变量作为 OAuth 备用配置时核对这些值。若存在泄露风险，轮换提供方密钥并同步后端系统设置和前端备用配置 |
+
+### 可选的渠道出站代理
+
+先更新所有后端节点和控制台，再在「渠道管理 → 新建或编辑渠道 → 基本配置 → 渠道代理」中填写地址。上游地址仍填服务商的 API 地址。支持 `http`、`https`、`socks5` 和 `socks5h`，例如 `https://proxy.example.com:8443` 或 `socks5://user:pass@proxy.example.com:1080`。用户名和密码里的特殊字符需做 URL 编码。地址不要带路径、查询参数或片段。清空后保存即可恢复直连。
+
+- 点「Fetch model list」可用当前输入的代理试拉模型。编辑时仍使用已保存的上游和可用密钥。保存后再执行渠道测试。代理失败时该渠道不会回退到直连，若触发跨渠道重试，则按下一渠道的配置发出请求。
+- 后端把地址保存在渠道 `config` 的 `proxy` 字段，无需迁移。代理凭据随配置保存，管理员查看详情时能读取。启用内存缓存时，修改代理会刷新当前节点，其他节点按现有同步间隔生效。
+- 私有代理须填写明确的 IP，并在各后端的 `UPSTREAM_ALLOWED_IPS` 中放行。该设置也放行同一 IP 的其他出站端口，建议用防火墙限制端口。网关会核验代理和上游地址，代理端可能重新解析上游域名，因此仅使用可信代理，并在代理端设置相同的内网和元数据访问限制。代理配置不用于用户提供的素材下载和回调。
 
 ## 2. 选择 MFA 密钥并准备配置
 

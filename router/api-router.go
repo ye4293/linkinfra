@@ -175,6 +175,7 @@ func SetApiRouter(router *gin.Engine) {
 			channelRoute.GET("/model/details", controller.ListModelDetails)
 			// 获取上游模型列表（必须在 /:id 之前注册）
 			channelRoute.GET("/fetch_models/:id", controller.FetchUpstreamModels)
+			channelRoute.POST("/fetch_models/:id", controller.FetchUpstreamModels)
 			channelRoute.POST("/fetch_models", controller.FetchModels)
 			channelRoute.GET("/:id", controller.GetChannel)
 			channelRoute.GET("/test", controller.TestChannels)

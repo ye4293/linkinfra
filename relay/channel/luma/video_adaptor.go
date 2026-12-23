@@ -44,7 +44,7 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 		return nil, openaiAdaptor.ErrorWrapper(err, "get_channel_error", http.StatusInternalServerError)
 	}
 
-	httpResp, body, httpErr := relaychannel.SendJSONVideoRequest(requestURL, lumaReq, relaychannel.BearerAuthHeaders(ch.Key))
+	httpResp, body, httpErr := relaychannel.SendJSONVideoRequest(requestURL, lumaReq, relaychannel.BearerAuthHeaders(ch.Key), meta.Config.Proxy)
 	if httpErr != nil {
 		return nil, openaiAdaptor.ErrorWrapper(httpErr, "request_error", http.StatusInternalServerError)
 	}
@@ -89,7 +89,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 		queryURL = fmt.Sprintf("%s/luma/dream-machine/v1/generations/%s", *ch.BaseURL, taskId)
 	}
 
-	_, body, err := relaychannel.SendVideoResultQuery(queryURL, relaychannel.BearerAuthHeaders(ch.Key))
+	_, body, err := relaychannel.SendVideoResultQuery(queryURL, relaychannel.BearerAuthHeaders(ch.Key), ch.GetProxy())
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}

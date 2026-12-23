@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/relay/util"
 )
 
@@ -31,7 +32,7 @@ func (a *VideoAdaptor) DoCreate(ctx context.Context, meta *util.RelayMeta, body 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+meta.APIKey)
-	return http.DefaultClient.Do(req)
+	return outbound.Do(http.DefaultClient, req, meta.Config.Proxy)
 }
 
 // DoQuery 查询豆包视频任务状态（不依赖 gin.Context）
@@ -42,7 +43,7 @@ func (a *VideoAdaptor) DoQuery(ctx context.Context, meta *util.RelayMeta, taskID
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+meta.APIKey)
-	return http.DefaultClient.Do(req)
+	return outbound.Do(http.DefaultClient, req, meta.Config.Proxy)
 }
 
 // ParseCreateResponse 解析创建任务响应

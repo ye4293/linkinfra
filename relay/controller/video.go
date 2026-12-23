@@ -16,6 +16,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	"github.com/songquanpeng/one-api/relay/channel/ali"
@@ -213,7 +214,7 @@ func sendRequestMinimaxAndHandleResponse(c *gin.Context, ctx context.Context, fu
 	req.Header.Set("authorization", "Bearer "+channel.Key)
 
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		return openai.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -260,7 +261,7 @@ func sendRequestZhipuAndHandleResponse(c *gin.Context, ctx context.Context, full
 	req.Header.Set("authorization", "Bearer "+channel.Key)
 
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		return openai.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -306,7 +307,7 @@ func sendRequestRunwayAndHandleResponse(c *gin.Context, ctx context.Context, ful
 	req.Header.Set("authorization", "Bearer "+channel.Key)
 
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		return openai.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -1004,7 +1005,7 @@ func GetVideoResult(c *gin.Context, taskId string) *model.ErrorWithStatusCode {
 
 	// 发送 HTTP 请求获取结果
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		return openai.ErrorWrapper(
 			fmt.Errorf("failed to fetch video result: %v", err),
@@ -1374,7 +1375,7 @@ func handleMinimaxResponse(c *gin.Context, channel *dbmodel.Channel, taskId stri
 	req.Header.Set("Authorization", "Bearer "+channel.Key)
 
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		return openai.ErrorWrapper(fmt.Errorf("failed to send request: %v", err), "api_error", http.StatusInternalServerError)
 	}
@@ -1439,7 +1440,7 @@ func handleMinimaxResponse(c *gin.Context, channel *dbmodel.Channel, taskId stri
 	fileReq.Header.Set("Content-Type", "application/json")
 	fileReq.Header.Set("Authorization", "Bearer "+channel.Key)
 
-	fileResp, err := client.Do(fileReq)
+	fileResp, err := outbound.Do(client, fileReq, channel.GetProxy())
 	if err != nil {
 		return openai.ErrorWrapper(fmt.Errorf("failed to send file request: %v", err), "api_error", http.StatusInternalServerError)
 	}

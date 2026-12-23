@@ -1119,12 +1119,12 @@ func RelayImageHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 	apiReqStart := time.Now()
 	if strings.HasPrefix(imageRequest.Model, "gemini") {
 		logger.Debugf(ctx, "Gemini image generation: using LongRunningHTTPClient with independent context")
-		resp, cancelFunc, err = util.DoLongRunningRequest(req)
+		resp, cancelFunc, err = util.DoLongRunningRequest(req, meta.Config.Proxy)
 		if cancelFunc != nil {
 			defer cancelFunc() // 确保在函数返回时取消 context
 		}
 	} else {
-		resp, err = util.HTTPClient.Do(req)
+		resp, err = outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 	}
 	apiReqDuration := time.Since(apiReqStart)
 	logger.Infof(ctx, "Model API request took %v", apiReqDuration)
@@ -2525,7 +2525,7 @@ func handleFluxImageRequest(c *gin.Context, ctx context.Context, modelName strin
 	}
 
 	// Send the request
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 	if err != nil {
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
@@ -2700,7 +2700,7 @@ func handleKlingImageRequest(c *gin.Context, ctx context.Context, modelName stri
 	req.Header.Set("Authorization", "Bearer "+token)
 
 	// Send the request
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 	if err != nil {
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
@@ -2874,7 +2874,7 @@ func handleAliImageRequest(c *gin.Context, ctx context.Context, modelName string
 	req.Header.Set("X-DashScope-Async", "enable") // 必须设置为异步模式
 
 	// Send the request
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 	if err != nil {
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
@@ -3192,7 +3192,7 @@ func GetImageResult(c *gin.Context, taskId string) *relaymodel.ErrorWithStatusCo
 	}
 
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		return openai.ErrorWrapper(
 			fmt.Errorf("failed to fetch video result: %v", err),
@@ -3879,7 +3879,7 @@ func handleGeminiFormRequest(c *gin.Context, ctx context.Context, imageRequest *
 
 	// 发送请求 - 使用专用的长时间运行客户端，避免外部上下文超时
 	logger.Debugf(ctx, "Gemini Form image generation: using LongRunningHTTPClient with independent context")
-	resp, cancelFunc, err := util.DoLongRunningRequest(req)
+	resp, cancelFunc, err := util.DoLongRunningRequest(req, meta.Config.Proxy)
 	if err != nil {
 		util.ReturnPreConsumedQuota(ctx, preConsumedQuota, meta.TokenId)
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)

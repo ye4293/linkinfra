@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/relay/model"
 	"github.com/songquanpeng/one-api/relay/util"
 )
@@ -125,7 +126,7 @@ func (a *Adaptor) DoRequestWithMethod(c *gin.Context, meta *util.RelayMeta, meth
 		return nil, err
 	}
 
-	return util.HTTPClient.Do(req)
+	return outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 }
 
 // DoResponse 处理响应并返回完整的 Kling 响应（透传）
@@ -172,7 +173,7 @@ func (a *Adaptor) QueryTaskStatus(taskID string, meta *util.RelayMeta) (*QueryTa
 
 	req.Header.Set("Authorization", "Bearer "+meta.APIKey)
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 	if err != nil {
 		return nil, err
 	}

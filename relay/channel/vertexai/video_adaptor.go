@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	openaiAdaptor "github.com/songquanpeng/one-api/relay/channel/openai"
@@ -124,7 +125,7 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
 
 	client := &http.Client{}
-	resp, err := client.Do(httpReq)
+	resp, err := outbound.Do(client, httpReq, meta.Config.Proxy)
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -270,6 +271,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 		ChannelId: ch.Id,
 		Config: dbmodel.ChannelConfig{
 			Region:            cfg.Region,
+			Proxy:             cfg.Proxy,
 			VertexAIProjectID: credentials.ProjectID,
 		},
 		ActualAPIKey: func() string {
@@ -307,7 +309,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
 
 	httpClient := &http.Client{}
-	resp, err := httpClient.Do(httpReq)
+	resp, err := outbound.Do(httpClient, httpReq, cfg.Proxy)
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(
 			fmt.Errorf("failed to do request: %v", err),

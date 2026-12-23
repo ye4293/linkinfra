@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/channel/flux"
 	"github.com/songquanpeng/one-api/relay/util"
@@ -145,17 +146,17 @@ func reconcileFluxImage(ctx context.Context, image *model.Image) {
 	apiKey := channel.ResolveKeyByIndex(image.KeyIndex)
 
 	if strings.Contains(baseURL, "replicate.com") {
-		reconcileReplicateImage(ctx, image, baseURL, apiKey)
+		reconcileReplicateImage(ctx, image, baseURL, apiKey, channel.GetProxy())
 	} else {
-		reconcileBFLImage(ctx, image, baseURL, apiKey)
+		reconcileBFLImage(ctx, image, baseURL, apiKey, channel.GetProxy())
 	}
 }
 
 // ─── BFL ────────────────────────────────────────────────────────────────────
 
-func reconcileBFLImage(ctx context.Context, image *model.Image, baseURL, apiKey string) {
+func reconcileBFLImage(ctx context.Context, image *model.Image, baseURL, apiKey, proxy string) {
 	// 单次查询；失败/未就绪交给 30s 后的下一轮重试，避免在单轮内长时间阻塞
-	poll, err := fetchBFLResult(ctx, image.TaskId, baseURL, apiKey)
+	poll, err := fetchBFLResult(ctx, image.TaskId, baseURL, apiKey, proxy)
 	if err != nil {
 		logger.Warnf(ctx, "[flux-reconciler] BFL 查询失败（30s 后下一轮重试）: task_id=%s, err=%v",
 			image.TaskId, err)
@@ -174,7 +175,7 @@ func reconcileBFLImage(ctx context.Context, image *model.Image, baseURL, apiKey 
 }
 
 // fetchBFLResult 向 BFL 发起单次 GET 查询，返回解析后的轮询响应
-func fetchBFLResult(ctx context.Context, taskID, baseURL, apiKey string) (*flux.FluxPollingResponse, error) {
+func fetchBFLResult(ctx context.Context, taskID, baseURL, apiKey, proxy string) (*flux.FluxPollingResponse, error) {
 	queryURL := fmt.Sprintf("%s/v1/get_result?id=%s", baseURL, taskID)
 	req, err := http.NewRequestWithContext(ctx, "GET", queryURL, nil)
 	if err != nil {
@@ -182,7 +183,7 @@ func fetchBFLResult(ctx context.Context, taskID, baseURL, apiKey string) (*flux.
 	}
 	req.Header.Set("x-key", apiKey)
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, proxy)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +242,7 @@ func applyFluxBFLFailed(ctx context.Context, image *model.Image, poll flux.FluxP
 
 // ─── Replicate ───────────────────────────────────────────────────────────────
 
-func reconcileReplicateImage(ctx context.Context, image *model.Image, baseURL, apiKey string) {
+func reconcileReplicateImage(ctx context.Context, image *model.Image, baseURL, apiKey, proxy string) {
 	queryURL := fmt.Sprintf("%s/v1/predictions/%s", baseURL, image.TaskId)
 	req, err := http.NewRequestWithContext(ctx, "GET", queryURL, nil)
 	if err != nil {
@@ -250,7 +251,7 @@ func reconcileReplicateImage(ctx context.Context, image *model.Image, baseURL, a
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, proxy)
 	if err != nil {
 		logger.Errorf(ctx, "[flux-reconciler] Replicate 请求失败: task_id=%s, err=%v", image.TaskId, err)
 		return

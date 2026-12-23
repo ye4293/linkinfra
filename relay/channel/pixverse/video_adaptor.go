@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/helper"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/common/safehttp"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
@@ -100,7 +101,7 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 		uploadReq.Header.Set("API-KEY", ch.Key)
 		uploadReq.Header.Set("AI-trace-id", helper.GetUUID())
 
-		uploadResp, err := http.DefaultClient.Do(uploadReq)
+		uploadResp, err := outbound.Do(http.DefaultClient, uploadReq, meta.Config.Proxy)
 		if err != nil {
 			return nil, openaiAdaptor.ErrorWrapper(err, "failed_to_upload_image", http.StatusInternalServerError)
 		}
@@ -150,7 +151,7 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 	postReq.Header.Set("API-KEY", ch.Key)
 	postReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(postReq)
+	resp, err := outbound.Do(http.DefaultClient, postReq, meta.Config.Proxy)
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -190,7 +191,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 		"API-KEY":     ch.Key,
 		"Ai-trace-id": "aaaaa",
 	}
-	_, body, err := relaychannel.SendVideoResultQuery(url, headers)
+	_, body, err := relaychannel.SendVideoResultQuery(url, headers, ch.GetProxy())
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}

@@ -137,7 +137,7 @@ func testChannelViaResponses(channel *model.Channel, modelName, testKey string) 
 
 	client := &http.Client{Timeout: 60 * time.Second, Transport: outbound.Default}
 	tik := time.Now()
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		return err, nil
 	}
@@ -321,7 +321,7 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 	if auto_enable && isUnsupportedTestModel(modelName) {
 		return fmt.Errorf("model %s is not supported by chat-completions test, skipped", modelName), nil, modelName, keyIndex
 	}
-	// Codex 系列模型仅支持 /v1/responses 端点，单独走直连测试
+	// Codex 系列模型仅支持 /v1/responses 端点，单独发送测试请求
 	if isCodexModel(modelName) {
 		err, openaiErr = testChannelViaResponses(channel, modelName, testKey)
 		return err, openaiErr, modelName, keyIndex

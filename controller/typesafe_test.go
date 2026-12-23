@@ -56,7 +56,7 @@ func TestTypesafeFetchNativeModelList(t *testing.T) {
 	defer server.Close()
 	require.Equal(t, "https://api.typesafe.ai/v1/models", buildModelsURL(common.ChannelTypeTypesafe, ""))
 	for _, suffix := range []string{"", "/", "/v1", "/v1/", "/v1/systemone", "/v1/systemone/"} {
-		models, err := fetchUpstreamModelList(common.ChannelTypeTypesafe, server.URL+"/prefix"+suffix, "test-key")
+		models, err := fetchUpstreamModelList(common.ChannelTypeTypesafe, server.URL+"/prefix"+suffix, "test-key", "")
 		require.NoError(t, err)
 		require.Equal(t, []string{"jev-latest", "jev-preview"}, models)
 	}

@@ -10,9 +10,25 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/gin-gonic/gin"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/relay/model"
 	"github.com/songquanpeng/one-api/relay/util"
 )
+
+// 未配置代理时保留 SDK 原有客户端。代理错误在发送时返回，避免降级到默认客户端。
+func WithChannelProxy(raw string) func(*bedrockruntime.Options) {
+	return func(options *bedrockruntime.Options) {
+		if strings.TrimSpace(raw) != "" {
+			options.HTTPClient = proxyClient(raw)
+		}
+	}
+}
+
+type proxyClient string
+
+func (p proxyClient) Do(req *http.Request) (*http.Response, error) {
+	return outbound.Do(util.HTTPClient, req, string(p))
+}
 
 type AwsAdapter interface {
 	ConvertRequest(c *gin.Context, relayMode int, request *model.GeneralOpenAIRequest) (any, error)
@@ -50,7 +66,7 @@ func (a *Adaptor) Init(meta *util.RelayMeta) error {
 	a.AwsClient = bedrockruntime.New(bedrockruntime.Options{
 		Region:      region,
 		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
-	})
+	}, WithChannelProxy(meta.Config.Proxy))
 	return nil
 }
 

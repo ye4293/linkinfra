@@ -6,6 +6,14 @@
 
 ---
 
+## 2026-12-24
+
+### feat(channel) 逐渠道设置出站代理
+
+- 分支 `main`，类型 feat。渠道支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H 代理及用户名密码认证，留空直连。推理、渠道测试、余额查询、模型拉取与巡检、异步任务查询使用对应渠道的配置。代理和上游均执行地址检查，代理凭据从列表和搜索结果中移除。
+- 涉及 `common/outbound/proxy*.go`、`service/http_client.go`、`model/channel.go`、`controller/{channel*,relay,ali_video,doubao_video,flux*,kling_video,replicate,xai_video_poller}.go`，以及 Gemini、TypeSafe 和 Vercel 的模型测试、`middleware/behavior_audit.go`、`router/{api-router,channel_proxy_test}.go`、`relay/util/{init,relay_meta}.go`、`relay/channel/{common,video_helper}.go`，各渠道适配器和 `relay/controller/{audio*,image,video,directvideo*}.go`。配套更新 `linkinfra-web` 渠道表单、模型拉取路由、类型、校验与测试，以及 `.env.example` 和 `AGENT.md`。
+- 无需迁移数据库。详见[实现计划](plans/2026-12-24-channel-proxy.md)及[部署说明](LinkInfra-前后端部署与环境变量.md#可选的渠道出站代理)。
+
 ## 2026-12-23
 
 ### v0.1.66 个人访问令牌支持分权限签发和修改

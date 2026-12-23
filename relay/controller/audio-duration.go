@@ -18,6 +18,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/channel/openai"
 	"github.com/songquanpeng/one-api/relay/constant"
@@ -245,7 +246,7 @@ func relayDurationTranscription(c *gin.Context, relayMode int, modelName string,
 	if err := model.CacheUpdateUserQuota2(userID); err != nil {
 		logger.Warn(ctx, "audio reservation cache refresh failed: "+err.Error())
 	}
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, util.ChannelProxy(c))
 	if err != nil {
 		return openai.ErrorWrapper(err, "audio_request_failed", http.StatusBadGateway)
 	}

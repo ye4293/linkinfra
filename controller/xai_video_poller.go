@@ -86,7 +86,7 @@ func pollSingleXaiVideoTask(ctx context.Context, task *dbmodel.Video) {
 	apiKey := xai.ResolveAPIKey(task, channel)
 	baseURL := xai.ResolveBaseURL(channel)
 
-	resp, err := xai.FetchNativeVideoResult(baseURL, apiKey, task.TaskId)
+	resp, err := xai.FetchNativeVideoResult(baseURL, apiKey, task.TaskId, channel.GetProxy())
 	if err != nil {
 		logger.Error(ctx, fmt.Sprintf("[xai-video-poller] request failed: task_id=%s, err=%v", task.TaskId, err))
 		return

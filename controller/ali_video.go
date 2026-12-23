@@ -180,6 +180,7 @@ func buildAliWanMeta(channel *dbmodel.Channel) *util.RelayMeta {
 	meta := &util.RelayMeta{
 		APIKey:    channel.Key,
 		ChannelId: channel.Id,
+		Config:    dbmodel.ChannelConfig{Proxy: channel.GetProxy()},
 	}
 	if channel.BaseURL != nil && *channel.BaseURL != "" {
 		meta.BaseURL = *channel.BaseURL

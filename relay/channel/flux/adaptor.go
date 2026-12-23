@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 	relaymodel "github.com/songquanpeng/one-api/relay/model"
 	"github.com/songquanpeng/one-api/relay/util"
@@ -259,7 +260,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, meta *util.RelayMeta, requestBody io
 		return nil, err
 	}
 
-	return util.HTTPClient.Do(req)
+	return outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 }
 
 // doReplicateRequest 向 Replicate 发起预测请求，使用 Prefer: wait=60 同步等待
@@ -289,7 +290,7 @@ func (a *Adaptor) doReplicateRequest(c *gin.Context, meta *util.RelayMeta, reque
 	// Prefer: wait=60 使 Replicate 同步等待最多 60 秒，超时返回 201（任务仍在处理）
 	req.Header.Set("Prefer", "wait=60")
 
-	return util.HTTPClient.Do(req)
+	return outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 }
 
 // DoResponse 处理响应（BFL 和 Replicate 走不同分支）
@@ -849,9 +850,9 @@ func handleProcessingCallback(c *gin.Context, image *model.Image, notification F
 }
 
 // QueryResult 查询任务结果（BFL 和 Replicate 走不同分支）
-func (a *Adaptor) QueryResult(c *gin.Context, taskID string, baseURL string, apiKey string) (int, []byte, error) {
+func (a *Adaptor) QueryResult(c *gin.Context, taskID string, baseURL string, apiKey, proxy string) (int, []byte, error) {
 	if isReplicate(baseURL) {
-		return a.queryReplicateResult(c, taskID, baseURL, apiKey)
+		return a.queryReplicateResult(c, taskID, baseURL, apiKey, proxy)
 	}
 
 	// BFL 路径
@@ -865,7 +866,7 @@ func (a *Adaptor) QueryResult(c *gin.Context, taskID string, baseURL string, api
 
 	req.Header.Set("x-key", apiKey)
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, proxy)
 	if err != nil {
 		return http.StatusInternalServerError, nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -923,7 +924,7 @@ func (a *Adaptor) QueryResult(c *gin.Context, taskID string, baseURL string, api
 
 // queryReplicateResult 查询 Replicate 预测结果，归一化为 BFL 轮询格式返回
 // 如果检测到终态，顺便更新 DB（作为 webhook 的兜底）
-func (a *Adaptor) queryReplicateResult(c *gin.Context, taskID string, baseURL string, apiKey string) (int, []byte, error) {
+func (a *Adaptor) queryReplicateResult(c *gin.Context, taskID string, baseURL string, apiKey, proxy string) (int, []byte, error) {
 	queryURL := fmt.Sprintf("%s/v1/predictions/%s", baseURL, taskID)
 	logger.Debugf(c, "Replicate 查询 URL: %s", queryURL)
 
@@ -933,7 +934,7 @@ func (a *Adaptor) queryReplicateResult(c *gin.Context, taskID string, baseURL st
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := util.HTTPClient.Do(req)
+	resp, err := outbound.Do(util.HTTPClient, req, proxy)
 	if err != nil {
 		return http.StatusInternalServerError, nil, fmt.Errorf("request failed: %w", err)
 	}

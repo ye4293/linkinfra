@@ -13,6 +13,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	dbmodel "github.com/songquanpeng/one-api/model"
 )
 
@@ -30,11 +31,11 @@ type NativeVideoParams struct {
 
 // NativeVideoResponse wraps the upstream HTTP result for a POST request.
 type NativeVideoResponse struct {
-	StatusCode  int
-	Body        []byte
-	Header      http.Header
-	RequestId   string // parsed from response JSON
-	ParsedResp  GrokVideoResponse
+	StatusCode int
+	Body       []byte
+	Header     http.Header
+	RequestId  string // parsed from response JSON
+	ParsedResp GrokVideoResponse
 }
 
 // NativeVideoResultResponse wraps the upstream HTTP result for a GET request.
@@ -113,7 +114,7 @@ func NativeDurationStr(endpoint string, params *NativeVideoParams) string {
 }
 
 // SendNativeVideoRequest forwards a POST request to xAI video API.
-func SendNativeVideoRequest(baseURL, apiKey, endpoint string, body []byte) (*NativeVideoResponse, error) {
+func SendNativeVideoRequest(baseURL, apiKey, endpoint string, body []byte, proxy string) (*NativeVideoResponse, error) {
 	baseURL = strings.TrimSuffix(baseURL, "/")
 	fullURL := fmt.Sprintf("%s/v1/videos/%s", baseURL, endpoint)
 
@@ -125,7 +126,7 @@ func SendNativeVideoRequest(baseURL, apiKey, endpoint string, body []byte) (*Nat
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 
 	client := &http.Client{Timeout: 120 * time.Second}
-	resp, err := client.Do(httpReq)
+	resp, err := outbound.Do(client, httpReq, proxy)
 	if err != nil {
 		return nil, fmt.Errorf("upstream request failed: %w", err)
 	}
@@ -154,7 +155,7 @@ func SendNativeVideoRequest(baseURL, apiKey, endpoint string, body []byte) (*Nat
 }
 
 // FetchNativeVideoResult queries the status of a video generation task.
-func FetchNativeVideoResult(baseURL, apiKey, requestId string) (*NativeVideoResultResponse, error) {
+func FetchNativeVideoResult(baseURL, apiKey, requestId, proxy string) (*NativeVideoResultResponse, error) {
 	baseURL = strings.TrimSuffix(baseURL, "/")
 	fullURL := fmt.Sprintf("%s/v1/videos/%s", baseURL, requestId)
 
@@ -164,7 +165,7 @@ func FetchNativeVideoResult(baseURL, apiKey, requestId string) (*NativeVideoResu
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := outbound.Do(http.DefaultClient, httpReq, proxy)
 	if err != nil {
 		return nil, fmt.Errorf("upstream request failed: %w", err)
 	}
@@ -216,7 +217,7 @@ func UpdateNativeVideoTaskStatus(requestId string, body []byte, task *dbmodel.Vi
 	newStatus := mapXaiVideoStatus(result.Status)
 	isTerminal := newStatus == "succeed" || newStatus == "failed" || newStatus == "expired"
 	oldIsTerminal := task.Status == "succeed" || task.Status == "failed" || task.Status == "expired"
-    // 如果任务已经结束，则直接返回
+	// 如果任务已经结束，则直接返回
 	if oldIsTerminal {
 		return
 	}

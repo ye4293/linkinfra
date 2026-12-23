@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	openaiAdaptor "github.com/songquanpeng/one-api/relay/channel/openai"
@@ -109,7 +110,7 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("authorization", "Bearer "+ch.Key)
 
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := outbound.Do(http.DefaultClient, httpReq, meta.Config.Proxy)
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -164,7 +165,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+ch.Key)
 
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := outbound.Do(http.DefaultClient, httpReq, ch.GetProxy())
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(fmt.Errorf("failed to send request: %v", err), "api_error", http.StatusInternalServerError)
 	}
@@ -203,7 +204,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 	fileReq.Header.Set("Content-Type", "application/json")
 	fileReq.Header.Set("Authorization", "Bearer "+ch.Key)
 
-	fileResp, err := http.DefaultClient.Do(fileReq)
+	fileResp, err := outbound.Do(http.DefaultClient, fileReq, ch.GetProxy())
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(fmt.Errorf("failed to send file request: %v", err), "api_error", http.StatusInternalServerError)
 	}

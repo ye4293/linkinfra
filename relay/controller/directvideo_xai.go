@@ -59,7 +59,7 @@ func directRelayXaiVideo(c *gin.Context, meta *util.RelayMeta, endpoint string) 
 
 	logger.Infof(ctx, "[xAI Video] %s request - url=%s/v1/videos/%s, quota=%d", endpoint, baseURL, endpoint, quota)
 
-	resp, err := xai.SendNativeVideoRequest(baseURL, meta.APIKey, endpoint, requestBody)
+	resp, err := xai.SendNativeVideoRequest(baseURL, meta.APIKey, endpoint, requestBody, meta.Config.Proxy)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -110,7 +110,7 @@ func GetXaiVideoResult(c *gin.Context, requestId string) {
 	apiKey := xai.ResolveAPIKey(task, channel)
 	baseURL := xai.ResolveBaseURL(channel)
 
-	resp, err := xai.FetchNativeVideoResult(baseURL, apiKey, requestId)
+	resp, err := xai.FetchNativeVideoResult(baseURL, apiKey, requestId, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

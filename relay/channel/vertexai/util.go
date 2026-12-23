@@ -14,6 +14,7 @@ import (
 
 	"github.com/bytedance/gopkg/cache/asynccache"
 	"github.com/golang-jwt/jwt"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/util"
 )
@@ -67,7 +68,7 @@ func GetAccessToken(a *Adaptor, meta *util.RelayMeta) (string, error) {
 		return "", fmt.Errorf("JWT signing failed - service account: %s, error: %w", credentials.ClientEmail, err)
 	}
 
-	newToken, err := exchangeJwtForAccessToken(signedJWT)
+	newToken, err := exchangeJwtForAccessToken(signedJWT, meta.Config.Proxy)
 	if err != nil {
 		return "", fmt.Errorf("Google OAuth2 token exchange failed - project: %s, error: %w", credentials.ProjectID, err)
 	}
@@ -120,14 +121,18 @@ func createSignedJWT(email, privateKeyPEM string) (string, error) {
 	return signedToken, nil
 }
 
-func exchangeJwtForAccessToken(signedJWT string) (string, error) {
+func exchangeJwtForAccessToken(signedJWT, proxy string) (string, error) {
 
 	authURL := "https://www.googleapis.com/oauth2/v4/token"
 	data := url.Values{}
 	data.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
 	data.Set("assertion", signedJWT)
 
-	resp, err := http.PostForm(authURL, data)
+	client, err := outbound.WithProxy(http.DefaultClient, proxy)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.PostForm(authURL, data)
 	if err != nil {
 		return "", err
 	}

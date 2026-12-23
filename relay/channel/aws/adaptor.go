@@ -61,7 +61,7 @@ func (a *Adaptor) Init(meta *util.RelayMeta) {
 				return bearer.Token{Value: token}, nil
 			}),
 			AuthSchemePreference: []string{"httpBearerAuth"},
-		})
+		}, utils.WithChannelProxy(meta.Config.Proxy))
 	default:
 		// SigV4 模式: <accessKey>|<secretKey>|<region>，或回退到 legacy config
 		var accessKey, secretKey, region string
@@ -77,7 +77,7 @@ func (a *Adaptor) Init(meta *util.RelayMeta) {
 		a.AwsClient = bedrockruntime.New(bedrockruntime.Options{
 			Region:      region,
 			Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
-		})
+		}, utils.WithChannelProxy(meta.Config.Proxy))
 	}
 }
 

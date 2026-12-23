@@ -97,7 +97,7 @@ func GetRelayTimeout() time.Duration {
 // DoLongRunningRequest 执行请求，使用 RelayTimeout 控制超时
 // 保留原始上下文的取消能力，同时添加超时控制
 // 注意：调用者必须在读取完 resp.Body 后调用返回的 cancel 函数
-func DoLongRunningRequest(req *http.Request) (*http.Response, context.CancelFunc, error) {
+func DoLongRunningRequest(req *http.Request, proxy string) (*http.Response, context.CancelFunc, error) {
 	// 获取基于 RelayTimeout 的超时时间
 	timeout := GetRelayTimeout()
 
@@ -106,7 +106,7 @@ func DoLongRunningRequest(req *http.Request) (*http.Response, context.CancelFunc
 	ctx, cancel := context.WithTimeout(req.Context(), timeout)
 
 	reqWithCtx := req.WithContext(ctx)
-	resp, err := HTTPClient.Do(reqWithCtx)
+	resp, err := outbound.Do(HTTPClient, reqWithCtx, proxy)
 	if err != nil {
 		cancel() // 请求失败时立即取消
 		return nil, nil, err

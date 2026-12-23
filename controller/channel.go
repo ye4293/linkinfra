@@ -81,6 +81,7 @@ func GetAllChannels(c *gin.Context) {
 		})
 		return
 	}
+	omitChannelProxies(channels)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -139,6 +140,7 @@ func SearchChannels(c *gin.Context) {
 		})
 		return
 	}
+	omitChannelProxies(channels)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -218,7 +220,7 @@ func AddChannel(c *gin.Context) {
 		channel.Id, channel.UsedQuota, channel.Balance = 0, 0, 0
 		channel.MultiKeyInfo = model.MultiKeyInfo{}
 	}
-	if !validateChannelURL(c, channel.GetBaseURL()) {
+	if !validateChannelURL(c, channel.GetBaseURL()) || !validateProxyConfig(c, channel.Config) {
 		return
 	}
 
@@ -741,6 +743,9 @@ func UpdateChannel(c *gin.Context) {
 	}
 
 	// 只在本次请求提交了 config 时校验，避免历史数据影响状态切换等局部更新。
+	if _, exists := rawBody["config"]; exists && !validateProxyConfig(c, channel.Config) {
+		return
+	}
 	if _, exists := rawBody["config"]; exists && model.HasInvalidBillingTag(&channel) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -789,6 +794,11 @@ func UpdateChannel(c *gin.Context) {
 		})
 		return
 	}
+	// 本节点立即采用新出口，避免启用代理后仍按旧缓存直连。
+	if channel.GetProxy() != existingChannel.GetProxy() {
+		upstreamRefreshCache()
+	}
+	omitChannelProxies([]*model.Channel{&channel})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1777,6 +1787,7 @@ func getAuthHeader(channelType int, key string) http.Header {
 func FetchModels(c *gin.Context) {
 	var req struct {
 		BaseURL string `json:"base_url"`
+		Proxy   string `json:"proxy"`
 		Type    int    `json:"type"`
 		Key     string `json:"key"`
 	}
@@ -1805,10 +1816,10 @@ func FetchModels(c *gin.Context) {
 		key = strings.TrimSpace(key)
 	}
 
-	if !validateChannelURL(c, req.BaseURL) {
+	if !validateChannelURL(c, req.BaseURL) || !validateChannelProxy(c, req.Proxy) {
 		return
 	}
-	models, err := fetchUpstreamModelList(req.Type, req.BaseURL, key)
+	models, err := fetchUpstreamModelList(req.Type, req.BaseURL, key, req.Proxy)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -1844,37 +1855,22 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	// 获取可用的密钥：始终解析 Key，兼容单 Key、多 Key 及旧式换行分隔格式
-	key := channel.Key
-	if keys := channel.ParseKeys(); len(keys) > 0 {
-		selected := ""
-		for i, k := range keys {
-			if channel.GetKeyStatus(i) == common.ChannelStatusEnabled {
-				selected = k
-				break
-			}
+	// 编辑时允许预览未保存的代理（包括明确清空），仍由服务端选择可用密钥。
+	proxy := channel.GetProxy()
+	if c.Request.Method == http.MethodPost {
+		var preview struct {
+			Proxy *string `json:"proxy"`
 		}
-		if selected == "" {
-			selected = keys[0] // 所有 Key 均被禁用时回退到第一个
+		if err := c.ShouldBindJSON(&preview); err != nil || preview.Proxy == nil {
+			rejectChannelProxy(c)
+			return
 		}
-		key = selected
+		if !validateChannelProxy(c, *preview.Proxy) {
+			return
+		}
+		proxy = *preview.Proxy
 	}
-
-	key = strings.TrimSpace(key)
-	if key == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "Channel has no API keys.",
-		})
-		return
-	}
-
-	baseURL := ""
-	if channel.BaseURL != nil {
-		baseURL = *channel.BaseURL
-	}
-
-	models, err := fetchUpstreamModelList(channel.Type, baseURL, key)
+	models, err := fetchChannelUpstreamModelListWithProxy(channel, proxy)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -1900,13 +1896,13 @@ func (e *upstreamModelsStatusError) Error() string {
 }
 
 // fetchUpstreamModelList 供新建、编辑渠道及自动同步共用。
-func fetchUpstreamModelList(channelType int, baseURL, key string) ([]string, error) {
+func fetchUpstreamModelList(channelType int, baseURL, key, proxy string) ([]string, error) {
 	url := buildModelsURL(channelType, baseURL)
 	if err := outbound.ValidateURL(context.Background(), url); err != nil {
 		return nil, err
 	}
 	headers := getAuthHeader(channelType, key)
-	models, err := fetchModelsFromURL(url, headers)
+	models, err := fetchModelsFromURL(url, headers, proxy)
 	if channelType == common.ChannelTypeVercel && err == nil {
 		models = slices.DeleteFunc(models, func(name string) bool { return !vercel.IsMessagesModel(name) })
 	}
@@ -1914,13 +1910,13 @@ func fetchUpstreamModelList(channelType int, baseURL, key string) ([]string, err
 	if channelType == common.ChannelTypeGemini && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
 		// 部分中转平台仅提供 OpenAI 模型列表；保留自定义代理路径前缀。
 		fallbackURL := strings.TrimSuffix(url, "/v1beta/openai/models") + "/v1/models"
-		return fetchModelsFromURL(fallbackURL, headers)
+		return fetchModelsFromURL(fallbackURL, headers, proxy)
 	}
 	return models, err
 }
 
 // fetchModelsFromURL 从指定URL获取模型列表
-func fetchModelsFromURL(url string, headers http.Header) ([]string, error) {
+func fetchModelsFromURL(url string, headers http.Header, proxy string) ([]string, error) {
 	client := &http.Client{
 		Transport: outbound.Default,
 		Timeout:   30 * time.Second,
@@ -1938,7 +1934,7 @@ func fetchModelsFromURL(url string, headers http.Header) ([]string, error) {
 		}
 	}
 
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, proxy)
 	if err != nil {
 		return nil, errors.New("upstream model request failed")
 	}

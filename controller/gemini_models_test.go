@@ -31,7 +31,7 @@ func TestGeminiUpstreamModelsFallback(t *testing.T) {
 				fmt.Fprint(w, `{"data":[{"id":"models/gemini-test"},{"id":"gemini-test"}]}`)
 			}))
 			defer server.Close()
-			models, err := fetchUpstreamModelList(common.ChannelTypeGemini, server.URL+"/proxy/", "testkey")
+			models, err := fetchUpstreamModelList(common.ChannelTypeGemini, server.URL+"/proxy/", "testkey", "")
 			wantPaths := []string{"/proxy/v1beta/openai/models"}
 			if status == 404 {
 				wantPaths = append(wantPaths, "/proxy/v1/models")
@@ -58,7 +58,7 @@ func TestUpstreamModelsFallbackFailureAndOtherChannel(t *testing.T) {
 			calls++
 			w.WriteHeader(http.StatusNotFound)
 		}))
-		_, err := fetchUpstreamModelList(channelType, server.URL, "testkey")
+		_, err := fetchUpstreamModelList(channelType, server.URL, "testkey", "")
 		server.Close()
 		want := 1
 		if channelType == common.ChannelTypeGemini {
@@ -117,5 +117,44 @@ func TestGeminiModelFetchEntryPoints(t *testing.T) {
 	models, err := fetchChannelUpstreamModelList(&channel)
 	if err != nil || !reflect.DeepEqual(models, []string{"gemini-test"}) {
 		t.Fatalf("sync: %v %v", models, err)
+	}
+}
+
+func TestChannelProxyUpstreamSyncAndFallback(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
+	db := setupTestDB(t)
+	if err := db.AutoMigrate(&model.Channel{}); err != nil {
+		t.Fatal(err)
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("模型巡检绕过代理")
+	}))
+	defer origin.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != origin.Listener.Addr().String() || r.Header.Get("Authorization") != "Bearer live-key" {
+			t.Error("模型巡检未使用正确的渠道配置")
+		}
+		switch r.URL.Path {
+		case "/v1beta/openai/models":
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/models":
+			fmt.Fprint(w, `{"data":[{"id":"gemini-test"}]}`)
+		default:
+			t.Errorf("意外的请求路径 %s", r.URL.Path)
+		}
+	}))
+	defer proxy.Close()
+	channel := model.Channel{Type: common.ChannelTypeGemini, Key: "live-key", BaseURL: &origin.URL,
+		Config: fmt.Sprintf(`{"region":123,"proxy":%q}`, proxy.URL)}
+	if err := db.Create(&channel).Error; err != nil {
+		t.Fatal(err)
+	}
+	batch, err := queryUpstreamChannelBatch(0)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("模型巡检查询失败 %v", err)
+	}
+	got, err := fetchChannelUpstreamModelList(batch[0])
+	if err != nil || !reflect.DeepEqual(got, []string{"gemini-test"}) {
+		t.Fatalf("模型巡检返回 %v, %v", got, err)
 	}
 }

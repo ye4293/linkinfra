@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	relaycontroller "github.com/songquanpeng/one-api/relay/controller"
@@ -41,7 +42,7 @@ func testChannelViaSystemOne(ch *model.Channel, meta *util.RelayMeta, modelName 
 	client := *util.HTTPClient
 	client.Timeout = 60 * time.Second
 	start := time.Now()
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(&client, req, meta.Config.Proxy)
 	if err != nil {
 		return fmt.Errorf("TypeSafe channel test request failed"), nil
 	}

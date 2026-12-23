@@ -1,8 +1,10 @@
 package xunfei
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -15,7 +17,9 @@ import (
 	"github.com/songquanpeng/one-api/relay/channel/openai"
 	"github.com/songquanpeng/one-api/relay/constant"
 	"github.com/songquanpeng/one-api/relay/model"
+	"github.com/songquanpeng/one-api/relay/util"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -150,7 +154,7 @@ func buildXunfeiAuthUrl(hostUrl string, apiKey, apiSecret string) string {
 
 func StreamHandler(c *gin.Context, textRequest model.GeneralOpenAIRequest, appId string, apiSecret string, apiKey string) (*model.ErrorWithStatusCode, *model.Usage) {
 	domain, authUrl := getXunfeiAuthUrl(c, apiKey, apiSecret, textRequest.Model)
-	dataChan, stopChan, err := xunfeiMakeRequest(textRequest, domain, authUrl, appId)
+	dataChan, stopChan, err := xunfeiMakeRequest(textRequest, domain, authUrl, appId, util.ChannelProxy(c))
 	if err != nil {
 		return openai.ErrorWrapper(err, "xunfei_request_failed", http.StatusInternalServerError), nil
 	}
@@ -181,7 +185,7 @@ func StreamHandler(c *gin.Context, textRequest model.GeneralOpenAIRequest, appId
 
 func Handler(c *gin.Context, textRequest model.GeneralOpenAIRequest, appId string, apiSecret string, apiKey string) (*model.ErrorWithStatusCode, *model.Usage) {
 	domain, authUrl := getXunfeiAuthUrl(c, apiKey, apiSecret, textRequest.Model)
-	dataChan, stopChan, err := xunfeiMakeRequest(textRequest, domain, authUrl, appId)
+	dataChan, stopChan, err := xunfeiMakeRequest(textRequest, domain, authUrl, appId, util.ChannelProxy(c))
 	if err != nil {
 		return openai.ErrorWrapper(err, "xunfei_request_failed", http.StatusInternalServerError), nil
 	}
@@ -217,10 +221,34 @@ func Handler(c *gin.Context, textRequest model.GeneralOpenAIRequest, appId strin
 	return nil, &usage
 }
 
-func xunfeiMakeRequest(textRequest model.GeneralOpenAIRequest, domain, authUrl, appId string) (chan ChatResponse, chan bool, error) {
+func xunfeiMakeRequest(textRequest model.GeneralOpenAIRequest, domain, authUrl, appId, rawProxy string) (chan ChatResponse, chan bool, error) {
 	d := websocket.Dialer{
 		NetDialContext:   outbound.Dialer(5 * time.Second),
 		HandshakeTimeout: 5 * time.Second,
+	}
+	proxy, err := outbound.ParseProxy(rawProxy)
+	if err != nil {
+		return nil, nil, err
+	}
+	if proxy != nil {
+		// gorilla 的 HTTP 拨号器负责 CONNECT，HTTPS 代理需要先与代理建立 TLS。
+		if proxy.Scheme == "https" {
+			proxy.Scheme = "http"
+			dial := d.NetDialContext
+			d.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := dial(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				secure := tls.Client(conn, &tls.Config{ServerName: proxy.Hostname()})
+				if err := secure.HandshakeContext(ctx); err != nil {
+					conn.Close()
+					return nil, err
+				}
+				return secure, nil
+			}
+		}
+		d.Proxy = outbound.CheckedProxy(proxy)
 	}
 	conn, resp, err := d.Dial(authUrl, nil)
 	if err != nil || resp.StatusCode != 101 {

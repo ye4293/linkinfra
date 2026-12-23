@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 )
 
@@ -29,7 +30,7 @@ func RelayReplicateImage(c *gin.Context) {
 
 	// 发送请求
 	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := outbound.Do(client, req, channel.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch image"})
 		return

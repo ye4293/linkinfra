@@ -171,6 +171,7 @@ const (
 )
 
 type ChannelConfig struct {
+	Proxy             string `json:"proxy,omitempty"`
 	ProviderGroup     string `json:"provider_group,omitempty"`
 	Source            string `json:"source,omitempty"`
 	Provider          string `json:"provider,omitempty"`    // 上游 provider；重试限定为与首次渠道相同的 provider
@@ -194,6 +195,17 @@ type ChannelConfig struct {
 	SupportCountTokens bool `json:"support_count_tokens,omitempty"` // 是否支持 count_tokens 接口（默认 false）
 	// anthropic-beta header 过滤策略（仅 Anthropic 类型渠道代理到 Bedrock/Vertex 时使用）
 	BetaFilterMode BetaFilterMode `json:"beta_filter_mode,omitempty"`
+}
+
+// GetProxy 只读取出站代理，避免其他历史配置的类型影响代理选择。
+func (channel *Channel) GetProxy() string {
+	var cfg struct {
+		Proxy string `json:"proxy"`
+	}
+	if channel.Config != "" {
+		_ = json.Unmarshal([]byte(channel.Config), &cfg)
+	}
+	return strings.TrimSpace(cfg.Proxy)
 }
 
 func (channel *Channel) LoadConfig() (ChannelConfig, error) {

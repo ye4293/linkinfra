@@ -19,10 +19,12 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/middleware"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/monitor"
 	"github.com/songquanpeng/one-api/relay/channel"
+	awsutils "github.com/songquanpeng/one-api/relay/channel/aws/utils"
 	"github.com/songquanpeng/one-api/relay/channel/vercel"
 	relayconstant "github.com/songquanpeng/one-api/relay/constant"
 	controller "github.com/songquanpeng/one-api/relay/controller"
@@ -1070,7 +1072,7 @@ func RelayOcr(c *gin.Context) {
 
 	// Send the request
 	client := &http.Client{}
-	response, err := client.Do(request)
+	response, err := outbound.Do(client, request, channel.GetProxy())
 	if err != nil {
 		logger.Error(ctx, fmt.Sprintf("Failed to send request: %v", err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to send request to provider"})
@@ -1355,7 +1357,7 @@ func relayRecraftHelper(c *gin.Context) *model.ErrorWithStatusCode {
 	client := &http.Client{
 		Timeout: 120 * time.Second,
 	}
-	response, err := client.Do(request)
+	response, err := outbound.Do(client, request, channel.GetProxy())
 	if err != nil {
 		logger.Errorf(ctx, "[%s] Failed to send request: %v", requestID, err)
 		return &model.ErrorWithStatusCode{
@@ -3479,7 +3481,7 @@ func relayAnthropicCountTokens(c *gin.Context, selected *dbmodel.Channel, reques
 
 	// 发送请求
 	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(proxyReq)
+	resp, err := outbound.Do(client, proxyReq, selected.GetProxy())
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{
 			"type": "error",
@@ -3561,7 +3563,7 @@ func relayAwsCountTokens(c *gin.Context, channel *dbmodel.Channel, requestBody [
 	awsClient := bedrockruntime.New(bedrockruntime.Options{
 		Region:      region,
 		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
-	})
+	}, awsutils.WithChannelProxy(channel.GetProxy()))
 
 	// 3. 获取 AWS 模型 ID
 	awsModelId := getAwsModelIdForCountTokens(modelName)

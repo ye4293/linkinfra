@@ -165,6 +165,10 @@ func upstreamNormalizeChannelModelMapping(channel *model.Channel) map[string]str
 
 // fetchChannelUpstreamModelList 复用手动获取模型的兼容逻辑
 func fetchChannelUpstreamModelList(channel *model.Channel) ([]string, error) {
+	return fetchChannelUpstreamModelListWithProxy(channel, channel.GetProxy())
+}
+
+func fetchChannelUpstreamModelListWithProxy(channel *model.Channel, proxy string) ([]string, error) {
 	// 选取第一个可用 Key（兼容单 Key、多 Key 及旧式 \n 分隔格式）
 	key := channel.Key
 	if keys := channel.ParseKeys(); len(keys) > 0 {
@@ -186,7 +190,7 @@ func fetchChannelUpstreamModelList(channel *model.Channel) ([]string, error) {
 	}
 
 	baseURL := channel.GetBaseURL()
-	return fetchUpstreamModelList(channel.Type, baseURL, key)
+	return fetchUpstreamModelList(channel.Type, baseURL, key, proxy)
 }
 
 // ──────────────────────────────────────────
@@ -455,7 +459,7 @@ func upstreamRefreshCache() {
 func queryUpstreamChannelBatch(lastID int) ([]*model.Channel, error) {
 	var channels []*model.Channel
 	q := model.DB.
-		Select("id", "name", "type", "key", "status", "base_url", "models",
+		Select("id", "name", "type", "key", "status", "base_url", "models", "config",
 			"settings", "model_mapping", "multi_key_info", "header_override",
 			"group", "priority", "weight").
 		Where("status IN ?", []int{common.ChannelStatusEnabled, common.ChannelStatusAutoDisabled}).

@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/outbound"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	openaiAdaptor "github.com/songquanpeng/one-api/relay/channel/openai"
@@ -52,7 +53,7 @@ func (a *VideoAdaptor) DoCreate(ctx context.Context, meta *util.RelayMeta, body 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+meta.APIKey)
 	req.Header.Set("X-DashScope-Async", "enable")
-	return http.DefaultClient.Do(req)
+	return outbound.Do(http.DefaultClient, req, meta.Config.Proxy)
 }
 
 // DoQuery queries the task status
@@ -63,7 +64,7 @@ func (a *VideoAdaptor) DoQuery(ctx context.Context, meta *util.RelayMeta, taskID
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+meta.APIKey)
-	return http.DefaultClient.Do(req)
+	return outbound.Do(http.DefaultClient, req, meta.Config.Proxy)
 }
 
 // ParseCreateResponse parses the video creation task response body
@@ -157,7 +158,7 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 	httpReq.Header.Set("X-DashScope-Async", "enable")
 	relaychannel.ApplyHeadersOverride(httpReq, meta)
 
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := outbound.Do(http.DefaultClient, httpReq, meta.Config.Proxy)
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -199,7 +200,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 	taskId := videoTask.TaskId
 	url := fmt.Sprintf("%s/api/v1/tasks/%s", *ch.BaseURL, taskId)
 
-	_, body, err := relaychannel.SendVideoResultQuery(url, relaychannel.BearerAuthHeaders(ch.Key))
+	_, body, err := relaychannel.SendVideoResultQuery(url, relaychannel.BearerAuthHeaders(ch.Key), ch.GetProxy())
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}

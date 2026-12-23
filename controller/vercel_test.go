@@ -27,7 +27,7 @@ func TestVercelRegistrationAndModelDiscovery(t *testing.T) {
 		_, _ = io.WriteString(w, `{"data":[{"id":"anthropic/claude-sonnet-4.6"},{"id":"anthropic/claude-opus-5.5-fast"},{"id":"anthropic/claude-opus-5.5-batch"},{"id":"openai/gpt-5.5"}]}`)
 	}))
 	defer upstream.Close()
-	models, err := fetchUpstreamModelList(common.ChannelTypeVercel, upstream.URL+"/proxy/v1/", "gateway-key")
+	models, err := fetchUpstreamModelList(common.ChannelTypeVercel, upstream.URL+"/proxy/v1/", "gateway-key", "")
 	require.NoError(t, err)
 	require.Equal(t, []string{"anthropic/claude-sonnet-4.6", "anthropic/claude-opus-5.5-fast"}, models)
 }

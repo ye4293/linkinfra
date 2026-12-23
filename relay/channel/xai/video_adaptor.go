@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	relaychannel "github.com/songquanpeng/one-api/relay/channel"
 	openaiAdaptor "github.com/songquanpeng/one-api/relay/channel/openai"
@@ -163,7 +164,7 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 		// edits: 输出费 = outputPrice × 输入视频时长, 输入费 = $0.01 × 输入视频时长
 		// 如果解析失败 videoDuration=0, 用预扣费兜底
 		if videoDuration > 0 {
-			total := videoDuration*(outputPrice+0.01)
+			total := videoDuration * (outputPrice + 0.01)
 			quota = int64(total * config.QuotaPerUnit)
 		} else {
 			// 解析失败，使用预扣费默认值 $0.20
@@ -191,7 +192,7 @@ func (a *VideoAdaptor) HandleVideoRequest(c *gin.Context, req *model.VideoReques
 	httpReq.Header.Set("Authorization", "Bearer "+meta.APIKey)
 
 	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(httpReq)
+	resp, err := outbound.Do(client, httpReq, meta.Config.Proxy)
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}
@@ -293,7 +294,7 @@ func (a *VideoAdaptor) HandleVideoResult(c *gin.Context, videoTask *dbmodel.Vide
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := outbound.Do(http.DefaultClient, httpReq, ch.GetProxy())
 	if err != nil {
 		return nil, openaiAdaptor.ErrorWrapper(err, "request_error", http.StatusInternalServerError)
 	}

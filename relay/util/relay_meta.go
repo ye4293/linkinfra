@@ -19,7 +19,7 @@ type RelayMeta struct {
 	UserId       int
 	Group        string
 	ModelMapping map[string]string
-	// BaseURL is the proxy url set in the channel config
+	// BaseURL 是上游 API 地址，出站代理单独由 Config.Proxy 指定。
 	BaseURL  string
 	APIKey   string
 	APIType  int
@@ -57,6 +57,13 @@ type RelayMeta struct {
 	// 命中用户折扣的计费标签。
 	// 渠道自己的标签在 Config.BillingTag（未规范化的原值，用户没配该标签折扣时也有值），两者不要混用。
 	MatchedBillingTag string
+}
+
+// ChannelProxy 供未构造 RelayMeta 的独立转发入口读取当前渠道配置。
+func ChannelProxy(c *gin.Context) string {
+	value, _ := c.Get("Config")
+	cfg, _ := value.(model.ChannelConfig)
+	return cfg.Proxy
 }
 
 // SetFirstResponseTime 设置首字响应时间（只设置一次）

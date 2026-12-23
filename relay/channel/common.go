@@ -14,6 +14,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/relay/constant"
 	"github.com/songquanpeng/one-api/relay/util"
 )
@@ -108,7 +109,11 @@ func DoRequest(c *gin.Context, req *http.Request, meta *util.RelayMeta) (*http.R
 		}()
 	}
 
-	resp, err := util.HTTPClient.Do(req)
+	var proxy string
+	if meta != nil {
+		proxy = meta.Config.Proxy
+	}
+	resp, err := outbound.Do(util.HTTPClient, req, proxy)
 	if err != nil {
 		return nil, err
 	}

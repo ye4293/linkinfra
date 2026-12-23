@@ -20,7 +20,7 @@ import (
 )
 
 // SendJSONVideoRequest 发送 JSON POST 请求并返回原始响应体
-func SendJSONVideoRequest(url string, body any, headers map[string]string) (*http.Response, []byte, error) {
+func SendJSONVideoRequest(url string, body any, headers map[string]string, proxy string) (*http.Response, []byte, error) {
 	jsonData, err := json.Marshal(body)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal request body: %w", err)
@@ -35,7 +35,7 @@ func SendJSONVideoRequest(url string, body any, headers map[string]string) (*htt
 		req.Header.Set(k, v)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := outbound.Do(http.DefaultClient, req, proxy)
 	if err != nil {
 		return nil, nil, fmt.Errorf("do request: %w", err)
 	}
@@ -49,7 +49,7 @@ func SendJSONVideoRequest(url string, body any, headers map[string]string) (*htt
 }
 
 // SendVideoResultQuery 发送 GET 请求用于结果轮询，返回原始响应体
-func SendVideoResultQuery(url string, headers map[string]string) (*http.Response, []byte, error) {
+func SendVideoResultQuery(url string, headers map[string]string, proxy string) (*http.Response, []byte, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create request: %w", err)
@@ -58,7 +58,7 @@ func SendVideoResultQuery(url string, headers map[string]string) (*http.Response
 		req.Header.Set(k, v)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := outbound.Do(http.DefaultClient, req, proxy)
 	if err != nil {
 		return nil, nil, fmt.Errorf("do request: %w", err)
 	}

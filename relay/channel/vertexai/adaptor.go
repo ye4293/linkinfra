@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/relay/channel/anthropic"
 	"github.com/songquanpeng/one-api/relay/channel/gemini"
 	"github.com/songquanpeng/one-api/relay/channel/openai"
@@ -351,7 +352,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, meta *util.RelayMeta, requestBody io
 	}
 
 	// 使用标准 HTTPClient 执行请求，超时由 RELAY_TIMEOUT 环境变量控制
-	return util.HTTPClient.Do(req)
+	return outbound.Do(util.HTTPClient, req, meta.Config.Proxy)
 }
 
 // DoResponse implements channel.Adaptor.
