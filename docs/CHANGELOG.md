@@ -8,6 +8,11 @@
 
 ## 2026-12-23
 
+### release v0.1.64 关闭 rains3 存储调用
+
+- 分支 `main`，类型 release。涉及 `VERSION`。
+- 发布 `ee5dc346`：存储配置为空时上传/删除快速失败或降级，不再请求已弃用端点。
+
 ### fix(storage): 关闭已弃用 rains3 S3 存储调用
 
 - 分支 `main`，类型 fix。
