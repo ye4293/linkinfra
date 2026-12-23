@@ -14,6 +14,7 @@ import (
 )
 
 func withR2Config(t *testing.T, accessKey, secretKey, bucket, endpoint, publicURL string) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	t.Helper()
 	oldA, oldS, oldB, oldE, oldP := commonConfig.CfFileAccessKey, commonConfig.CfFileSecretKey,
 		commonConfig.CfBucketFileName, commonConfig.CfFileEndpoint, commonConfig.CfFilePublicUrl

@@ -15,7 +15,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
-	"github.com/songquanpeng/one-api/common/safehttp"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/channel/baidu"
 	"github.com/songquanpeng/one-api/relay/channel/vercel"
@@ -168,19 +168,12 @@ func GetChannel(c *gin.Context) {
 	})
 }
 
-// validateChannelBaseURL 检查渠道的 base_url：只能是 http / https，不能指向云元数据，默认也不能指向
-// 内网（自建在内网的上游设置 ALLOW_PRIVATE_UPSTREAM=true）。返回给前端的错误信息，合法时为空。
-//
-// one-api 在 2026-12-20 被入侵后，攻击者就是用 root 账号建了 base_url 指向 169.254.169.254 和内网地址
-// 的渠道，再通过渠道测试和模型拉取探测内网。域名在这里不解析，连接时由 safehttp 的拨号器检查。
-func validateChannelBaseURL(baseURL *string) string {
-	if baseURL == nil || strings.TrimSpace(*baseURL) == "" {
-		return ""
+func validateChannelURL(ctx *gin.Context, raw string) bool {
+	if raw != "" && outbound.ValidateURL(ctx.Request.Context(), raw) != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid base URL or destination not permitted."})
+		return false
 	}
-	if err := safehttp.ValidateUpstreamURL(*baseURL); err != nil {
-		return "Invalid base URL: " + err.Error() + ". Set ALLOW_PRIVATE_UPSTREAM=true to use an upstream on a private network."
-	}
-	return ""
+	return true
 }
 
 func AddChannel(c *gin.Context) {
@@ -201,8 +194,7 @@ func AddChannel(c *gin.Context) {
 	}
 
 	channel := requestData.Channel
-	if msg := validateChannelBaseURL(channel.BaseURL); msg != "" {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": msg})
+	if !validateChannelURL(c, channel.GetBaseURL()) {
 		return
 	}
 
@@ -676,13 +668,6 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	if _, submitted := rawBody["base_url"]; submitted {
-		if msg := validateChannelBaseURL(requestData.Channel.BaseURL); msg != "" {
-			c.JSON(http.StatusOK, gin.H{"success": false, "message": msg})
-			return
-		}
-	}
-
 	// 获取现有渠道信息
 	existingChannel, err := model.GetChannelById(requestData.Channel.Id, true)
 	if err != nil {
@@ -698,6 +683,9 @@ func UpdateChannel(c *gin.Context) {
 
 	// 智能更新字段
 	updateChannelFields(&channel, &requestData.Channel, rawBody)
+	if channel.GetBaseURL() != existingChannel.GetBaseURL() && !validateChannelURL(c, channel.GetBaseURL()) {
+		return
+	}
 
 	// 验证 HeaderOverride 字段的 JSON 格式
 	if channel.HeaderOverride != nil && *channel.HeaderOverride != "" {
@@ -1764,15 +1752,14 @@ func FetchModels(c *gin.Context) {
 		key = strings.TrimSpace(key)
 	}
 
-	if msg := validateChannelBaseURL(&req.BaseURL); msg != "" {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": msg})
+	if !validateChannelURL(c, req.BaseURL) {
 		return
 	}
 	models, err := fetchUpstreamModelList(req.Type, req.BaseURL, key)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
-			"message": "Failed to fetch models: " + err.Error(),
+			"message": "Unable to fetch upstream models.",
 		})
 		return
 	}
@@ -1838,7 +1825,7 @@ func FetchUpstreamModels(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
-			"message": "Failed to fetch models: " + err.Error(),
+			"message": "Unable to fetch upstream models.",
 		})
 		return
 	}
@@ -1862,6 +1849,9 @@ func (e *upstreamModelsStatusError) Error() string {
 // fetchUpstreamModelList 供新建、编辑渠道及自动同步共用。
 func fetchUpstreamModelList(channelType int, baseURL, key string) ([]string, error) {
 	url := buildModelsURL(channelType, baseURL)
+	if err := outbound.ValidateURL(context.Background(), url); err != nil {
+		return nil, err
+	}
 	headers := getAuthHeader(channelType, key)
 	models, err := fetchModelsFromURL(url, headers)
 	if channelType == common.ChannelTypeVercel && err == nil {
@@ -1879,7 +1869,8 @@ func fetchUpstreamModelList(channelType int, baseURL, key string) ([]string, err
 // fetchModelsFromURL 从指定URL获取模型列表
 func fetchModelsFromURL(url string, headers http.Header) ([]string, error) {
 	client := &http.Client{
-		Timeout: 30 * time.Second,
+		Transport: outbound.Default,
+		Timeout:   30 * time.Second,
 	}
 
 	req, err := http.NewRequest("GET", url, nil)
@@ -1896,7 +1887,7 @@ func fetchModelsFromURL(url string, headers http.Header) ([]string, error) {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, errors.New("upstream model request failed")
 	}
 	defer resp.Body.Close()
 

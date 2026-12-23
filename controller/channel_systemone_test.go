@@ -15,6 +15,7 @@ import (
 )
 
 func TestChannelSystemOneUsesNativeEndpointAndMapping(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/v1/systemone", r.URL.Path)
 		assert.Equal(t, "Bearer upstream-key", r.Header.Get("Authorization"))
@@ -38,6 +39,7 @@ func TestChannelSystemOneUsesNativeEndpointAndMapping(t *testing.T) {
 }
 
 func TestChannelSystemOnePreservesValidationError(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(422)
 		_, _ = io.WriteString(w, `{"detail":"invalid question criteria"}`)
@@ -54,6 +56,7 @@ func TestChannelSystemOnePreservesValidationError(t *testing.T) {
 }
 
 func TestChannelSystemOneRejectsNullAnswer(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"model":"jev-1.13.0","answers":{"greeting":null},"usage":{"input_tokens":278,"output_tokens":20}}`)
 	}))

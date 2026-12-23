@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -26,8 +27,14 @@ func CreateRootAccountIfNeed() error {
 	var user User
 	//if user.Status != util.UserStatusEnabled {
 	if err := DB.First(&user).Error; err != nil {
-		logger.SysLog("no user exists, creating a root user for you: username is root, password is 12345678")
-		hashedPassword, err := common.Password2Hash("12345678")
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		password := os.Getenv("INITIAL_ROOT_PASSWORD")
+		if common.Validate.Var(password, "min=14,max=20") != nil {
+			return errors.New("empty database: set INITIAL_ROOT_PASSWORD to a unique 14-20 character password")
+		}
+		hashedPassword, err := common.Password2Hash(password)
 		if err != nil {
 			return err
 		}
@@ -40,7 +47,9 @@ func CreateRootAccountIfNeed() error {
 			AccessToken: helper.GetUUID(),
 			Quota:       500000000000000,
 		}
-		DB.Create(&rootUser)
+		if err := DB.Create(&rootUser).Error; err != nil {
+			return err
+		}
 		if config.InitialRootToken != "" {
 			logger.SysLog("creating initial root token as requested")
 			token := Token{
@@ -138,7 +147,7 @@ func InitDB(envName string) (db *gorm.DB, err error) {
 		if err != nil {
 			return nil, err
 		}
-		err = db.AutoMigrate(&PersonalAccessToken{})
+		err = db.AutoMigrate(&PersonalAccessToken{}, &AccountSecurity{}, &MFAKeyIdentity{})
 		if err != nil {
 			return nil, err
 		}

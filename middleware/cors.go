@@ -92,23 +92,8 @@ func isCredentialedPath(path string) bool {
 
 // credentialedCORS 是 /api/* 用的、带 cookie 的严格版本。
 //
-// ALLOWED_ORIGINS 未配置时退回旧的宽松行为并大声告警，**不** fail closed：
-// 这里一旦配错，整个管理后台会立刻不可用，那比维持现状（一个既有问题）更糟。
-// 与 OAUTH_LOGIN_SECRET 的取舍不同 —— 那个 fail closed 只影响 OAuth 登录
-// 一个入口，且它防的是仅凭公开信息就能完成的账号接管。
-func credentialedCORS() gin.HandlerFunc {
-	if len(allowedOrigins) == 0 {
-		logger.SysError("ALLOWED_ORIGINS is not set: /api/* accepts credentialed requests from ANY origin. " +
-			"Any website can read a logged-in user's keys, quota and logs. " +
-			"Set ALLOWED_ORIGINS to your frontend origin(s), comma separated.")
-		return cors.New(cors.Options{
-			AllowOriginFunc:  func(origin string) bool { return true },
-			AllowCredentials: true,
-			AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-			AllowedHeaders:   []string{"*"},
-		})
-	}
 
+func credentialedCORS() gin.HandlerFunc {
 	logger.SysLog("CORS for /api/* restricted to: " + strings.Join(allowedOrigins, ", "))
 	return cors.New(cors.Options{
 		AllowOriginFunc:  isOriginAllowed,

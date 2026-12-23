@@ -27,8 +27,7 @@ import (
 
 // 默认模拟上游；显式提供环境变量时验证真实 TypeSafe，全程使用隔离业务库。
 func TestSystemOneChannelLifecycle(t *testing.T) {
-	// 测试上游是本机的 httptest 服务器，相当于自建在内网的上游。
-	t.Setenv("ALLOW_PRIVATE_UPSTREAM", "true")
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	runSystemOneChannelLifecycle(t, false)
 }
 func TestSystemOneChannelLifecycleLive(t *testing.T) {
@@ -93,6 +92,7 @@ func runSystemOneChannelLifecycle(t *testing.T, live bool) {
 	util.HTTPClient = &http.Client{Timeout: 60 * time.Second}
 	r := gin.New()
 	r.Use(sessions.Sessions("e2e", cookie.NewStore([]byte("test-session-secret-only"))))
+	r.Use(verifiedTestIdentity(t))
 	SetApiRouter(r)
 	SetRelayRouter(r)
 	gateway := httptest.NewServer(r)

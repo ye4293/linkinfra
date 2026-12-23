@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -9,7 +10,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/common/safehttp"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,12 @@ import (
 
 func validateOptionUpdate(option model.Option) string {
 	switch option.Key {
+	case "CfFileEndpoint", "CfImageEndpoint":
+		for _, raw := range strings.Split(option.Value, "\n") {
+			if address := strings.TrimSpace(raw); address != "" && outbound.ValidateURL(context.Background(), address) != nil {
+				return "Invalid or disallowed outbound address."
+			}
+		}
 	case common.ModelDiscountOption:
 		if _, err := common.ParseModelDiscounts(option.Value); err != nil {
 			return err.Error()
@@ -30,7 +37,7 @@ func validateOptionUpdate(option model.Option) string {
 			if raw = strings.TrimSpace(raw); raw == "" {
 				continue
 			}
-			if err := safehttp.ValidateUpstreamURL(raw); err != nil {
+			if err := outbound.ValidateURL(context.Background(), raw); err != nil {
 				return "Invalid webhook URL: " + err.Error()
 			}
 		}
@@ -58,7 +65,7 @@ func validateOptionUpdate(option model.Option) string {
 			return "Cannot enable email domain restriction. Please fill in the allowed email domains first."
 		}
 	case "TurnstileCheckEnabled":
-		if option.Value == "true" && config.TurnstileSiteKey == "" {
+		if option.Value == "true" && (config.TurnstileSiteKey == "" || config.TurnstileSecretKey == "") {
 			return "Cannot enable Turnstile verification. Please fill in the Turnstile configuration first."
 		}
 	case "CryptPaymentEnabled":
@@ -89,7 +96,9 @@ func GetOptions(c *gin.Context) {
 	var options []*model.Option
 	config.OptionMapRWMutex.Lock()
 	for k, v := range config.OptionMap {
-		if strings.HasSuffix(k, "Token") || strings.HasSuffix(k, "Secret") || strings.HasSuffix(k, "ApiKey") {
+		if strings.HasSuffix(k, "Token") || strings.HasSuffix(k, "Secret") ||
+			(strings.HasSuffix(k, "Key") && k != "TurnstileSiteKey" && k != "StripePublicKey") ||
+			k == "FeishuWebhookUrls" || strings.HasSuffix(k, "Password") {
 			continue
 		}
 		options = append(options, &model.Option{

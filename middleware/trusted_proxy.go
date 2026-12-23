@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
 )
 
@@ -49,12 +50,8 @@ func trustedProxySettings(proxiesEnv, platformEnv string) (proxies []string, pla
 	case "none":
 		return nil, platform, nil
 	}
-	for _, item := range strings.Split(raw, ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			proxies = append(proxies, item)
-		}
-	}
-	return proxies, platform, nil
+	proxies, err = config.TrustedProxies(raw)
+	return proxies, platform, err
 }
 
 // ConfigureClientIP 按环境变量设置 server 从哪里取客户端 IP。配置有误时返回错误，调用方应拒绝启动：

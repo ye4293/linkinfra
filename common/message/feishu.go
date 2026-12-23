@@ -9,10 +9,11 @@ import (
 	"time"
 
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 )
 
 // 复用 HTTP 客户端以提高性能
-var feishuClient = &http.Client{Timeout: 10 * time.Second}
+var feishuClient = &http.Client{Timeout: 10 * time.Second, Transport: outbound.Default}
 
 // SendFeishuNotification 发送飞书通知
 // 支持多个 Webhook URL，用换行符分隔
@@ -157,7 +158,7 @@ func sendToFeishuWebhooks(feishuMsg map[string]interface{}) error {
 func sendSingleFeishuRequest(webhookUrl string, jsonData []byte) error {
 	resp, err := feishuClient.Post(webhookUrl, "application/json", bytes.NewBuffer(jsonData))
 	if err != nil {
-		return fmt.Errorf("send failed: %s", err.Error())
+		return fmt.Errorf("webhook delivery failed")
 	}
 	defer resp.Body.Close()
 

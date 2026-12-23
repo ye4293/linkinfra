@@ -95,6 +95,10 @@ func CriticalRateLimit() func(c *gin.Context) {
 	return rateLimitFactory(config.CriticalRateLimitNum, config.CriticalRateLimitDuration, "CT")
 }
 
+func OAuthConfigRateLimit() func(c *gin.Context) {
+	return rateLimitFactory(120, 60, "OC")
+}
+
 func DownloadRateLimit() func(c *gin.Context) {
 	return rateLimitFactory(config.DownloadRateLimitNum, config.DownloadRateLimitDuration, "DW")
 }

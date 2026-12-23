@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/gin-gonic/gin"
 	commonConfig "github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 )
 
@@ -72,6 +73,7 @@ func UploadToR2WithURL(ctx context.Context, imageData []byte, bucketName, object
 
 	// 加载配置
 	cfg, err := config.LoadDefaultConfig(ctx,
+		config.WithHTTPClient(outbound.Client),
 		config.WithRegion("us-east-1"),
 		config.WithCredentialsProvider(aws.NewCredentialsCache(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
 			return aws.Credentials{
@@ -112,6 +114,7 @@ func UploadToR2WithURL(ctx context.Context, imageData []byte, bucketName, object
 
 func DeleteFileR2(ctx context.Context, filename string) error {
 	cfg, err := config.LoadDefaultConfig(ctx,
+		config.WithHTTPClient(outbound.Client),
 		config.WithRegion("us-east-1"),
 		config.WithCredentialsProvider(aws.NewCredentialsCache(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
 			return aws.Credentials{
@@ -154,6 +157,7 @@ func UploadFileR2WithUrl(ctx context.Context, file multipart.File, filename, con
 	}
 
 	cfg, err := config.LoadDefaultConfig(ctx,
+		config.WithHTTPClient(outbound.Client),
 		config.WithRegion("us-east-1"),
 		config.WithCredentialsProvider(aws.NewCredentialsCache(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
 			return aws.Credentials{
@@ -379,6 +383,7 @@ func UploadVideoBase64ToR2(base64Data string, userId int, videoFormat string) (s
 
 	// 加载AWS配置
 	cfg, err := config.LoadDefaultConfig(ctx,
+		config.WithHTTPClient(outbound.Client),
 		config.WithRegion("us-east-1"),
 		config.WithCredentialsProvider(aws.NewCredentialsCache(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
 			return aws.Credentials{

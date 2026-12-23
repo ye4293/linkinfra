@@ -6,6 +6,20 @@
 
 ---
 
+## 2026-12-23
+
+### release v0.1.62 控制台强制 MFA 与账号安全
+
+- 分支 `main`，类型 release。涉及 `VERSION`、`common/config`、`common/outbound`、`controller`、`middleware`、`model`、`relay`、`router`、`service` 和部署文档。
+- 新增验证器绑定、换机、备用码和敏感操作五分钟授权。改密校验当前密码并使旧会话失效，找回密码需同时验证邮件码和动态码。保留用户行为审计并记录 MFA 操作。私有上游改用逐个 IP 放行。
+- 升级时同步发布 `linkinfra-web`。多节点沿用同一份 MFA 加密密钥，具体步骤见[部署手册](LinkInfra-前后端部署与环境变量.md)和[加固计划](plans/2026-12-22-security-hardening-mfa.md)。
+
+### feat(auth) 支持通过环境变量分发 MFA 加密密钥
+
+- 分支 `main`，类型 feat。
+- 涉及 `model/mfa_key.go`、`model/mfa_key_test.go`、`.env.example` 和 `docs/security-hardening-rollout.md`。
+- 多个后端实例可通过 `MFA_ENCRYPTION_KEY` 使用同一密钥。未设置时保留文件模式，显式配置错误时拒绝启动。已有绑定可沿用原密钥迁移。[实现计划](plans/2026-12-23-mfa-encryption-key.md)
+
 ## 2026-12-22
 
 ### release v0.1.61 安全加固与审计日志

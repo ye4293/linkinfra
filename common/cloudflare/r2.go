@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	commonConfig "github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 )
 
 // r2Config 是 R2 配置的一次性快照。
@@ -163,6 +164,7 @@ func getS3Client(ctx context.Context, cfg r2Config) (*s3.Client, error) {
 	// 并等到超时），持锁构造会让一次慢构造把所有并发上传全堵在锁上。
 	// 代价是配置变更的瞬间可能有多个 goroutine 各构造一次，客户端无状态，重复构造无害。
 	awsCfg, err := config.LoadDefaultConfig(ctx,
+		config.WithHTTPClient(outbound.Client),
 		config.WithRegion("auto"),
 		config.WithCredentialsProvider(aws.NewCredentialsCache(aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 			return aws.Credentials{

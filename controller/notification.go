@@ -10,7 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/message"
-	"github.com/songquanpeng/one-api/common/safehttp"
+	"github.com/songquanpeng/one-api/common/outbound"
 )
 
 // TestEmail 测试 Resend 邮件发送
@@ -135,18 +135,18 @@ func TestFeishuWebhook(c *gin.Context) {
 	}
 
 	// 向所有 Webhook URL 发送测试消息
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: outbound.Default}
 	successCount := 0
 	var lastError string
 
 	for _, webhookUrl := range request.WebhookUrls {
-		if err := safehttp.ValidateUpstreamURL(webhookUrl); err != nil {
+		if err := outbound.ValidateURL(c.Request.Context(), webhookUrl); err != nil {
 			lastError = "Invalid webhook URL: " + err.Error()
 			continue
 		}
 		resp, err := client.Post(webhookUrl, "application/json", bytes.NewBuffer(jsonData))
 		if err != nil {
-			lastError = fmt.Sprintf("Send failed: %s", err.Error())
+			lastError = "Webhook delivery failed."
 			continue
 		}
 
@@ -165,7 +165,7 @@ func TestFeishuWebhook(c *gin.Context) {
 		} else if feishuResp.Code == 0 {
 			successCount++
 		} else {
-			lastError = fmt.Sprintf("Feishu returned an error: %s", feishuResp.Msg)
+			lastError = "Webhook service rejected the request."
 		}
 		resp.Body.Close()
 	}

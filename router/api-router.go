@@ -11,7 +11,7 @@ import (
 func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
-	apiRouter.Use(middleware.GlobalAPIRateLimit())
+	apiRouter.Use(middleware.SecurityAudit(), middleware.GlobalAPIRateLimit())
 	// 写操作和有副作用的 GET 记审计（user_audit_logs）。挂在整个 /api 上，新接口自动留痕。
 	apiRouter.Use(middleware.BehaviorAudit())
 	apiRouter.Use(middleware.NormalizePagination())
@@ -36,10 +36,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/model-plaza/metrics/timeseries", controller.GetModelMetricsTimeSeries)
 		apiRouter.POST("/stripe/webhook", middleware.GlobalWebRateLimit(), controller.StripeWebhook)
 		apiRouter.GET("/verification", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendEmailVerification)
-		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendPasswordResetEmail)
+		apiRouter.POST("/reset_password", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendPasswordResetEmail)
 		apiRouter.POST("/user/reset", middleware.CriticalRateLimit(), controller.ResetPassword)
-		apiRouter.GET("/user/reset/confirm", middleware.CriticalRateLimit(), controller.ResetPasswordConfirmPage)
-		apiRouter.POST("/user/reset/confirm", middleware.CriticalRateLimit(), controller.ResetPasswordConfirm)
 		// OAuth 只保留前端（next-auth）直传的这两条：next-auth 自己完成与
 		// GitHub / Google 的跳转与 code 交换，后端只接收已认证的用户信息。
 		// 老的重定向流程（/oauth/state、/oauth/{provider}、
@@ -48,7 +46,7 @@ func SetApiRouter(router *gin.Engine) {
 		// 并存会让同一个 GitHub 账号在两条路径下被认成两个人。
 		apiRouter.POST("/github/login", middleware.CriticalRateLimit(), controller.GitHubLogin)
 		apiRouter.POST("/google/login", middleware.CriticalRateLimit(), controller.GoogleLogin)
-		apiRouter.POST("/oauth/provider-config", middleware.CriticalRateLimit(), controller.GetOAuthProviderConfig)
+		apiRouter.POST("/oauth/provider-config", middleware.OAuthConfigRateLimit(), controller.GetOAuthProviderConfig)
 		apiRouter.GET("/oauth/email/bind", middleware.CriticalRateLimit(), middleware.UserAuth(), middleware.RequirePrimaryCredential, controller.EmailBind)
 
 		userRoute := apiRouter.Group("/user")
@@ -63,6 +61,11 @@ func SetApiRouter(router *gin.Engine) {
 				// mainOnly 挡住子用户：子用户的余额只来自主用户的划拨，不能自己充值、用兑换码、
 				// 参与邀请，也不能注销自己（要由主用户删除，余额才能回到主用户）。
 				mainOnly := middleware.MainAccountOnly()
+				selfRoute.GET("/mfa/status", controller.MFAStatus)
+				selfRoute.POST("/mfa/setup", controller.SetupMFA)
+				selfRoute.POST("/mfa/verify", controller.VerifyMFA)
+				selfRoute.POST("/mfa/recovery-codes", controller.RotateMFARecoveryCodes)
+				selfRoute.POST("/mfa/logout-all", controller.LogoutEverywhere)
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.GET("/models", controller.ListAvailableModels)
 				selfRoute.PUT("/self", controller.UpdateSelf)

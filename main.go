@@ -8,7 +8,6 @@ import (
 	"os"
 	"runtime"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gin-contrib/sessions"
@@ -17,7 +16,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
-	"github.com/songquanpeng/one-api/common/safehttp"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/controller"
 	"github.com/songquanpeng/one-api/middleware"
 	"github.com/songquanpeng/one-api/model"
@@ -83,7 +82,13 @@ func setupMonitoringEndpoints(server *gin.Engine) {
 }
 
 func main() {
+	http.DefaultTransport = outbound.Default
 	logger.SetupLogger()
+	if !*common.PreviewLevels {
+		if err := config.ValidateSecurity(); err != nil {
+			logger.FatalLog(err)
+		}
+	}
 	logger.SysLog(fmt.Sprintf("One API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
 		gin.SetMode(gin.ReleaseMode)
@@ -105,6 +110,11 @@ func main() {
 		}
 	} else {
 		model.LOG_DB = model.DB
+	}
+	if !*common.PreviewLevels {
+		if err := model.InitializeMFA(".linkinfra"); err != nil {
+			logger.FatalLog("MFA initialization failed: " + err.Error())
+		}
 	}
 	err = model.CreateRootAccountIfNeed()
 	if err != nil {
@@ -230,14 +240,13 @@ func main() {
 
 	// Initialize HTTP server
 	server := gin.New()
-	// 没有指定 Transport 的出站请求（http.Get、http.DefaultClient 等）也检查目标地址。
-	if !safehttp.GuardDefaultTransport() {
-		logger.SysError("outbound address checks are not applied to the default HTTP transport because HTTP(S)_PROXY is set")
-	}
 	if err := middleware.ConfigureClientIP(server); err != nil {
-		logger.FatalLog("failed to configure client IP: " + err.Error())
+		logger.FatalLog(err)
 	}
-	server.Use(gin.Recovery())
+	server.Use(gin.CustomRecoveryWithWriter(nil, func(ctx *gin.Context, _ any) {
+		logger.SysError("request failed unexpectedly on " + ctx.Request.Method + " " + ctx.FullPath())
+		ctx.AbortWithStatus(http.StatusInternalServerError)
+	}))
 	// This will cause SSE not to work!!!
 	//server.Use(gzip.Gzip(gzip.DefaultCompression))
 	server.Use(middleware.RequestId())
@@ -245,14 +254,7 @@ func main() {
 	middleware.SetUpLogger(server)
 	// Initialize session store
 	store := cookie.NewStore([]byte(config.SessionSecret))
-	// 会话 cookie：脚本读不到（HttpOnly），跨站请求不带（SameSite=Lax），https 部署时只走加密连接。
-	store.Options(sessions.Options{
-		Path:     "/",
-		MaxAge:   30 * 24 * 3600,
-		HttpOnly: true,
-		Secure:   strings.HasPrefix(strings.ToLower(config.ServerAddress), "https://"),
-		SameSite: http.SameSiteLaxMode,
-	})
+	store.Options(sessions.Options{Path: "/", MaxAge: 12 * 60 * 60, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	server.Use(sessions.Sessions("session", store))
 
 	router.SetRouter(server, buildFS)

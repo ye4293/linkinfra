@@ -111,7 +111,6 @@ func BehaviorAudit() gin.HandlerFunc {
 // auditedGETs 有副作用的 GET 接口（发信、改凭据、触发上游请求、改数据）。
 var auditedGETs = map[string]bool{
 	"/api/verification":               true,
-	"/api/reset_password":             true,
 	"/api/oauth/email/bind":           true,
 	"/api/user/logout":                true,
 	"/api/user/token":                 true,
@@ -143,9 +142,12 @@ var auditActions = map[string]string{
 	"POST /api/github/login":                      "auth.oauth_login",
 	"POST /api/google/login":                      "auth.oauth_login",
 	"GET /api/verification":                       "auth.send_verification",
-	"GET /api/reset_password":                     "auth.request_password_reset",
-	"POST /api/user/reset/confirm":                "auth.reset_password",
-	"POST /api/user/reset":                        "auth.reset_password_legacy",
+	"POST /api/reset_password":                    "auth.request_password_reset",
+	"POST /api/user/reset":                        "auth.reset_password",
+	"POST /api/user/mfa/setup":                    "auth.mfa_setup",
+	"POST /api/user/mfa/verify":                   "auth.mfa_verify",
+	"POST /api/user/mfa/recovery-codes":           "auth.mfa_recovery_codes",
+	"POST /api/user/mfa/logout-all":               "auth.logout_all",
 	"GET /api/oauth/email/bind":                   "user.bind_email",
 	"PUT /api/user/self":                          "user.update_self",
 	"DELETE /api/user/self":                       "user.delete_self",

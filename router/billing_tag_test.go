@@ -25,8 +25,7 @@ import (
 // 首选渠道失败后跨渠道重试，折扣跟随最终成功的渠道。两个渠道都不配置 provider，
 // 验证打标签不会产生重试边界。
 func TestBillingTagDiscountFollowsFinalChannel(t *testing.T) {
-	// 测试上游是本机的 httptest 服务器，相当于自建在内网的上游。
-	t.Setenv("ALLOW_PRIVATE_UPSTREAM", "true")
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
@@ -83,6 +82,7 @@ func TestBillingTagDiscountFollowsFinalChannel(t *testing.T) {
 
 	r := gin.New()
 	r.Use(sessions.Sessions("billing-tag", cookie.NewStore([]byte("test-session-secret-only"))))
+	r.Use(verifiedTestIdentity(t))
 	SetApiRouter(r)
 	SetRelayRouter(r)
 	gateway := httptest.NewServer(r)

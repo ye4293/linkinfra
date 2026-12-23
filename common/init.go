@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
 )
 
@@ -51,17 +50,6 @@ func init() {
 		os.Exit(0)
 	}
 
-	// SESSION_SECRET 用来签 cookie 会话、找回密码链接和（未配置 CALLBACK_SECRET 时）上游回调地址。
-	// 配了但很弱（示例值、太短）时拒绝启动：拿到它就能伪造这些签名。原来只打一行日志照常启动。
-	// 没配置时每个进程随机生成，不拒绝启动，但多实例之间、重启前后签发的链接互相验不过。
-	if secret := os.Getenv("SESSION_SECRET"); secret != "" {
-		if secret == "random_string" || len(secret) < 16 {
-			logger.FatalLog("SESSION_SECRET is an example value or shorter than 16 characters; set it to a long random string.")
-		}
-		config.SessionSecret = secret
-	} else {
-		logger.SysError("SESSION_SECRET is not set: sessions, password reset links and callback signatures use a per-process random key and will not work across instances or restarts.")
-	}
 	if os.Getenv("SQLITE_PATH") != "" {
 		SQLitePath = os.Getenv("SQLITE_PATH")
 	}

@@ -10,6 +10,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/songquanpeng/one-api/common/outbound"
 )
 
 const (
@@ -35,18 +37,15 @@ var mirrorMaxImageBytes int64 = 32 << 20
 // mirrorHTTPClient 转存专用 HTTP 客户端。
 // 不复用 util.HTTPClient：那个客户端的超时由 RELAY_TIMEOUT 控制，语义与转存无关，
 // 且可能被配置为无超时，会让转存挂死在慢上游上。
-// Proxy 必须显式设置：手写 Transport 不会继承 http.DefaultTransport 的代理支持，
-// 漏掉它会让所有依赖出口代理的部署 100% 转存失败（且只在 error 日志里可见）。
 var mirrorHTTPClient = &http.Client{
 	Timeout: MirrorTotalBudget, // 兜底：正常情况由每次尝试的 context deadline 先生效
-	Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+	Transport: outbound.Secure(&http.Transport{
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
 		IdleConnTimeout:       30 * time.Second,
 		MaxIdleConnsPerHost:   4,
-	},
+	}, 10*time.Second),
 }
 
 // errRetryableDownload 标记可重试的下载失败（网络错误 / 5xx）

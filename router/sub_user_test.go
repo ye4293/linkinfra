@@ -497,39 +497,29 @@ func TestUpdateSubUser(t *testing.T) {
 	}
 }
 
-// cookie 会话与 access token 的指纹：只对成员生效，自己换 access token 不会把自己踢出去，
-// 没有指纹的会话（滚动发布期间在旧版本的实例上登录的）照旧放行。
 func TestSubUserSessionFollowsAccessToken(t *testing.T) {
 	env := newConsoleEnv(t)
 	owner := env.addOwner("owner", 3)
 	member := env.newMember(owner, "member")
 
-	// 成员用 cookie 会话自己重新生成 access token：这个会话继续可用（指纹跟着换了）。
 	browser := env.browser()
 	require.True(t, browser.login("member").Success)
 	regenerated := browser.get("/api/user/token")
 	require.True(t, regenerated.Success, regenerated.Raw)
-	require.NotEqual(t, member.Id, 0)
-	require.True(t, browser.get("/api/user/self").Success, "自己换 access token 之后会话还在")
-	// 之后 access token 被别人换掉（主用户重置密码就是这样）：会话失效。
-	env.setUserColumns(member.Id, map[string]interface{}{"access_token": "rotated-by-the-owner"})
-	require.False(t, browser.get("/api/user/self").Success)
+	require.Equal(t, http.StatusUnauthorized, browser.get("/api/user/self").Status)
 
-	// 没有指纹的会话：照旧放行，即使 access token 换过。
+	require.True(t, browser.login("member").Success)
+	env.setUserColumns(member.Id, map[string]interface{}{"access_token": "rotated-by-the-owner"})
+	require.Equal(t, http.StatusUnauthorized, browser.get("/api/user/self").Status)
+
 	legacy := env.browser()
 	require.True(t, legacy.get(fmt.Sprintf("/test/legacy-login/%d", member.Id)).Success)
-	require.True(t, legacy.get("/api/user/self").Success)
-	env.setUserColumns(member.Id, map[string]interface{}{"access_token": "rotated-again"})
-	require.True(t, legacy.get("/api/user/self").Success, "没有指纹的会话不受影响")
-	// 但状态照样每次读库：禁用之后这个会话也不能用。
-	env.setUserColumns(member.Id, map[string]interface{}{"status": common.UserStatusDisabled})
-	require.False(t, legacy.get("/api/user/self").Success)
+	require.Equal(t, http.StatusUnauthorized, legacy.get("/api/user/self").Status)
 
-	// 主用户的会话同样跟着 access token：token 换了（改密码、找回密码、被盗后重新生成），旧会话失效。
 	ownerBrowser := env.browser()
 	require.True(t, ownerBrowser.login("owner").Success)
 	env.setUserColumns(owner.Id, map[string]interface{}{"access_token": "owner-token-rotated"})
-	require.False(t, ownerBrowser.get("/api/user/self").Success)
+	require.Equal(t, http.StatusUnauthorized, ownerBrowser.get("/api/user/self").Status)
 }
 
 // 禁用子用户立即生效：API key、控制台和登录都不能用；启用后恢复。

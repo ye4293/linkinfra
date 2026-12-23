@@ -16,6 +16,7 @@ import (
 	awsConfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 )
 
 // SendJSONVideoRequest 发送 JSON POST 请求并返回原始响应体
@@ -124,6 +125,7 @@ func UploadVideoBase64ToR2(base64Data string, userId int, videoFormat string) (s
 
 	// 加载AWS配置
 	cfg, err := awsConfig.LoadDefaultConfig(ctx,
+		awsConfig.WithHTTPClient(outbound.Client),
 		awsConfig.WithRegion("us-east-1"),
 		awsConfig.WithCredentialsProvider(aws.NewCredentialsCache(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
 			return aws.Credentials{

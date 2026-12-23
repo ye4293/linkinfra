@@ -104,15 +104,13 @@ func TestCORSPreflightDispatchesByPath(t *testing.T) {
 	}
 }
 
-// TestCORSFallsBackToPermissiveWhenUnset 未配置 ALLOWED_ORIGINS 时退回宽松，
-// 不能把管理后台整体锁死 —— 那比维持现状更糟。
-func TestCORSFallsBackToPermissiveWhenUnset(t *testing.T) {
+func TestCORSRejectsCredentialedRequestsWhenUnset(t *testing.T) {
 	withAllowedOrigins(t, nil)
 	r := newCORSTestRouter()
 
 	resp := do(r, http.MethodGet, "/api/user/self", "https://anything.example.net")
-	if got := resp.Header().Get("Access-Control-Allow-Origin"); got == "" {
-		t.Error("未配置白名单时把 /api/* 锁死了，管理后台会不可用")
+	if got := resp.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Error("unexpected credentialed cross-origin access")
 	}
 }
 

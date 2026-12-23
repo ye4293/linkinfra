@@ -41,7 +41,7 @@ func TestIsR2URL(t *testing.T) {
 	withR2Config(t, "ak", "sk", "bucket", "https://r2.example.com", "https://cdn.example.com")
 
 	cases := map[string]bool{
-		"":                                       false,
+		"": false,
 		"https://cdn.example.com/flux-images/a.png": true, // 公共域
 		"https://r2.example.com/bucket/a.png":       true, // S3 Endpoint
 		"https://replicate.delivery/xyz/out-0.webp": false,
@@ -113,6 +113,7 @@ func TestMirrorImageURLToR2_RejectsBadInput(t *testing.T) {
 }
 
 func TestMirrorImageURLToR2_UpstreamFailures(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	withR2Config(t, "ak", "sk", "bucket", "https://r2.example.com", "https://cdn.example.com")
 
 	t.Run("404 不重试并报错", func(t *testing.T) {

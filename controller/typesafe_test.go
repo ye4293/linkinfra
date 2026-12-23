@@ -47,6 +47,7 @@ func TestTypesafeChannelRegistration(t *testing.T) {
 }
 
 func TestTypesafeFetchNativeModelList(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/prefix/v1/models", r.URL.Path)
 		require.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))

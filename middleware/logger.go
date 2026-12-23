@@ -2,11 +2,13 @@ package middleware
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/tidwall/gjson"
 )
 
 type accessLogEntry struct {
@@ -56,7 +58,7 @@ func SetUpLogger(server *gin.Engine) {
 			LatencyMs: param.Latency.Milliseconds(),
 			ClientIP:  param.ClientIP,
 			Method:    param.Method,
-			Path:      param.Path,
+			Path:      strings.SplitN(param.Path, "?", 2)[0],
 			Service:   config.ServiceName,
 			Instance:  config.InstanceId,
 		}
@@ -75,4 +77,37 @@ func SetUpLogger(server *gin.Engine) {
 		// 返回空字符串避免 gin 重复写入
 		return ""
 	}))
+}
+
+type auditResponse struct {
+	gin.ResponseWriter
+	success bool
+}
+
+func (writer *auditResponse) Write(body []byte) (int, error) {
+	outcome := gjson.GetBytes(body, "success")
+	writer.success = outcome.Type == gjson.True
+	return writer.ResponseWriter.Write(body)
+}
+
+func SecurityAudit() gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		path := ctx.FullPath()
+		if ctx.Request.Method == "GET" && !needsMFA("GET", path, 0) &&
+			!strings.HasPrefix(path, "/api/channel/") && path != "/api/option/" && path != "/api/user/logout" {
+			ctx.Next()
+			return
+		}
+		writer := &auditResponse{ResponseWriter: ctx.Writer}
+		ctx.Writer = writer
+		ctx.Next()
+		status := writer.Status()
+		event, _ := json.Marshal(map[string]any{
+			"event": "security_audit", "user_id": ctx.GetInt("id"), "role": ctx.GetInt("role"),
+			"method": ctx.Request.Method, "route": path, "status": status,
+			"request_id": ctx.GetString(logger.RequestIdKey), "ip": ctx.ClientIP(),
+			"success": status >= 200 && status < 300 && writer.success,
+		})
+		logger.SysLog(string(event))
+	}
 }

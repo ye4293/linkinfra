@@ -104,6 +104,7 @@ func newRoutingEnv(t *testing.T) *routingEnv {
 
 	r := gin.New()
 	r.Use(sessions.Sessions("routing", cookie.NewStore([]byte("test-session-secret-only"))))
+	r.Use(verifiedTestIdentity(t))
 	SetApiRouter(r)
 	selected := func(c *gin.Context) {
 		env.lastRouting = model.TokenProviderRoutingFrom(c.Request.Context())

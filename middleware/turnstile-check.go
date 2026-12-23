@@ -2,80 +2,52 @@ package middleware
 
 import (
 	"encoding/json"
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-gonic/gin"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/logger"
+	"io"
 	"net/http"
 	"net/url"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/outbound"
 )
 
-type turnstileCheckResponse struct {
-	Success bool `json:"success"`
+func TurnstileCheck() gin.HandlerFunc {
+	client := &http.Client{Timeout: 10 * time.Second, Transport: outbound.Default}
+	return checkTurnstile(client, "https://challenges.cloudflare.com/turnstile/v0/siteverify")
 }
 
-func TurnstileCheck() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if config.TurnstileCheckEnabled {
-			session := sessions.Default(c)
-			turnstileChecked := session.Get("turnstile")
-			if turnstileChecked != nil {
-				c.Next()
-				return
-			}
-			response := c.Query("turnstile")
-			if response == "" {
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": "Turnstile token is empty.",
-				})
-				c.Abort()
-				return
-			}
-			rawRes, err := http.PostForm("https://challenges.cloudflare.com/turnstile/v0/siteverify", url.Values{
-				"secret":   {config.TurnstileSecretKey},
-				"response": {response},
-				"remoteip": {c.ClientIP()},
-			})
-			if err != nil {
-				logger.Error(c.Request.Context(), err.Error())
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": err.Error(),
-				})
-				c.Abort()
-				return
-			}
-			defer rawRes.Body.Close()
-			var res turnstileCheckResponse
-			err = json.NewDecoder(rawRes.Body).Decode(&res)
-			if err != nil {
-				logger.Error(c.Request.Context(), err.Error())
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": err.Error(),
-				})
-				c.Abort()
-				return
-			}
-			if !res.Success {
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": "Turnstile verification failed. Please refresh and try again.",
-				})
-				c.Abort()
-				return
-			}
-			session.Set("turnstile", true)
-			err = session.Save()
-			if err != nil {
-				c.JSON(http.StatusOK, gin.H{
-					"message": "Failed to save session. Please try again.",
-					"success": false,
-				})
-				return
-			}
+func checkTurnstile(client *http.Client, endpoint string) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		if !config.TurnstileCheckEnabled {
+			ctx.Next()
+			return
 		}
-		c.Next()
+		ctx.Header("Cache-Control", "no-store")
+		token := ctx.GetHeader("X-Turnstile-Token")
+		if token == "" {
+			token = ctx.Query("turnstile")
+		}
+		if token == "" || len(token) > 2048 || config.TurnstileSecretKey == "" {
+			ctx.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "Complete the verification challenge."})
+			return
+		}
+		response, err := client.PostForm(endpoint, url.Values{
+			"secret":   {config.TurnstileSecretKey},
+			"response": {token},
+		})
+		if err != nil {
+			ctx.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "Verification unavailable. Please retry."})
+			return
+		}
+		defer response.Body.Close()
+		var result struct {
+			Success bool `json:"success"`
+		}
+		if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&result) != nil || !result.Success {
+			ctx.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "Verification failed. Please retry."})
+			return
+		}
+		ctx.Next()
 	}
 }

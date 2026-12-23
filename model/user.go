@@ -300,6 +300,7 @@ func (user *User) Insert(inviterId int) error {
 func (user *User) Update(updatePassword bool) error {
 	var err error
 	if updatePassword {
+		user.AccessToken = helper.GetUUID()
 		user.Password, err = common.Password2Hash(user.Password)
 		if err != nil {
 			return err
@@ -329,6 +330,7 @@ func (user *User) UpdateUnlessRemoved(updatePassword bool) error {
 	}
 	var err error
 	if updatePassword {
+		user.AccessToken = helper.GetUUID()
 		user.Password, err = common.Password2Hash(user.Password)
 		if err != nil {
 			return err
@@ -515,23 +517,25 @@ func updateUserStatusAndRole(id int, status int, role int, unlessRemoved bool) e
 	return removedIfUntouched(id, result.RowsAffected)
 }
 
-// SessionKeyTokenTag 是 cookie 会话里存 access token 指纹的 key（见 SessionTokenTag）。
-const SessionKeyTokenTag = "token_tag"
+const SessionKeyTokenTag = "credential_v2"
 
-// SessionTokenTag 返回 access token 的一个指纹。登录时存进 cookie 会话，之后每次用会话鉴权时与库里的
-// access token 比对（见 middleware 的 resolveConsoleUser）：主用户重置子用户的密码时会换掉它的 access token，
-// 这个子用户之前登录的会话随之失效。存指纹而不是 access token 本身：cookie 只签名、不加密。
+// SessionTokenTag 仅供旧版编辑表单检测并发修改，会话校验使用完整的 CredentialTag。
 func SessionTokenTag(accessToken string) string {
 	sum := sha256.Sum256([]byte(accessToken))
 	return hex.EncodeToString(sum[:8])
+}
+
+func (user *User) CredentialTag() string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", user.Id, user.Password, user.AccessToken)))
+	return hex.EncodeToString(sum[:])
 }
 
 // ErrCurrentPasswordIncorrect 修改密码时提交的当前密码不对。
 var ErrCurrentPasswordIncorrect = errors.New("The current password is incorrect")
 
 // ErrNoPasswordSet 账号还没有密码（GitHub / Google 登录创建的账号），不能在个人设置里直接设置：
-// 否则拿到这个账号 token 的人可以给它设一个自己知道的密码。要通过邮箱找回密码来设置。
-var ErrNoPasswordSet = errors.New("This account has no password yet. Use \"Forgot password\" on the sign-in page to set one by email")
+// 否则拿到这个账号 token 的人可以给它设一个自己知道的密码。需要线下核验身份后处理。
+var ErrNoPasswordSet = errors.New("This account has no password. Contact an administrator for identity verification.")
 
 // VerifyCurrentPassword 校验用户当前的密码。
 func VerifyCurrentPassword(id int, password string) error {
@@ -719,37 +723,6 @@ func IsUsernameAlreadyTaken(username string) bool {
 	return count > 0
 }
 
-func ResetUserPasswordByEmail(email string, password string) error {
-	if email == "" || password == "" {
-		return errors.New("email and password are required")
-	}
-	hashedPassword, err := common.Password2Hash(password)
-	if err != nil {
-		return err
-	}
-	// email 列上没有唯一约束，历史数据里可能存在多个同 email 的账号。
-	// 原实现是一条无 LIMIT 的 UPDATE，一次找回会把所有同 email 账号的密码
-	// 一起改掉。这里先定位到唯一一行再改；命中多行时拒绝并报错，让问题
-	// 显式暴露而不是静默改掉一批账号的密码。
-	var ids []int
-	if err := DB.Model(&User{}).Where("email = ?", email).Pluck("id", &ids).Error; err != nil {
-		return err
-	}
-	switch len(ids) {
-	case 0:
-		return errors.New("user not found")
-	case 1:
-		// 正常路径
-	default:
-		logger.SysError(fmt.Sprintf(
-			"password reset aborted: %d accounts share email %s; refusing to overwrite all of them",
-			len(ids), email))
-		return errors.New("multiple accounts share this email, please contact support")
-	}
-	err = DB.Model(&User{}).Where("id = ?", ids[0]).Update("password", hashedPassword).Error
-	return err
-}
-
 func IsAdmin(userId int) bool {
 	if userId == 0 {
 		return false
@@ -785,7 +758,10 @@ func ValidateAccessToken(token string) (user *User) {
 	if token == "" {
 		return nil
 	}
-	token = strings.Replace(token, "Bearer ", "", 1)
+	token = strings.TrimPrefix(token, "Bearer ")
+	if strings.TrimSpace(token) == "" {
+		return nil
+	}
 	user = &User{}
 	if DB.Where("access_token = ?", token).First(user).RowsAffected == 1 {
 		return user

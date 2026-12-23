@@ -15,6 +15,7 @@ import (
 )
 
 func TestGeminiUpstreamModelsFallback(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	for _, status := range []int{200, 404, 401, 403, 429, 500} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			var paths []string
@@ -50,6 +51,7 @@ func TestGeminiUpstreamModelsFallback(t *testing.T) {
 }
 
 func TestUpstreamModelsFallbackFailureAndOtherChannel(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	for _, channelType := range []int{common.ChannelTypeGemini, common.ChannelTypeOpenAI} {
 		calls := 0
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -69,8 +71,7 @@ func TestUpstreamModelsFallbackFailureAndOtherChannel(t *testing.T) {
 }
 
 func TestGeminiModelFetchEntryPoints(t *testing.T) {
-	// 测试上游是本机的 httptest 服务器，相当于自建在内网的上游。
-	t.Setenv("ALLOW_PRIVATE_UPSTREAM", "true")
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	db := setupTestDB(t)
 	if err := db.AutoMigrate(&model.Channel{}); err != nil {
 		t.Fatal(err)

@@ -12,6 +12,7 @@ import (
 )
 
 func TestVercelRegistrationAndModelDiscovery(t *testing.T) {
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	require.Equal(t, 51, common.ChannelTypeVercel)
 	require.Equal(t, "Vercel", channelTypeDisplayName(common.ChannelTypeVercel))
 	require.Equal(t, "Vercel", common.GetCatalogProvider(common.ChannelTypeVercel, ""))

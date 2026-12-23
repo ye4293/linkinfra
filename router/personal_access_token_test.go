@@ -124,7 +124,7 @@ func TestPersonalAccessTokenUsesCurrentRoleWithoutExposingLoginCredentials(t *te
 
 	for _, path := range []string{"/api/user/?pagesize=10", "/api/user/search", fmt.Sprintf("/api/user/%d", user.Id)} {
 		result := client.get(path)
-		require.True(t, result.Success, result.Raw)
+		require.Equal(t, http.StatusForbidden, result.Status, result.Raw)
 		require.NotContains(t, result.Raw, admin.AccessToken)
 		require.NotContains(t, result.Raw, user.AccessToken)
 	}

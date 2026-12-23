@@ -1,0 +1,6 @@
+.linkinfra
+**/.linkinfra
+.env
+.env.*
+.git
+.playwright-mcp

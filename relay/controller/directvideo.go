@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/common/safehttp"
 	dbmodel "github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/util"
@@ -1345,13 +1346,12 @@ func GetSoraVideoContent(c *gin.Context, videoId string) {
 	// 为视频下载创建专门的 HTTP client，设置更长的超时时间
 	client := &http.Client{
 		Timeout: time.Minute * 10, // 10分钟超时，适合大视频文件下载
-		Transport: &http.Transport{
-			DialContext:           safehttp.UpstreamDialer(30*time.Second, 30*time.Second).DialContext,
+		Transport: outbound.Secure(&http.Transport{
 			DisableKeepAlives:     false,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-		},
+		}, 30*time.Second),
 	}
 
 	// 发送请求

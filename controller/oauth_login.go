@@ -28,6 +28,7 @@ func GetOAuthProviderConfig(c *gin.Context) {
 
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{
+		"success":       true,
 		"github_id":     config.GitHubClientId,
 		"github_secret": config.GitHubClientSecret,
 		"google_id":     config.GoogleClientId,

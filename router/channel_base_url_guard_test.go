@@ -19,7 +19,7 @@ func TestChannelBaseURLCannotTargetInternalAddresses(t *testing.T) {
 		})
 	}
 
-	t.Setenv("ALLOW_PRIVATE_UPSTREAM", "")
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "")
 	for _, target := range []string{"http://169.254.169.254/latest/api/token#", "http://127.0.0.1:30370", "http://172.31.8.28:30370", "http://localhost:11434", "file:///etc/passwd"} {
 		result := create(target)
 		require.False(t, result.Success, "%s: %s", target, result.Raw)
@@ -29,8 +29,8 @@ func TestChannelBaseURLCannotTargetInternalAddresses(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.Channel{}).Count(&count).Error)
 	require.Zero(t, count)
 
-	// 自建在内网的上游：显式打开 ALLOW_PRIVATE_UPSTREAM 后可以保存；云元数据仍然不行。
-	t.Setenv("ALLOW_PRIVATE_UPSTREAM", "true")
+	// 自建在内网的上游：显式打开 UPSTREAM_ALLOWED_IPS 后可以保存；云元数据仍然不行。
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "10.0.0.8")
 	require.False(t, create("http://169.254.169.254/").Success)
 	result := create("http://10.0.0.8:11434")
 	require.NotContains(t, result.Message, "Invalid base URL", result.Raw)

@@ -67,42 +67,23 @@ func Login(c *gin.Context) {
 	setupLogin(&user, c)
 }
 
-// only setup session & cookies
-func setLoginSession(user *model.User, c *gin.Context) {
-	session := sessions.Default(c)
-	session.Set("id", user.Id)
-	session.Set("username", user.Username)
-	session.Set("role", user.Role)
-	session.Set("status", user.Status)
-	// access token 的指纹：主用户重置子用户的密码（会换掉 access token）之后，这个会话不再有效。
-	session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(user.AccessToken))
-	err := session.Save()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"message": "Unable to save session information, please try again",
-			"success": false,
-		})
-		return
-	}
-}
-
-// setup session & cookies and then return user info
 func setupLogin(user *model.User, c *gin.Context) {
 	// 登录请求没有登录态，审计记录的操作者在这里确定。
 	auditlog.SetActor(c, user.Id, user.Username, user.Role)
+	c.Header("Cache-Control", "no-store")
+	c.Set("id", user.Id)
+	c.Set("username", user.Username)
+	c.Set("role", user.Role)
 	session := sessions.Default(c)
+	session.Clear()
 	session.Set("id", user.Id)
 	session.Set("username", user.Username)
 	session.Set("role", user.Role)
-	session.Set("status", user.Status)
-	// access token 的指纹：主用户重置子用户的密码（会换掉 access token）之后，这个会话不再有效。
-	session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(user.AccessToken))
-	err := session.Save()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"message": "Unable to save session information, please try again",
-			"success": false,
-		})
+	session.Set("sid", helper.GetUUID())
+	session.Set("login_time", helper.GetTimestamp())
+	session.Set(model.SessionKeyTokenTag, user.CredentialTag())
+	if err := session.Save(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "Unable to save session"})
 		return
 	}
 	// 席位设置照实带上，免得响应里出现一个含义是“没有席位”的 0；
@@ -123,11 +104,24 @@ func setupLogin(user *model.User, c *gin.Context) {
 		ParentId:     user.ParentId,
 		SubUserSeats: seats,
 	}
+	var proof string
+	if user.Password == "" {
+		proof, _ = model.SignSecurityProof("oauth-login", user.CredentialTag())
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"message": "",
-		"success": true,
-		"data":    cleanUser,
+		"message":     "",
+		"success":     true,
+		"data":        cleanUser,
+		"login_proof": proof,
 	})
+}
+
+func clearLoginCookie(c *gin.Context) {
+	session := sessions.Default(c)
+	if session.Get("id") != nil {
+		session.Clear()
+		_ = session.Save()
+	}
 }
 
 func Logout(c *gin.Context) {
@@ -389,13 +383,7 @@ func GenerateAccessToken(c *gin.Context) {
 		})
 		return
 	}
-	// 用 cookie 会话登录的用户自己换了 access token：会话里的指纹跟着换，否则子用户的这个会话
-	// 下一次请求就会被当成“密码被重置过”而失效。
-	if session := sessions.Default(c); session.Get("username") != nil {
-		session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(accessToken))
-		_ = session.Save()
-	}
-
+	clearLoginCookie(c)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -453,9 +441,7 @@ func GetSelf(c *gin.Context) {
 			user.AffCode = affCode
 		}
 	}
-	if middleware.UsingPersonalAccessToken(c) {
-		user.AccessToken = ""
-	}
+	user.AccessToken = ""
 	self := selfProfile{User: user}
 	if user.ParentId != 0 {
 		// 子用户按主用户的等级计价，这里返回的也是主用户的分组，不是它自己行上的那个。
@@ -501,6 +487,13 @@ func accessTokenChangedSinceLoaded(submittedToken, submittedTag, current string)
 		return true
 	}
 	return submittedToken != "" && submittedToken != current
+}
+
+func validateProfileChanges(user *model.User) error {
+	if user.Password == "" {
+		return common.Validate.StructExcept(user, "Password")
+	}
+	return common.Validate.Struct(user)
 }
 
 func UpdateUser(c *gin.Context) {
@@ -567,10 +560,7 @@ func UpdateUser(c *gin.Context) {
 	submittedSeats := updatedUser.SubUserSeats
 	updatedUser.ParentId = 0
 	updatedUser.SubUserSeats = 0
-	if updatedUser.Password == "" {
-		updatedUser.Password = "$I_LOVE_U" // make Validator happy :)
-	}
-	if err := common.Validate.Struct(&updatedUser); err != nil {
+	if err := validateProfileChanges(&updatedUser); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "Invalid input: " + err.Error(),
@@ -599,9 +589,6 @@ func UpdateUser(c *gin.Context) {
 			"message": "Cannot promote a user to a role equal to or higher than your own.",
 		})
 		return
-	}
-	if updatedUser.Password == "$I_LOVE_U" {
-		updatedUser.Password = "" // rollback to what it should be
 	}
 	if middleware.UsingPersonalAccessToken(c) &&
 		(updatedUser.Password != "" || updatedUser.AccessToken != "" || updatedUser.Email != "" ||
@@ -768,10 +755,7 @@ func UpdateSelf(c *gin.Context) {
 		})
 		return
 	}
-	if user.Password == "" {
-		user.Password = "$I_LOVE_U" // make Validator happy :)
-	}
-	if err := common.Validate.Struct(&user); err != nil {
+	if err := validateProfileChanges(&user); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "Invalid input: " + err.Error(),
@@ -786,18 +770,12 @@ func UpdateSelf(c *gin.Context) {
 		DisplayName:         user.DisplayName,
 		UserRemindThreshold: user.UserRemindThreshold,
 	}
-	if user.Password == "$I_LOVE_U" {
-		user.Password = "" // rollback to what it should be
-		cleanUser.Password = ""
-	}
 	updatePassword := user.Password != ""
 	if updatePassword && middleware.UsingPersonalAccessToken(c) {
 		middleware.RequirePrimaryCredential(c)
 		return
 	}
-	// 改密码之后换掉 access token：之前登录的地方（包括可能已经泄露的 token）全部失效。
-	// 新 token 放在响应里，前端据此更新自己的登录状态。
-	newAccessToken := ""
+	// 模型层在保存密码时一并轮换令牌，所有终端重新登录。
 	if updatePassword {
 		if err := model.VerifyCurrentPassword(c.GetInt("id"), request.OriginalPassword); err != nil {
 			c.JSON(http.StatusOK, gin.H{
@@ -806,8 +784,6 @@ func UpdateSelf(c *gin.Context) {
 			})
 			return
 		}
-		newAccessToken = helper.GetUUID()
-		cleanUser.AccessToken = newAccessToken
 	}
 	update := cleanUser.Update
 	// 子用户（鉴权中间件把所属主用户的 id 放在上下文的 parent_id 里，主用户是 0）。
@@ -835,20 +811,10 @@ func UpdateSelf(c *gin.Context) {
 		})
 		return
 	}
-
-	if newAccessToken != "" {
-		// 用 cookie 会话改的密码：当前会话跟着换指纹继续可用，其他会话失效。
-		if session := sessions.Default(c); session.Get("username") != nil {
-			session.Set(model.SessionKeyTokenTag, model.SessionTokenTag(newAccessToken))
-			_ = session.Save()
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"success": true,
-			"message": "",
-			"data":    gin.H{"access_token": newAccessToken},
-		})
-		return
+	if updatePassword {
+		clearLoginCookie(c)
 	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

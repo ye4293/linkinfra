@@ -26,7 +26,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
-	"github.com/songquanpeng/one-api/common/safehttp"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/channel"
 	"github.com/songquanpeng/one-api/relay/channel/gemini"
@@ -56,9 +56,7 @@ func getImageDownloadClient() *http.Client {
 	imageDownloadClientOnce.Do(func() {
 		imageDownloadClient = &http.Client{
 			Timeout: 120 * time.Second, // 整体超时 120 秒
-			Transport: &http.Transport{
-				// 连接超时 30 秒；目标地址按上游策略检查（见 safehttp）
-				DialContext:           safehttp.UpstreamDialer(30*time.Second, 30*time.Second).DialContext,
+			Transport: outbound.Secure(&http.Transport{
 				ForceAttemptHTTP2:     true,
 				TLSHandshakeTimeout:   30 * time.Second,
 				ResponseHeaderTimeout: 60 * time.Second,
@@ -66,7 +64,7 @@ func getImageDownloadClient() *http.Client {
 				ExpectContinueTimeout: 1 * time.Second,
 				MaxIdleConns:          100,
 				MaxIdleConnsPerHost:   10,
-			},
+			}, 30*time.Second),
 		}
 	})
 	return imageDownloadClient
@@ -272,6 +270,7 @@ func uploadImageBase64ToS3(ctx context.Context, base64Data string, mimeType stri
 
 	// 加载 AWS 配置（复用 CfFile 配置）
 	cfg, err := awsconfig.LoadDefaultConfig(uploadCtx,
+		awsconfig.WithHTTPClient(outbound.Client),
 		awsconfig.WithRegion("us-east-1"),
 		awsconfig.WithCredentialsProvider(aws.NewCredentialsCache(aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
 			return aws.Credentials{

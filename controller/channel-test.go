@@ -20,6 +20,7 @@ import (
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/common/message"
+	"github.com/songquanpeng/one-api/common/outbound"
 	"github.com/songquanpeng/one-api/middleware"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/monitor"
@@ -134,14 +135,14 @@ func testChannelViaResponses(channel *model.Channel, modelName, testKey string) 
 	req.Header.Set("Authorization", "Bearer "+testKey)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{Timeout: 60 * time.Second, Transport: outbound.Default}
 	tik := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return err, nil
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	duration := time.Since(tik).Seconds()
 
 	if resp.StatusCode != http.StatusOK {
@@ -168,7 +169,6 @@ func testChannelViaResponses(channel *model.Channel, modelName, testKey string) 
 		recordChannelTestConsumeLog(channel, modelName, parsed.Usage.InputTokens, parsed.Usage.OutputTokens, cachedTokens, duration)
 	}
 
-	logger.SysLog(fmt.Sprintf("testing channel #%d with model %s (responses), response: \n%s", channel.Id, modelName, string(body)))
 	return nil, nil
 }
 
@@ -245,6 +245,9 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 			channelTypeName = fmt.Sprintf("type=%d", channel.Type)
 		}
 		return fmt.Errorf("channel type %s is not supported by chat-completions test, skipped", channelTypeName), nil, specifiedModel, keyIndex
+	}
+	if raw := channel.GetBaseURL(); raw != "" && outbound.ValidateURL(context.Background(), raw) != nil {
+		return outbound.ErrBlocked, nil, specifiedModel, keyIndex
 	}
 	testStart := time.Now()
 	w := httptest.NewRecorder()
@@ -368,13 +371,6 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 			time.Since(testStart).Seconds(),
 		)
 	}
-	result := w.Result()
-	// print result.Body
-	respBody, err := io.ReadAll(result.Body)
-	if err != nil {
-		return err, nil, modelName, keyIndex
-	}
-	logger.SysLog(fmt.Sprintf("testing channel #%d with model %s, response: \n%s", channel.Id, modelName, string(respBody)))
 	return nil, nil, modelName, keyIndex
 }
 
@@ -429,30 +425,8 @@ func TestChannel(c *gin.Context) {
 
 	if err != nil {
 		testResult["success"] = false
-		testResult["message"] = err.Error()
-
-		// 增强错误提示
-		if channel.MultiKeyInfo.IsMultiKey {
-			if specifiedModel != "" {
-				testResult["message"] = fmt.Sprintf("Test failed for model '%s' on multi-key channel '%s' (using key #%d): %s",
-					actualModel, channel.Name, usedKeyIndex, err.Error())
-			} else {
-				testResult["message"] = fmt.Sprintf("Test failed for multi-key channel '%s' with model '%s' (using key #%d): %s",
-					channel.Name, actualModel, usedKeyIndex, err.Error())
-			}
-		} else {
-			if specifiedModel != "" {
-				testResult["message"] = fmt.Sprintf("Test failed for model '%s' on channel '%s': %s",
-					actualModel, channel.Name, err.Error())
-			} else {
-				testResult["message"] = fmt.Sprintf("Test failed for channel '%s' with model '%s': %s",
-					channel.Name, actualModel, err.Error())
-			}
-		}
-
-		logger.Info(c.Request.Context(),
-			fmt.Sprintf("Channel #%d (%s) test failed with model %s: %s",
-				channel.Id, channel.Name, actualModel, err.Error()))
+		testResult["message"] = "Upstream channel test failed."
+		logger.Info(c.Request.Context(), fmt.Sprintf("Channel #%d test failed", channel.Id))
 	} else {
 		testResult["success"] = true
 
@@ -528,7 +502,7 @@ func testChannels(notify bool, scope string) error {
 				}
 			}
 			if isChannelEnabled && util.ShouldDisableChannel(openaiErr, -1) {
-				monitor.DisableChannelSafelyWithStatusCode(channel.Id, channel.Name, err.Error(), "N/A (Test)", -1)
+				monitor.DisableChannelSafelyWithStatusCode(channel.Id, channel.Name, "Upstream channel test failed", "N/A (Test)", -1)
 			}
 			// 仅自动禁用的渠道才自动恢复，仅主节点执行
 			// 若响应时间超过阈值，也跳过自动启用（避免把响应过慢的渠道误恢复）

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
@@ -65,10 +66,11 @@ func resolveConsoleUser(c *gin.Context) (user *model.User, credential consoleCre
 		if err != nil {
 			return nil, consoleCredentialSession, err
 		}
-		// 会话是在用户现在的 access token 之下登录的才算数。改密码、找回密码、重新生成 token、
-		// 主用户重置子用户的密码都会换掉 access token，这之前登录的会话（包括被盗的 cookie）随之失效。
-		// 会话里没有指纹的（滚动发布期间在旧版本的实例上登录的）照旧放行。
-		if tag, ok := session.Get(model.SessionKeyTokenTag).(string); ok && tag != model.SessionTokenTag(user.AccessToken) {
+		issued, _ := session.Get("login_time").(int64)
+		sid, _ := session.Get("sid").(string)
+		tag, _ := session.Get(model.SessionKeyTokenTag).(string)
+		now := time.Now().Unix()
+		if sid == "" || tag != user.CredentialTag() || issued > now || now-issued >= 12*60*60 {
 			return nil, consoleCredentialSession, nil
 		}
 		return user, consoleCredentialSession, nil
@@ -162,6 +164,9 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Set(personalAccessTokenPasswordTagContextKey, user.PersonalAccessTokenPasswordTag())
 	// 所属主用户的 id，主用户自己是 0（见 MainAccountOnly）。
 	c.Set(ctxKeyParentId, user.ParentId)
+	if !authorizeSensitiveRequest(c, user, minRole, credential) {
+		return
+	}
 	c.Next()
 }
 
@@ -258,8 +263,17 @@ func TryUserAuth() func(c *gin.Context) {
 			} else {
 				logger.Info(ctx, "TryUserAuth: resolved from token, username="+user.Username)
 			}
+			role := user.Role
+			if role >= common.RoleAdminUser {
+				subject := consoleMFASubject(c, user, credential)
+				if !model.HasCurrentMFAGrant(user.Id, subject, c.GetHeader(grantHeader)) {
+					role = common.RoleCommonUser
+				} else {
+					c.Header("Cache-Control", "private, no-store")
+				}
+			}
 			c.Set("username", user.Username)
-			c.Set("role", user.Role)
+			c.Set("role", role)
 			c.Set("id", user.Id)
 			c.Set(ctxKeyParentId, user.ParentId)
 		}

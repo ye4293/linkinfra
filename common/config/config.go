@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/songquanpeng/one-api/common/env"
 )
 
@@ -26,7 +25,8 @@ var DisplayTokenStatEnabled = true
 
 // Any options with "Secret", "Token" in its key won't be return by GetOptions
 
-var SessionSecret = uuid.New().String()
+var SessionSecret = os.Getenv("SESSION_SECRET")
+var MFAEncryptionKey string
 
 var OptionMap map[string]string
 var OptionMapRWMutex sync.RWMutex
@@ -55,9 +55,7 @@ var GitHubOAuthEnabled = false
 var OAuthLoginSecret = os.Getenv("OAUTH_LOGIN_SECRET")
 
 // CallbackSecret 给交给上游的回调地址签名用（目前是可灵），从环境变量 CALLBACK_SECRET 读取，
-// 没配置时退回 SessionSecret。回调接口本身没有鉴权，签名是区分“上游真的回调”和“有人伪造”
-// 的唯一依据。两者都没配置时 SessionSecret 每个进程随机生成：多实例之间、重启前后签发的
-// 回调地址互相验不过，任务会一直停在处理中。
+// 没配置时使用 SessionSecret。单独配置后轮换会话密钥不会影响已签发的回调地址。
 var CallbackSecret = os.Getenv("CALLBACK_SECRET")
 
 var TurnstileCheckEnabled = false

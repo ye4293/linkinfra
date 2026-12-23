@@ -37,7 +37,7 @@ type taskResponse struct {
 func newTaskOwnershipEnv(t *testing.T) *taskOwnershipEnv {
 	t.Helper()
 	// 假上游是本机的 httptest 服务器，相当于自建在内网的上游。
-	t.Setenv("ALLOW_PRIVATE_UPSTREAM", "true")
+	t.Setenv("UPSTREAM_ALLOWED_IPS", "127.0.0.1")
 	gin.SetMode(gin.TestMode)
 	db := useConsoleDB(t, &model.Channel{}, &model.Ability{}, &model.Video{}, &model.Image{})
 	oldBatch := config.BatchUpdateEnabled

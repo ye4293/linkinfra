@@ -98,6 +98,10 @@ func useConsoleDB(t *testing.T, extraModels ...interface{}) *gorm.DB {
 }
 
 func newConsoleEnv(t *testing.T, extraModels ...interface{}) *consoleEnv {
+	return buildConsoleEnv(t, true, extraModels...)
+}
+
+func buildConsoleEnv(t *testing.T, verified bool, extraModels ...interface{}) *consoleEnv {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	db := useConsoleDB(t, extraModels...)
@@ -109,6 +113,9 @@ func newConsoleEnv(t *testing.T, extraModels ...interface{}) *consoleEnv {
 
 	r := gin.New()
 	r.Use(sessions.Sessions("session", cookie.NewStore([]byte("console-env-session-secret"))))
+	if verified {
+		r.Use(verifiedTestIdentity(t))
+	}
 	SetApiRouter(r)
 	// 只在测试里有的入口：返回可选认证中间件认出来的身份。
 	r.GET("/test/whoami", middleware.TryUserAuth(), func(c *gin.Context) {
@@ -260,9 +267,11 @@ func (r apiResult) decode(t *testing.T, out interface{}) {
 
 // consoleClient 是一个调用方：带 access token（与前端相同），或者带 cookie 会话。
 type consoleClient struct {
-	env  *consoleEnv
-	http *http.Client
-	auth string
+	env       *consoleEnv
+	http      *http.Client
+	auth      string
+	grant     string
+	sessionID string
 }
 
 // as 返回用 user 的 access token 调接口的调用方。
@@ -310,6 +319,12 @@ func (c *consoleClient) call(method, path string, payload interface{}) apiResult
 	}
 	if c.auth != "" {
 		req.Header.Set("Authorization", c.auth)
+	}
+	if c.grant != "" {
+		req.Header.Set("X-MFA-Grant", c.grant)
+	}
+	if c.sessionID != "" {
+		req.Header.Set("X-MFA-Session", c.sessionID)
 	}
 	res, err := c.http.Do(req)
 	require.NoError(c.env.t, err)
