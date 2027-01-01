@@ -355,3 +355,47 @@ func TestListTokenSources(t *testing.T) {
 		require.Equal(t, source, ChannelSource(channel))
 	}
 }
+
+// 前一批全部不在范围内，下一批才有存活渠道。重试历史即使排除它也不代表渠道已耗尽。
+func TestSelectionCheckAvailabilityAcrossBatches(t *testing.T) {
+	db := seedRoutingChannels(t)
+	for id := 10; id <= 80; id++ {
+		provider := "other"
+		if id == 80 {
+			provider = "openai"
+		}
+		channel := Channel{Id: id, Type: common.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
+			Config: `{"provider":"` + provider + `"}`, Models: routingTestModel, Group: routingTestGroup}
+		require.NoError(t, db.Create(&channel).Error)
+		require.NoError(t, db.Create(&Ability{Group: routingTestGroup, Model: routingTestModel, ChannelId: id, Enabled: true}).Error)
+	}
+	ctx := WithRetryProvider(context.Background(), "openai")
+	check := func(ctx context.Context) error {
+		return CheckChannelAvailability(ctx, routingTestGroup, routingTestModel)
+	}
+	require.NoError(t, check(ctx))
+	require.True(t, IsNoAvailableChannel(selectError(t, ctx, 80)))
+	require.NoError(t, check(ctx))
+	require.ErrorIs(t, check(WithTokenProviderRouting(ctx, TokenProviderRouting{Ignore: []string{"openai"}})), ErrTokenProviderRoutingNoChannel)
+	require.NoError(t, db.Model(&Ability{}).Where("channel_id = ?", 80).Update("enabled", false).Error)
+	require.True(t, IsNoAvailableChannel(check(ctx)))
+	require.NoError(t, check(WithRetryProviderScope(ctx, []string{"other"})))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	err := check(cancelled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, IsNoAvailableChannel(err))
+}
+
+func TestSelectionReportsScanErrors(t *testing.T) {
+	db := seedRoutingChannels(t)
+	ctx := context.Background()
+	require.NoError(t, db.Model(&Channel{}).Where("id = ?", 1).Update("multi_key_info", []byte(`{"key_count":"invalid"}`)).Error)
+	err := selectError(t, ctx)
+	require.False(t, IsNoAvailableChannel(err))
+	require.Equal(t, "scan_multi_key_info", channelQueryFailureReason(errors.Unwrap(err)))
+	require.NoError(t, db.Model(&Ability{}).Where("channel_id = ?", 2).Update("priority", nil).Error)
+	err = selectError(t, ctx)
+	require.False(t, IsNoAvailableChannel(err))
+	require.Equal(t, "scan_priority", channelQueryFailureReason(errors.Unwrap(err)))
+}

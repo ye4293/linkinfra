@@ -109,34 +109,38 @@ func channelTestResponseFailure(status int, body []byte) *channelTestFailure {
 }
 
 var (
-	testErrorURL    = regexp.MustCompile(`(?i)\b(?:https?|socks5h?)://\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b(?::\d+)?|\[[0-9a-f]*:[0-9a-f:]+\](?::\d+)?`)
-	testErrorSecret = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+\S+|\b(?:sk-|AIza)[a-z0-9_.*-]+|\b(?:api[ _-]?key|access_token|password|secret|authorization|token|key)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?[^\s"',}]+`)
-	testErrorCode   = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,80}$`)
+	channelErrorURL    = regexp.MustCompile(`(?i)\b(?:https?|socks5h?)://\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b(?::\d+)?|\[[0-9a-f]*:[0-9a-f:]+\](?::\d+)?`)
+	channelErrorSecret = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+\S+|\b(?:sk-|AIza)[a-z0-9_.*-]+|\b(?:api[ _-]?key|access_token|password|secret|authorization|token|key)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?[^\s"',}]+`)
+	testErrorCode      = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,80}$`)
 )
 
-func safeChannelTestText(ch *model.Channel, text string) string {
+func redactChannelErrorText(text string, keys []string, headers map[string]string, cfg model.ChannelConfig) string {
 	// 先删除完整凭据，再截断，防止在长度边界留下部分密钥。
-	text = testErrorURL.ReplaceAllString(text, "***")
+	text = channelErrorURL.ReplaceAllString(text, "***")
 	redact := func(secret string) {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "***")
 		}
 	}
-	redact(ch.Key)
-	for _, key := range ch.ParseKeys() {
+	for _, key := range keys {
 		redact(key)
 	}
-	for _, value := range ch.GetHeaderOverride() {
+	for _, value := range headers {
 		redact(value)
 	}
-	cfg, _ := ch.LoadConfig()
+	redact(cfg.VertexAIADC)
 	redact(cfg.AK)
 	redact(cfg.SK)
 	if proxy, _ := outbound.ParseProxy(cfg.Proxy); proxy != nil && proxy.User != nil {
 		password, _ := proxy.User.Password()
 		redact(password)
 	}
-	text = testErrorSecret.ReplaceAllString(text, "***")
+	return channelErrorSecret.ReplaceAllString(text, "***")
+}
+
+func safeChannelTestText(ch *model.Channel, text string) string {
+	cfg, _ := ch.LoadConfig()
+	text = redactChannelErrorText(text, append([]string{ch.Key}, ch.ParseKeys()...), ch.GetHeaderOverride(), cfg)
 	text = common.MaskSensitiveInfo(text)
 	text = strings.Join(strings.FieldsFunc(text, func(r rune) bool {
 		return unicode.IsControl(r) || unicode.IsSpace(r)

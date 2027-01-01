@@ -89,6 +89,7 @@ func Relay(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	relayMode := relayconstant.Path2RelayMode(c.Request.URL.Path)
+	isChat := relayMode == relayconstant.RelayModeChatCompletions
 
 	// 记录整个请求的开始时间，用于计算总耗时和首字时长
 	totalStartTime := time.Now()
@@ -110,12 +111,25 @@ func Relay(c *gin.Context) {
 
 	channelId := c.GetInt("channel_id")
 	userId := c.GetInt("id")
-	reportChannelError := func(channelID int, channelName string, keyIndex int, err *model.ErrorWithStatusCode, modelName string) {
+	var lastChatErr *model.ErrorWithStatusCode
+	attempt := func() (raw, visible *model.ErrorWithStatusCode) {
+		raw = measureSourceAttempt(c, func() *model.ErrorWithStatusCode { return relayHelper(c, relayMode) })
+		if !isChat || raw == nil {
+			return raw, raw
+		}
+		visible = safeChatError(c, raw)
+		if c.GetBool("metrics_upstream_started") {
+			lastChatErr = visible
+		}
+		return raw, visible
+	}
+	reportChannelError := func(raw, visible *model.ErrorWithStatusCode) {
 		// 本地额度和配置失败不应改变上游健康状态。
-		if relayMode == relayconstant.RelayModeSystemOne && !c.GetBool("metrics_upstream_started") {
+		if (isChat || relayMode == relayconstant.RelayModeSystemOne) && !c.GetBool("metrics_upstream_started") {
 			return
 		}
-		processChannelRelayError(ctx, userId, channelID, channelName, keyIndex, err, modelName)
+		handleChannelRelayError(ctx, userId, c.GetInt("channel_id"), c.GetString("channel_name"), c.GetInt("key_index"),
+			visible, c.GetString("original_model"), util.ShouldDisableChannel(&raw.Error, raw.StatusCode))
 	}
 
 	logger.Infof(ctx, "Relay START: path=%s, relayMode=%d, channelId=%d, userId=%d",
@@ -132,7 +146,7 @@ func Relay(c *gin.Context) {
 	c.Set("admin_channel_history", firstChannelHistory)
 
 	attemptStartTime := time.Now()
-	bizErr := measureSourceAttempt(c, func() *model.ErrorWithStatusCode { return relayHelper(c, relayMode) })
+	rawErr, bizErr := attempt()
 
 	if bizErr == nil {
 		// 第一次成功，需要补充设置渠道历史（如果还没有的话）
@@ -161,7 +175,8 @@ func Relay(c *gin.Context) {
 	keyIndex := c.GetInt("key_index")
 
 	retryTimes := config.RetryTimes
-	if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
+	retryable := shouldRetry(c, rawErr.StatusCode, rawErr.Message)
+	if !retryable {
 		logger.Errorf(ctx, "Relay error happen, status code is %d, won't retry in this case", bizErr.StatusCode)
 		retryTimes = 0
 	}
@@ -172,7 +187,7 @@ func Relay(c *gin.Context) {
 	channelHistory = append(channelHistory, channelId)
 
 	failedChannelIds := []int{channelId}
-	// 首次尝试的错误。重试换到另一个 provider 后得到不可重试的错误时返回它，见 errorAfterCrossProviderRetry。
+	// 除 Chat 外，保留跨来源重试后恢复首次错误的规则。
 	firstErr, restoredFirstErr := bizErr, false
 
 	// 记录第一次调用的失败信息（单次渠道耗时）
@@ -188,41 +203,63 @@ func Relay(c *gin.Context) {
 		Error:       bizErr.Error.Message,
 		Status:      bizErr.StatusCode,
 	}}
+	// Chat 只记录到达上游调用阶段的尝试。选中的渠道仍参与原有的重试排除和预算计算。
+	chatStopReason := ""
+	if isChat && !c.GetBool("metrics_upstream_started") {
+		retryAttempts, channelHistory = nil, nil
+	} else if isChat && retryable && retryTimes == 0 {
+		chatStopReason = "retry_limit_reached"
+	}
 	// 把目前为止的失败历史塞进 ctx，下游重试成功时由消费日志写入点拼接
 	util.PublishFailedRetryHistory(c, retryAttempts)
 
 	// 检查是否是xAI内容违规错误，如果是则记录扣费日志而不是普通失败日志
-	if relayMode != relayconstant.RelayModeSystemOne && isXAIContentViolation(bizErr.StatusCode, bizErr.Error.Message) {
+	chargedViolation := relayMode != relayconstant.RelayModeSystemOne && isXAIContentViolation(rawErr.StatusCode, rawErr.Message)
+	if chargedViolation {
 		// xAI内容违规：直接记录扣费日志，不记录普通失败日志
 		recordXAIContentViolationCharge(ctx, c, channelHistory, retryAttempts)
 	}
 	// 普通失败不再每次写 DB，统一在所有重试结束后由 recordFinalErrorLog 写一条
 
 	// 处理首次失败的渠道错误（包括自动禁用逻辑）
-	reportChannelError(channelId, channelName, keyIndex, bizErr, originalModel)
+	reportChannelError(rawErr, bizErr)
 
-	// 获取客户端传递的 X-Response-ID（用于 Claude 缓存）
-	lastChannel := getLastRetryFallbackChannel(channelId)
+	// Chat 只能复用选渠器实时确认过的渠道，不能用已自动禁用的旧对象兜底。
+	var lastChannel *dbmodel.Channel
+	if !isChat {
+		lastChannel = getLastRetryFallbackChannel(channelId)
+	}
 
 	// 如果命中了亲和规则且配置了 skip_retry_on_failure，不跨渠道重试
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		logger.Infof(ctx, "Affinity skip_retry_on_failure=true, skipping retry for model=%s channel=%d", originalModel, channelId)
 		// 清除亲和 context，防止 distributor post-Next 把失败渠道 ID 写入缓存
 		service.ClearChannelAffinityContext(c)
-		// xAI 内容违规已在上面单独记录扣费日志，避免再写一条 LogTypeError 造成同请求两条记录
-		if relayMode == relayconstant.RelayModeSystemOne || !isXAIContentViolation(bizErr.StatusCode, bizErr.Error.Message) {
-			recordFinalErrorLog(ctx, c, bizErr, retryAttempts, channelHistory, service.GetAffinityLogTag(c))
+		if !isChat {
+			if !chargedViolation {
+				recordFinalErrorLog(ctx, c, bizErr, retryAttempts, channelHistory, service.GetAffinityLogTag(c))
+			}
+			if relayMode == relayconstant.RelayModeSystemOne {
+				c.JSON(bizErr.StatusCode, gin.H{"error": bizErr.Error})
+			}
+			return
 		}
-		if relayMode == relayconstant.RelayModeSystemOne {
-			c.JSON(bizErr.StatusCode, gin.H{"error": bizErr.Error})
-		}
-		return
+		retryTimes = 0
 	}
 
 	for i := retryTimes; i > 0; i-- {
+		if isChat && (ctx.Err() != nil || c.Writer.Written()) {
+			break
+		}
 		currentAttempt := retryTimes - i + 1
 		channel, err := selectRetryChannel(ctx, group, originalModel, &failedChannelIds)
 		if err != nil {
+			if isChat {
+				if !dbmodel.IsNoAvailableChannel(err) {
+					chatStopReason = "channel_lookup_failed"
+				}
+				break
+			}
 			if lastChannel == nil || stopOnExhaustedSources(ctx) {
 				logger.Errorf(ctx, "No channels available after cycling: %v", err)
 				break
@@ -246,13 +283,11 @@ func Relay(c *gin.Context) {
 
 		logger.Infof(ctx, retryLog)
 
-		// 记录重试使用的渠道
-		channelHistory = append(channelHistory, channel.Id)
-
 		// 重新构建请求体 - 修复Content-Length错误
 		requestBody, err := common.GetRequestBody(c)
 		if err != nil {
 			logger.Errorf(ctx, "GetRequestBody failed: %v", err)
+			chatStopReason = "retry_preparation_failed"
 			break
 		}
 		// 重要：重建请求体，确保重试时有正确的内容
@@ -260,12 +295,13 @@ func Relay(c *gin.Context) {
 		logger.Debugf(ctx, "Rebuilt request body for retry, size: %d bytes", len(requestBody))
 
 		// 在调用relayHelper之前设置渠道历史，这样RelayImageHelper就能获取到了
+		channelHistory = append(channelHistory, channel.Id)
 		c.Set("admin_channel_history", channelHistory)
 		// 同步发布目前为止的失败历史，下游成功时由消费日志写入点拼接 retryHistory
 		util.PublishFailedRetryHistory(c, retryAttempts)
 
 		attemptStartTime = time.Now()
-		bizErr = measureSourceAttempt(c, func() *model.ErrorWithStatusCode { return relayHelper(c, relayMode) })
+		rawErr, bizErr = attempt()
 		if bizErr == nil {
 			// 重试成功，直接返回（无需记录错误日志）
 			// 记录渠道亲和性（使用本次成功的渠道 ID）
@@ -284,43 +320,69 @@ func Relay(c *gin.Context) {
 
 		failedChannelIds = appendUniqueChannelID(failedChannelIds, channelId)
 
-		// 把本次重试失败追加到 retryAttempts
-		retryAttempts = append(retryAttempts, util.RetryAttempt{
-			Attempt:     currentAttempt + 1,
-			ChannelId:   channel.Id,
-			ChannelName: channel.Name,
-			KeyIndex:    newKeyIndex,
-			Duration:    channelDuration,
-			Error:       bizErr.Error.Message,
-			Status:      bizErr.StatusCode,
-		})
+		if isChat && !c.GetBool("metrics_upstream_started") {
+			channelHistory = channelHistory[:len(channelHistory)-1]
+			chatStopReason = "retry_preparation_failed"
+		} else {
+			chatStopReason = ""
+			// 把本次重试失败追加到 retryAttempts
+			retryAttempts = append(retryAttempts, util.RetryAttempt{
+				Attempt:     len(retryAttempts) + 1,
+				ChannelId:   channel.Id,
+				ChannelName: channel.Name,
+				KeyIndex:    newKeyIndex,
+				Duration:    channelDuration,
+				Error:       bizErr.Error.Message,
+				Status:      bizErr.StatusCode,
+			})
+		}
 		// 同步更新 ctx 中的失败历史
 		util.PublishFailedRetryHistory(c, retryAttempts)
 
 		// 检查是否是xAI内容违规错误
-		if relayMode != relayconstant.RelayModeSystemOne && isXAIContentViolation(bizErr.StatusCode, bizErr.Error.Message) {
+		chargedViolation = relayMode != relayconstant.RelayModeSystemOne && isXAIContentViolation(rawErr.StatusCode, rawErr.Message)
+		if chargedViolation {
 			// xAI内容违规：记录扣费日志并立即停止重试
 			recordXAIContentViolationCharge(ctx, c, channelHistory, retryAttempts)
-			reportChannelError(channelId, channelName, keyIndex, bizErr, originalModel)
+			reportChannelError(rawErr, bizErr)
 			// 跳出重试循环，直接返回错误
 			break
 		}
 		// 普通失败不再每次写 DB，统一在所有重试结束后由 recordFinalErrorLog 写一条
 
-		if !shouldRetry(c, bizErr.StatusCode, bizErr.Error.Message) {
+		if !shouldRetry(c, rawErr.StatusCode, rawErr.Message) {
 			logger.Warnf(ctx, "Retry stopped: status %d is not retryable, stopping further retries", bizErr.StatusCode)
-			reportChannelError(channelId, channelName, keyIndex, bizErr, originalModel)
-			bizErr, restoredFirstErr = errorAfterCrossProviderRetry(c, firstErr, bizErr)
+			reportChannelError(rawErr, bizErr)
+			if !isChat {
+				bizErr, restoredFirstErr = errorAfterCrossProviderRetry(c, firstErr, bizErr)
+			}
 			break
 		}
 
-		reportChannelError(channelId, channelName, keyIndex, bizErr, originalModel)
+		reportChannelError(rawErr, bizErr)
+		if isChat && i == 1 && c.GetBool("metrics_upstream_started") {
+			chatStopReason = "retry_limit_reached"
+		}
 	}
 
 	// 如果所有尝试都失败
 	if bizErr != nil {
 		// 记录渠道历史到上下文中，供后续使用
 		c.Set("admin_channel_history", channelHistory)
+
+		if isChat {
+			if !chargedViolation {
+				if lastChatErr != nil && len(retryAttempts) > 0 {
+					retryAttempts[len(retryAttempts)-1].StopReason = chatStopReason
+					bizErr = finalChatError(c, lastChatErr, retryAttempts)
+				}
+				recordFinalErrorLog(ctx, c, bizErr, retryAttempts, channelHistory, service.GetAffinityLogTag(c))
+			}
+			if !c.Writer.Written() && ctx.Err() == nil {
+				c.JSON(bizErr.StatusCode, gin.H{"error": bizErr.Error})
+			}
+			return
+		}
 
 		// 把 429 友好化文案应用到 retryAttempts 里对应的条目和 bizErr，保持一致。
 		// 返回的是首次尝试的错误时，对应的是第一条；否则是最后一条。
@@ -728,9 +790,13 @@ func recordXAIContentViolationCharge(ctx context.Context, c *gin.Context, channe
 
 // 最低档允许复用仍启用的渠道，渠道和 Key 的禁用状态必须先于下一次选渠提交。
 func processChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, keyIndex int, err *model.ErrorWithStatusCode, modelName string) {
+	handleChannelRelayError(ctx, userId, channelId, channelName, keyIndex, err, modelName, util.ShouldDisableChannel(&err.Error, err.StatusCode))
+}
+
+func handleChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, keyIndex int, err *model.ErrorWithStatusCode, modelName string, disable bool) {
 	logger.Errorf(ctx, "relay error (userId #%d,channel #%d): %s", userId, channelId, err.Error.Message)
 
-	if !util.ShouldDisableChannel(&err.Error, err.StatusCode) {
+	if !disable {
 		monitor.Emit(channelId, false)
 		return
 	}

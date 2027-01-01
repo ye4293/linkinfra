@@ -3,15 +3,109 @@ package model
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
 	"math/rand"
 	"slices"
+	"strings"
 
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/logger"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+var (
+	errNoPriorities = errors.New("no priorities available")
+	errNoCandidates = errors.New("no channels available with the required priority and weight")
+)
+
+// IsNoAvailableChannel 只表示本次选择范围内没有匹配项。重试时的范围可能已因排除和降档而缩小。
+func IsNoAvailableChannel(err error) bool {
+	return errors.Is(err, errNoPriorities) || errors.Is(err, errNoCandidates) || errors.Is(err, ErrTokenProviderRoutingNoChannel)
+}
+
+func channelQueryFailureReason(err error) string {
+	var state interface{ SQLState() string }
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.Is(err, driver.ErrBadConn):
+		return "bad_connection"
+	case errors.As(err, &state):
+		return "sqlstate_" + state.SQLState()
+	case strings.HasPrefix(err.Error(), "sql: Scan error on column"):
+		// database/sql 没有为行扫描失败提供单独的错误类型。仅用于日志归类，不影响响应。
+		for _, column := range []string{"priority", "multi_key_info"} {
+			if strings.Contains(err.Error(), "name \""+column+"\"") {
+				return "scan_" + column
+			}
+		}
+		return "scan_error"
+	}
+	return fmt.Sprintf("%T", err)
+}
+
+// LogChannelQueryFailure 的日志自动带请求 ID。仅记录阶段、错误类别和连接池状态，避免输出 SQL 和凭据。
+func LogChannelQueryFailure(ctx context.Context, stage string, err error) {
+	var stats sql.DBStats
+	if pool, poolErr := DB.DB(); poolErr == nil {
+		stats = pool.Stats()
+	}
+	logger.Errorf(ctx, "channel_lookup_failed stage=%s reason=%s db_in_use=%d db_max_open=%d db_wait_count=%d",
+		stage, channelQueryFailureReason(err), stats.InUse, stats.MaxOpenConnections, stats.WaitCount)
+}
+
+// 三处查询共享同一组启用条件，避免初选、重试与失败后的核实口径不一致。
+func matchEnabledChannels(query *gorm.DB, group, model string) *gorm.DB {
+	return query.Where(clause.Eq{Column: clause.Column{Table: "abilities", Name: "group"}, Value: group}).
+		Where("abilities.model = ? AND abilities.enabled = ? AND channels.status = ?", model, true, common.ChannelStatusEnabled)
+}
+
+func enabledChannels(ctx context.Context, group, model string) *gorm.DB {
+	return matchEnabledChannels(DB.WithContext(ctx).Table("channels").
+		Joins("JOIN abilities ON channels.id = abilities.channel_id"), group, model)
+}
+
+// CheckChannelAvailability 不选取渠道或轮转 Key。保留来源边界，忽略失败历史和优先级。
+// 分批读取路由所需的最少字段，找到第一条匹配记录即停止。
+func CheckChannelAvailability(ctx context.Context, group, model string) error {
+	routing := TokenProviderRoutingFrom(ctx)
+	const batchSize = 64
+	afterID := 0
+	miss := errNoCandidates
+	for {
+		query := enabledChannels(ctx, group, model)
+		if !HasRetryBoundary(ctx) && routing.IsEmpty() {
+			query = query.Select("channels.id").Limit(1)
+		} else {
+			query = query.Select("channels.id, channels.type, channels.config").
+				Where("channels.id > ?", afterID).Order("channels.id").Limit(batchSize)
+		}
+		var channels []Channel
+		if err := query.Find(&channels).Error; err != nil {
+			return err
+		}
+		for i := range channels {
+			if !RetryProviderAllows(ctx, &channels[i]) {
+				continue
+			}
+			if routing.AllowsChannel(&channels[i]) {
+				return nil
+			}
+			miss = ErrTokenProviderRoutingNoChannel
+		}
+		if len(channels) < batchSize {
+			return miss
+		}
+		afterID = channels[len(channels)-1].Id
+	}
+}
 
 // channelSelector 是一次选渠的状态：在分组和模型下启用的渠道里，按令牌的来源路由分层，
 // 层内沿用管理员的优先级和权重。没有设置路由时只有一层，过程与引入来源路由之前相同。
@@ -19,8 +113,6 @@ type channelSelector struct {
 	ctx        context.Context
 	group      string
 	model      string
-	groupCol   string
-	trueVal    string
 	excludeIds []int
 	routing    TokenProviderRouting
 
@@ -151,7 +243,7 @@ func (s *channelSelector) pickAtLowest(priority int) (*Channel, error) {
 func (s *channelSelector) pickInLayer(layer int, priorities []int, skipPriorityLevels int, failed map[string]failedSource) (*Channel, error, error) {
 	if len(priorities) == 0 {
 		s.logMiss(layer, fmt.Sprintf("No priorities found for group=%s, model=%s, excludeIds=%v", s.group, s.model, s.excludeIds))
-		return nil, errors.New("no priorities available"), nil
+		return nil, errNoPriorities, nil
 	}
 
 	// skipPriorityLevels 基于完整优先级序列，而不是排除失败渠道后的剩余优先级。
@@ -190,7 +282,7 @@ func (s *channelSelector) pickInLayer(layer int, priorities []int, skipPriorityL
 		}
 		return channel, nil, nil
 	}
-	return nil, errors.New("no channels available with the required priority and weight"), nil
+	return nil, errNoCandidates, nil
 }
 
 // logMiss 记录一层里选不到渠道。只有一个来源、没有设置路由时这是异常情况；
@@ -269,14 +361,12 @@ func (s *channelSelector) tier(priority int) (*channelTier, error) {
 
 func (s *channelSelector) loadTier(priority int, excludeIDs []int) (*channelTier, error) {
 	tier := &channelTier{}
-	query := DB.WithContext(s.ctx).Table("channels").
-		Joins("JOIN abilities ON channels.id = abilities.channel_id").
-		Where("abilities."+s.groupCol+" = ? AND abilities.model = ? AND abilities.enabled = ? AND abilities.priority = ? AND channels.status = ?",
-			s.group, s.model, s.trueVal, priority, common.ChannelStatusEnabled)
+	query := enabledChannels(s.ctx, s.group, s.model).Where("abilities.priority = ?", priority)
 	if len(excludeIDs) > 0 {
 		query = query.Where("channels.id NOT IN ?", excludeIDs)
 	}
 	if err := query.Find(&tier.all).Error; err != nil {
+		LogChannelQueryFailure(s.ctx, fmt.Sprintf("candidates priority=%d", priority), err)
 		return nil, err
 	}
 	needSources := !s.routing.IsEmpty() || s.descendPerSource

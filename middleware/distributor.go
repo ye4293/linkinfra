@@ -102,10 +102,25 @@ func responsesHistoryRoutingConflict(c *gin.Context, routing model.TokenProvider
 	return ""
 }
 
+// NoAvailableChannelMessage 只用于已确认无匹配的请求，保留令牌来源路由的说明。
+func NoAvailableChannelMessage(group, modelName string, routing model.TokenProviderRouting, err error) string {
+	if errors.Is(err, model.ErrTokenProviderRoutingNoChannel) {
+		return fmt.Sprintf("There are no channels available for model %s within the provider routing of this API key (%s). Providers outside the routing are not used; change the provider routing of the API key to allow them.",
+			modelName, routing)
+	}
+	return fmt.Sprintf("There are no channels available for model %s under the current group %s", modelName, group)
+}
+
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		userId := c.GetInt("id")
-		userGroup, _ := model.CacheGetUserGroup(userId)
+		userGroup, groupErr := model.CacheGetUserGroup(userId)
+		// 查到分组后写回 Redis 失败时仍可继续。分组本身读取失败不能用空组去选渠。
+		if groupErr != nil && userGroup == "" {
+			model.LogChannelQueryFailure(c.Request.Context(), "group", groupErr)
+			abortWithMessage(c, http.StatusInternalServerError, "Failed to look up the user group. Please try again later.")
+			return
+		}
 		c.Set("group", userGroup)
 		if err := service.BindResponsesState(c); err != nil {
 			abortWithMessage(c, http.StatusConflict, err.Error())
@@ -218,21 +233,17 @@ func Distribute() func(c *gin.Context) {
 						c.Set("cached_key_index", cachedKeyIndex)
 					}
 					if err != nil {
-						message := fmt.Sprintf("There are no channels available for model %s under the current group %s", modelRequest.Model, userGroup)
+						if !model.IsNoAvailableChannel(err) || channel != nil {
+							abortWithMessage(c, http.StatusInternalServerError, "Failed to look up channels. Please try again later.")
+							return
+						}
 						if errors.Is(err, model.ErrTokenProviderRoutingNoChannel) {
 							if provider := model.RetryProvider(c.Request.Context()); boundByHistory && provider != "" {
 								abortWithMessage(c, http.StatusConflict, fmt.Sprintf("This request requires the provider %q, which has no channel allowed by the provider routing of this API key.", provider))
 								return
 							}
-							// 有可用渠道，但都在这个令牌的来源路由之外：说明原因，不换到路由之外的来源。
-							message = fmt.Sprintf("There are no channels available for model %s within the provider routing of this API key (%s). Providers outside the routing are not used; change the provider routing of the API key to allow them.",
-								modelRequest.Model, routing)
 						}
-						if channel != nil {
-							logger.Error(c.Request.Context(), fmt.Sprintf("Channel does not exist：%d", channel.Id))
-							message = "Database consistency has been violated, please contact the administrator"
-						}
-						abortWithMessage(c, http.StatusServiceUnavailable, message)
+						abortWithMessage(c, http.StatusServiceUnavailable, NoAvailableChannelMessage(userGroup, modelRequest.Model, routing, err))
 						return
 					}
 				}

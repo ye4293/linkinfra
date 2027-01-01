@@ -8,6 +8,16 @@
 
 ## 2027-01-02
 
+### v0.1.70 选渠与重试错误详情
+
+- 分支 `main`，类型 release。前后端同步标记为 `v0.1.70`，更新 `VERSION`、`docs/CHANGELOG.md` 和 `AGENT.md`。无需数据库迁移。
+- 发布审查修复了 Chat 重试准备失败时多算一次上游调用和记录错误渠道的问题。管理端在日志详情展示网关停止原因，保留上游实际状态。涉及后端 `controller/relay.go`、`router/chat_channel_error_test.go`，前端 `sections/log/tables/columns.tsx`、`sections/log/tables/index.tsx`、`lib/log-retry.ts` 和 `scripts/test-log-retry.cjs`。详见[实现计划](plans/2027-01-02-channel-availability-errors.md)。
+
+### fix(relay) 区分选渠查询失败、渠道耗尽和 Chat 上游错误
+
+- 分支 `main`，类型修复。涉及 `model/cache.go`、`model/channel_select.go`、`model/channel_select_test.go`、`middleware/distributor.go`、`controller/relay.go`、`controller/retry_policy.go`、`controller/chat_error.go`、`controller/channel_test_failure.go`、`router/chat_channel_error_test.go`、`router/cross_provider_error_test.go`、`docs/CHANGELOG.md` 和[实现计划](plans/2027-01-02-channel-availability-errors.md)。
+- 首次选渠查询失败返回 500，并按请求记录失败阶段、错误类别和连接池状态。Chat 在自动禁用完成后按请求范围核实存活渠道，确认耗尽才生成无渠道 503，其余情况保留最后一次上游的脱敏错误和各次尝试的真实状态。
+
 ### v0.1.69 渠道测试失败详情
 
 - 分支 `main`，类型 release。更新 `VERSION` 与 `docs/CHANGELOG.md`，前后端同步标记为 `v0.1.69`。建议先更新后端镜像，再验证控制台的错误详情。

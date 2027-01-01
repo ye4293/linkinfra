@@ -162,15 +162,11 @@ func (env *crossProviderEnv) errorLog() model.Log {
 const (
 	crossFirstMessage = "rate limit reached on the first provider"
 	crossOtherMessage = "this provider does not support the requested feature"
-	// 通用循环（systemone 除外）把 429 的文案换成这一句。
-	saturatedMessage = "The current group upstream load is saturated, please try again later."
 )
 
 const crossProviderRules = `[{"models":["^(jev|claude|gemini|gpt)-"],"providers":["p-first","p-second"]}]`
 
-// 互通规则让重试可以换到另一个 provider。换过去之后得到不可重试的错误（那个 provider 不支持请求里的功能）时，
-// 客户端看到的是首次尝试的错误（限流），而不是后一个 provider 的 400：原 provider 恢复后同样的请求可以成功。
-// 通用、Claude、Gemini、Responses 四个重试循环的行为一致；其余情况返回的错误与之前相同。
+// Chat 保留最后一次实际错误，其他协议仍可在跨来源不可重试时恢复首次错误。
 func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 	openAIError := func(status int, message, kind string) upstreamReply {
 		return upstreamReply{status: status, body: `{"error":{"message":"` + message + `","type":"` + kind + `"}}`}
@@ -197,7 +193,7 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 			rateLimited:   openAIError(429, crossFirstMessage, "rate_limit_error"),
 			unsupported:   openAIError(400, crossOtherMessage, "invalid_request_error"),
 			overloaded:    openAIError(503, "overloaded", "server_error"),
-			rateLimitText: saturatedMessage,
+			rateLimitText: crossFirstMessage,
 		},
 		{
 			name: "Claude", channelType: common.ChannelTypeAnthropic, model: "claude-test", path: "/v1/messages",
@@ -240,16 +236,19 @@ func TestCrossProviderRetryKeepsOriginalError(t *testing.T) {
 
 			require.NoError(t, common.UpdateProviderInteropRulesByJSONString(crossProviderRules))
 
-			// 换到另一个 provider 后得到不可重试的错误：返回首次尝试的错误。
+			// 换到另一个 provider 后得到不可重试的错误。
 			status, body, hits = send(protocol.rateLimited, protocol.unsupported)
 			require.Equal(t, []int{1, 2}, hits)
-			require.Equal(t, http.StatusTooManyRequests, status, body)
-			require.Contains(t, body, protocol.rateLimitText)
-			require.NotContains(t, body, crossOtherMessage)
-			// 错误日志记的是返回给客户端的错误；后一个 provider 的错误保留在重试明细里。
+			wantStatus, wantMessage, hiddenMessage := http.StatusTooManyRequests, protocol.rateLimitText, crossOtherMessage
+			if protocol.path == "/v1/chat/completions" {
+				wantStatus, wantMessage, hiddenMessage = http.StatusBadRequest, crossOtherMessage, protocol.rateLimitText
+			}
+			require.Equal(t, wantStatus, status, body)
+			require.Contains(t, body, wantMessage)
+			require.NotContains(t, body, hiddenMessage)
 			entry := env.errorLog()
-			require.Contains(t, entry.Content, protocol.rateLimitText)
-			require.NotContains(t, entry.Content, crossOtherMessage)
+			require.Contains(t, entry.Content, wantMessage)
+			require.NotContains(t, entry.Content, hiddenMessage)
 			require.Contains(t, entry.Other, "retryHistory:")
 			require.Contains(t, entry.Other, protocol.rateLimitText)
 			require.Contains(t, entry.Other, crossOtherMessage)
@@ -286,13 +285,13 @@ func TestChatRetrySingleTierUnauthorized(t *testing.T) {
 	require.NoError(t, env.db.Model(&model.Channel{}).Where("id = ?", 2).Update("priority", 100).Error)
 	require.NoError(t, env.db.Model(&model.Ability{}).Where("channel_id = ?", 2).Update("priority", 100).Error)
 	unauthorized := upstreamReply{status: http.StatusUnauthorized, body: `{"error":{"message":"account deactivated","type":"authentication_error"}}`}
-	send := func() []int {
+	send := func(wantStatus int) []int {
 		t.Helper()
 		status, body, hits := env.send("/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, unauthorized, unauthorized)
-		require.Equal(t, http.StatusUnauthorized, status, body)
+		require.Equal(t, wantStatus, status, body)
 		return hits
 	}
-	hits := send()
+	hits := send(401)
 	require.Len(t, hits, 4)
 	require.NotEqual(t, hits[0], hits[1])
 	require.Equal(t, hits[:2], hits[2:])
@@ -318,11 +317,11 @@ func TestChatRetrySingleTierUnauthorized(t *testing.T) {
 		require.NoError(t, env.db.Create(&channel).Error)
 		require.NoError(t, env.db.Create(&model.Ability{ChannelId: id, Group: seed.Group, Model: seed.Models, Enabled: true, Priority: seed.Priority}).Error)
 	}
-	require.Len(t, send(), 4)
+	require.Len(t, send(401), 4)
 	var disabled int64
 	require.NoError(t, env.db.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusAutoDisabled).Count(&disabled).Error)
 	require.EqualValues(t, 4, disabled, "四次尝试必须使用四个不同的渠道")
-	require.Len(t, send(), 1, "最后一个渠道也被禁用后必须停止")
+	require.Len(t, send(503), 1, "最后一个渠道也被禁用后必须停止")
 }
 
 // 最低档只剩一个多 Key 渠道。每次转发只应轮询一次，日志里的索引应对应实际使用的 Key。
@@ -336,10 +335,11 @@ func TestChatRetryLowestTierPolling(t *testing.T) {
 	for _, disable := range []bool{false, true} {
 		config.AutomaticDisableChannelEnabled = disable
 		status, body, hits := env.send("/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, unauthorized, unauthorized)
-		require.Equal(t, 401, status, body)
 		if disable {
+			require.Equal(t, 503, status, body)
 			require.Equal(t, []int{1, 1}, hits, "两把 Key 都禁用后停止")
 		} else {
+			require.Equal(t, 401, status, body)
 			require.Equal(t, []int{1, 1, 1, 1}, hits)
 		}
 		_, history, ok := strings.Cut(env.errorLog().Other, "retryHistory:")

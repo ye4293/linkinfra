@@ -64,8 +64,8 @@ func stopOnExhaustedSources(ctx context.Context) bool {
 // selectRetryChannel 有 Provider 时由选渠器在最低档轮换。无来源边界时保留原来的整轮重置。
 func selectRetryChannel(ctx context.Context, group string, model string, failedChannelIds *[]int) (*dbmodel.Channel, error) {
 	channel, err := dbmodel.SelectRetryChannel(ctx, group, model, *failedChannelIds)
-	if err != nil {
-		// provider 组内耗尽时明确失败，不重置失败列表或进入其他 provider。
+	if dbmodel.IsNoAvailableChannel(err) {
+		// 只有确认候选用尽才能重置失败列表。查询失败不能当作耗尽。
 		if stopOnExhaustedSources(ctx) {
 			return nil, err
 		}

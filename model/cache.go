@@ -436,13 +436,13 @@ func isExcludedChannel(channelID int, excludeIds []int) bool {
 	return false
 }
 
-func getSortedSatisfiedChannelPriorities(group string, model string, groupCol string, trueVal string) ([]int, error) {
+func getSortedSatisfiedChannelPriorities(ctx context.Context, group, model string) ([]int, error) {
 	var priorities []int
-	err := DB.Table("abilities").
-		Joins("JOIN channels ON abilities.channel_id = channels.id").
-		Where("abilities."+groupCol+" = ? AND abilities.model = ? AND abilities.enabled = ? AND channels.status = ?", group, model, trueVal, common.ChannelStatusEnabled).
+	err := matchEnabledChannels(DB.WithContext(ctx).Table("abilities").
+		Joins("JOIN channels ON abilities.channel_id = channels.id"), group, model).
 		Pluck("DISTINCT abilities.priority", &priorities).Error
 	if err != nil {
+		LogChannelQueryFailure(ctx, "priorities", err)
 		return nil, fmt.Errorf("failed to fetch priorities: %w", err)
 	}
 
@@ -531,19 +531,15 @@ func SelectRetryChannel(ctx context.Context, group, model string, failedIDs []in
 }
 
 func selectSatisfiedChannel(ctx context.Context, group, model string, skipPriorityLevels int, excludeIds []int, retry bool) (*Channel, error) {
-	groupCol, trueVal := "`group`", "1"
-	if common.UsingPostgreSQL {
-		groupCol, trueVal = `"group"`, "true"
-	}
 	// 查询所有优先级。这里不能应用排除条件，否则 skipPriorityLevels 会按"剩余优先级"错位。
-	priorities, err := getSortedSatisfiedChannelPriorities(group, model, groupCol, trueVal)
+	priorities, err := getSortedSatisfiedChannelPriorities(ctx, group, model)
 	if err != nil {
 		return nil, err
 	}
 
 	// 按令牌的来源路由分层选渠；层内沿用优先级、权重和 provider 重试的降档规则（见 channelSelector）。
 	selector := &channelSelector{
-		ctx: ctx, group: group, model: model, groupCol: groupCol, trueVal: trueVal,
+		ctx: ctx, group: group, model: model,
 		excludeIds: excludeIds, routing: TokenProviderRoutingFrom(ctx),
 		descend:       RetryProvider(ctx) != "" && ResponseStateChannel(ctx) == 0,
 		retryAtLowest: retry,
@@ -577,13 +573,6 @@ func CacheGetRandomSatisfiedChannelWithCapability(
 	responseID string,
 	excludeChannelIds ...[]int,
 ) (*Channel, error) {
-	groupCol := "`group`"
-	trueVal := "1"
-	if common.UsingPostgreSQL {
-		groupCol = `"group"`
-		trueVal = "true"
-	}
-
 	// 解析排除的渠道ID列表
 	var excludeIds []int
 	if len(excludeChannelIds) > 0 && len(excludeChannelIds[0]) > 0 {
@@ -591,18 +580,18 @@ func CacheGetRandomSatisfiedChannelWithCapability(
 	}
 
 	// 获取完整优先级列表，保持 skipPriorityLevels 与原始优先级层级一致。
-	priorities, err := getSortedSatisfiedChannelPriorities(group, model, groupCol, trueVal)
+	priorities, err := getSortedSatisfiedChannelPriorities(ctx, group, model)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(priorities) == 0 {
-		return nil, errors.New("no priorities available")
+		return nil, errNoPriorities
 	}
 
 	// 从选定的优先级往下遍历，寻找支持指定能力的渠道；高优先级的渠道不支持该能力是常态，不逐档记日志。
 	selector := &channelSelector{
-		ctx: ctx, group: group, model: model, groupCol: groupCol, trueVal: trueVal,
+		ctx: ctx, group: group, model: model,
 		excludeIds: excludeIds, routing: TokenProviderRoutingFrom(ctx), quiet: true,
 		accept: func(channel *Channel) bool {
 			cfg, err := channel.LoadConfig()
