@@ -98,12 +98,13 @@ func RelayClaudeNative(c *gin.Context) *model.ErrorWithStatusCode {
 		var rawBody map[string]json.RawMessage
 		if jsonErr := json.Unmarshal(originRequestBody, &rawBody); jsonErr == nil {
 			rawBody["max_tokens"] = json.RawMessage("4096")
+			claudeReq.MaxTokens = 4096
 			originRequestBody, _ = json.Marshal(rawBody)
 		}
 	}
 
 	adaptor.Init(meta)
-	c.Set("metrics_upstream_started", true)
+	claudeLogRequest(&claudeReq, originRequestBody).dispatch(c, startTime)
 	resp, err := adaptor.DoRequest(c, meta, bytes.NewBuffer(originRequestBody))
 	if err != nil {
 		return openai.ErrorWrapper(err, "failed_to_send_request", http.StatusBadGateway)
@@ -175,13 +176,13 @@ func RelayClaudeNative(c *gin.Context) *model.ErrorWithStatusCode {
 	}
 
 	ctx = dbmodel.WithRankingUsage(ctx, meta.BillingModelName(), meta.Config.Provider, claudeRankingTokens(usageMetadata))
-	go recordClaudeConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, 0, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost)
+	go recordClaudeConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, 0, actualQuota, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost)
 
 	return nil
 }
 
 // recordClaudeConsumption 记录 Claude 消费日志
-func recordClaudeConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *anthropic.Usage, firstWordLatency float64, groupRatio float64, cost ClaudeTokenCost) {
+func recordClaudeConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, duration float64, isStream bool, c *gin.Context, usageMetadata *anthropic.Usage, firstWordLatency float64, groupRatio float64, cost ClaudeTokenCost) {
 	err := dbmodel.PostConsumeTokenQuota(tokenId, quota)
 	if err != nil {
 		logger.Error(ctx, "error consuming token remain quota: "+err.Error())
@@ -196,7 +197,7 @@ func recordClaudeConsumption(ctx context.Context, userId, channelId, tokenId int
 	dbmodel.UpdateChannelUsedQuota(channelId, quota)
 
 	// 记录日志
-	logContent := fmt.Sprintf("Claude API %s", requestPath)
+	logContent := common.TokenPriceLog(cost.charge.input, cost.charge.output)
 	referer := c.Request.Header.Get("HTTP-Referer")
 	title := c.Request.Header.Get("X-Title")
 
@@ -231,7 +232,7 @@ func recordClaudeConsumption(ctx context.Context, userId, channelId, tokenId int
 		billingDetails["claude_cache_read_ratio"] = p.read
 	}
 	billingDetails = enrichBillingDetailsFromContext(c, billingDetails)
-	other = appendBillingDetails(ctx, other, billingDetails)
+	other = appendBillingDetails(c, other, billingDetails)
 	other = util.AppendRetryHistoryOther(c, other, duration)
 
 	dbmodel.RecordConsumeLogWithOtherAndRequestID(ctx, userId, channelId, promptTokens, completionTokens, modelName,
@@ -510,6 +511,7 @@ func doNativeClaudeStreamResponse(c *gin.Context, resp *http.Response, meta *uti
 	var lastUsageMetadata = &anthropic.Usage{}
 	var openaiErr *model.ErrorWithStatusCode
 
+	markOutput := firstOutputMarker(c)
 	helper.StreamScannerHandler(c, resp, meta, func(data string) bool {
 		var claudeResponse anthropic.StreamResponse
 		err := json.Unmarshal([]byte(data), &claudeResponse)
@@ -522,6 +524,12 @@ func doNativeClaudeStreamResponse(c *gin.Context, resp *http.Response, meta *uti
 			return false
 		}
 
+		if d := claudeResponse.Delta; d != nil && (d.Text != "" || d.Thinking != "" || d.PartialJson != "") {
+			markOutput()
+		}
+		if b := claudeResponse.ContentBlock; b != nil && (b.Text != "" || b.Thinking != "" || b.Name != "") {
+			markOutput()
+		}
 		helper.ClaudeChunkData(c, claudeResponse, data)
 
 		// 更新使用量统计
@@ -540,8 +548,6 @@ func doNativeClaudeStreamResponse(c *gin.Context, resp *http.Response, meta *uti
 				logger.Info(c.Request.Context(), fmt.Sprintf("[Claude Cache Debug] Usage为空，跳过缓存处理(流式) - ResponseID: %s", claudeResponse.Message.Id))
 			}
 
-		} else if claudeResponse.Type == "content_block_delta" {
-			// 首字时间由 StreamScannerHandler 统一设置，这里不需要处理
 		} else if claudeResponse.Type == "message_delta" {
 			// 打印原始 message_delta，包含 stop_reason、usage、output_tokens_details 等完整信息
 			logger.Info(c.Request.Context(), fmt.Sprintf("[Claude Stream] message_delta raw: %s", data))
@@ -591,8 +597,6 @@ func doNativeClaudeStreamResponse(c *gin.Context, resp *http.Response, meta *uti
 					lastUsageMetadata.ServerToolUse.WebSearchRequests = claudeResponse.Usage.ServerToolUse.WebSearchRequests
 				}
 			}
-		} else if claudeResponse.Type == "content_block_start" {
-		} else {
 		}
 		return true
 	})

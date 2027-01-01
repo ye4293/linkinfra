@@ -150,7 +150,8 @@ func RecordConsumeLogWithOtherAndRequestID(ctx context.Context, userId int, chan
 				originModel := strings.TrimPrefix(part, "origin_model_name:")
 				logModelName = originModel + "->" + modelName
 				dbModelName = originModel
-			} else {
+			} else if !strings.HasPrefix(part, "billingDetails:") {
+				// 正文已有单价，内部计费字段只写数据库，避免在控制台重复打印。
 				filtered = append(filtered, part)
 			}
 		}
@@ -236,102 +237,87 @@ func RecordErrorLogWithRequestID(ctx context.Context, userId int, channelId int,
 	})
 }
 
-func GetCurrentAllLogsAndCount(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, xRequestId string, xResponseId string, page int, pageSize int, channel int) (logs []*Log, total int64, err error) {
-	var tx *gorm.DB
-
-	// 根据日志类型筛选
-	if logType == LogTypeUnknown {
-		tx = LOG_DB
-	} else {
-		tx = LOG_DB.Where("type = ?", logType)
-	}
-
-	// 时间范围转 id 范围（二分查找主键）
-	tx = applyLogIdRange(tx, startTimestamp, endTimestamp)
-
-	// 进一步根据提供的参数筛选日志
-	if modelName != "" {
-		tx = tx.Where("model_name = ?", modelName)
-	}
-	if username != "" {
-		tx = tx.Where("username = ?", username)
-	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-	}
-	if xRequestId != "" {
-		tx = tx.Where("x_request_id = ?", xRequestId)
-	}
-	if xResponseId != "" {
-		tx = tx.Where("x_response_id = ?", xResponseId)
-	}
-	if channel != 0 {
-		tx = tx.Where("channel_id = ?", channel)
-	}
-
-	// 首先计算满足条件的总数
-	err = tx.Model(&Log{}).Count(&total).Error
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// 计算起始索引。第一页的起始索引为0。
-	offset := (page - 1) * pageSize
-
-	// 然后获取满足条件的日志数据
-	err = tx.Order("id desc").Limit(pageSize).Offset(offset).Find(&logs).Error
-	if err != nil {
-		return nil, total, err
-	}
-
-	// 返回日志数据、总数以及错误信息
-	return logs, total, nil
+// LogListFilter 的 UserID 非空时，只能读取该用户的日志和用户可见列。
+type LogListFilter struct {
+	UserID                                                *int
+	LogType, Channel                                      int
+	Start, End                                            int64
+	ModelName, Username, TokenName, RequestID, ResponseID string
 }
 
-func GetCurrentUserLogsAndCount(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, xRequestId string, xResponseId string, page int, pageSize int) (logs []*Log, total int64, err error) {
-	var tx *gorm.DB
+type LogPage struct {
+	List        []*Log `json:"list"`
+	CurrentPage int    `json:"currentPage"`
+	PageSize    int    `json:"pageSize"`
+	Total       *int64 `json:"total"`
+	HasMore     bool   `json:"has_more,omitempty"`
+}
 
-	// 筛选基于用户ID和日志类型
-	if logType == LogTypeUnknown {
-		tx = LOG_DB.Where("user_id = ?", userId)
+// QueryLogPage 默认仍返回完整总数。控制台先取一页，只有无法从本页确定总数时才单独统计。
+func QueryLogPage(ctx context.Context, f LogListFilter, page, size int, view string) (LogPage, error) {
+	result := LogPage{CurrentPage: page, PageSize: size, List: []*Log{}}
+	tx := LOG_DB.WithContext(ctx).Model(&Log{})
+	if f.UserID != nil {
+		tx = tx.Where("user_id = ?", *f.UserID)
+	}
+	if f.LogType != LogTypeUnknown {
+		tx = tx.Where("type = ?", f.LogType)
+	}
+	// 分页、计数和导出用同一时间范围，避免逐次远程二分查询和并发写入时的时间乱序。
+	if f.Start > 0 {
+		tx = tx.Where("created_at >= ?", f.Start)
+	}
+	if f.End > 0 {
+		tx = tx.Where("created_at <= ?", f.End)
+	}
+	if f.ModelName != "" {
+		tx = tx.Where("model_name = ?", f.ModelName)
+	}
+	if f.Username != "" {
+		tx = tx.Where("username = ?", f.Username)
+	}
+	if f.TokenName != "" {
+		tx = tx.Where("token_name = ?", f.TokenName)
+	}
+	if f.RequestID != "" {
+		tx = tx.Where("x_request_id = ?", f.RequestID)
+	}
+	if f.ResponseID != "" {
+		tx = tx.Where("x_response_id = ?", f.ResponseID)
+	}
+	if f.Channel != 0 {
+		tx = tx.Where("channel_id = ?", f.Channel)
+	}
+
+	limit := size
+	if view == "page" {
+		if page < 1 || size < 1 || size > 10000 || page-1 > (math.MaxInt-size)/size {
+			return result, errors.New("invalid log pagination")
+		}
+		limit++
 	} else {
-		tx = LOG_DB.Where("user_id = ? and type = ?", userId, logType)
+		result.Total = new(int64)
+		if err := tx.Count(result.Total).Error; err != nil || view == "count" {
+			return result, err
+		}
 	}
-
-	// 时间范围转 id 范围（二分查找主键）
-	tx = applyLogIdRange(tx, startTimestamp, endTimestamp)
-
-	// 进一步根据提供的参数筛选日志
-	if modelName != "" {
-		tx = tx.Where("model_name = ?", modelName)
+	if f.UserID != nil {
+		tx = tx.Select(userLogColumns)
 	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
+	offset := (page - 1) * size
+	if err := tx.Order("id desc").Limit(limit).Offset(offset).Find(&result.List).Error; err != nil {
+		return result, err
 	}
-	if xRequestId != "" {
-		tx = tx.Where("x_request_id = ?", xRequestId)
+	if view == "page" {
+		if len(result.List) > size {
+			result.HasMore = true
+			result.List = result.List[:size]
+		} else if page == 1 || len(result.List) > 0 {
+			total := int64(offset + len(result.List))
+			result.Total = &total
+		}
 	}
-	if xResponseId != "" {
-		tx = tx.Where("x_response_id = ?", xResponseId)
-	}
-
-	// 首先计算满足条件的总数
-	err = tx.Model(&Log{}).Count(&total).Error
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// 计算起始索引，基于page和pageSize。第一页的起始索引为0。
-	offset := (page - 1) * pageSize
-
-	// 然后获取满足条件的日志数据
-	err = tx.Select(userLogColumns).Order("id desc").Limit(pageSize).Offset(offset).Find(&logs).Error
-	if err != nil {
-		return nil, total, err
-	}
-
-	// 返回日志数据、总数以及错误信息
-	return logs, total, nil
+	return result, nil
 }
 
 // userLogColumns 是用户查日志时取的列。主用户查子用户的日志（GetSubUserLogsAndCount）取同样的列。

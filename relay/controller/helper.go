@@ -280,7 +280,7 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 	if modelPrice != -1 {
 		// 使用固定价格计费（按次计费）
 		quota = int64(modelPrice * 500000 * groupRatio)
-		logContent = fmt.Sprintf("模型固定价格 %.2f$，等级折扣 %.2f，渠道折扣 %.2f，计费标签折扣 %.2f", modelPrice, tierRatio, meta.ChannelDiscount, meta.BillingTagDiscount)
+		logContent = common.FixedPriceLog(modelPrice)
 	} else {
 		// 使用基于token的倍率计费
 		if usage.Gemini != nil {
@@ -295,7 +295,7 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 			}
 			quota = charge.quota(promptTokens, completionTokens, groupRatio, true)
 		}
-		logContent = fmt.Sprintf("模型倍率 %.2f，等级折扣 %.2f，渠道折扣 %.2f，计费标签折扣 %.2f，补全倍率 %.2f", charge.input, tierRatio, meta.ChannelDiscount, meta.BillingTagDiscount, charge.output)
+		logContent = common.TokenPriceLog(charge.input, charge.output)
 	}
 
 	quotaDelta := quota - preConsumedQuota
@@ -335,7 +335,7 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 			billingDetails["billing_type"] = "token"
 			charge.logFields(billingDetails)
 		}
-		otherInfo = appendBillingDetails(ctx, otherInfo, billingDetails)
+		otherInfo = appendBillingDetails(c, otherInfo, billingDetails)
 		// 把重试历史（如有）也拼进 other，供管理员展开查看
 		otherInfo = util.AppendRetryHistoryOther(c, otherInfo, duration)
 		// 获取 X-Request-ID
@@ -398,13 +398,16 @@ func getChannelHistoryInfo(c *gin.Context) string {
 }
 
 // appendBillingDetails 向 other 字段追加计费详情 JSON
-func appendBillingDetails(ctx context.Context, other string, details map[string]interface{}) string {
+func appendBillingDetails(c *gin.Context, other string, details map[string]interface{}) string {
 	if len(details) == 0 {
 		return other
 	}
+	if request, ok := c.Get("log_request"); ok {
+		details["request"] = request
+	}
 	detailsBytes, err := json.Marshal(details)
 	if err != nil {
-		logger.Error(ctx, "error marshalling billing details: "+err.Error())
+		logger.Error(c.Request.Context(), "error marshalling billing details: "+err.Error())
 		return other
 	}
 	billingInfo := fmt.Sprintf("billingDetails:%s", string(detailsBytes))

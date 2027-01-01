@@ -104,7 +104,9 @@ func RelayOpenaiResponseNative(c *gin.Context) *model.ErrorWithStatusCode {
 	//先写死透传
 
 	adaptor.Init(meta)
-	c.Set("metrics_upstream_started", true)
+	reasoning, _ := openaiResponseRequest.Reasoning.(map[string]any)
+	effort, _ := reasoning["effort"].(string)
+	logRequest{MaxOutput: openaiResponseRequest.MaxOutputTokens, Effort: effort}.dispatch(c, startTime)
 	resp, err := adaptor.DoRequest(c, meta, bytes.NewBuffer(originRequestBody))
 	if err != nil {
 		if ctx.Err() != nil {
@@ -162,13 +164,13 @@ func RelayOpenaiResponseNative(c *gin.Context) *model.ErrorWithStatusCode {
 	}
 
 	ctx = dbmodel.WithRankingUsage(ctx, meta.BillingModelName(), meta.Config.Provider, int64(promptTokens)+int64(completionTokens))
-	go recordOpenaiResponseConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, cost.CacheTokens, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost.charge)
+	go recordOpenaiResponseConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, cost.CacheTokens, actualQuota, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost.charge)
 
 	return nil
 }
 
 // recordOpenaiResponseConsumption 记录 OpenAI Response API 消费日志
-func recordOpenaiResponseConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *openai.ResponseUsage, firstWordLatency float64, groupRatio float64, charge textCharge) {
+func recordOpenaiResponseConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, duration float64, isStream bool, c *gin.Context, usageMetadata *openai.ResponseUsage, firstWordLatency float64, groupRatio float64, charge textCharge) {
 	err := dbmodel.PostConsumeTokenQuota(tokenId, quota)
 	if err != nil {
 		logger.Error(ctx,
@@ -185,7 +187,7 @@ func recordOpenaiResponseConsumption(ctx context.Context, userId, channelId, tok
 	dbmodel.UpdateChannelUsedQuota(channelId, quota)
 
 	// 记录日志
-	logContent := fmt.Sprintf("openai response API %s", requestPath)
+	logContent := common.TokenPriceLog(charge.input, charge.output)
 	referer := c.Request.Header.Get("HTTP-Referer")
 	title := c.Request.Header.Get("X-Title")
 
@@ -212,7 +214,7 @@ func recordOpenaiResponseConsumption(ctx context.Context, userId, channelId, tok
 	}
 	charge.logFields(billingDetails)
 	billingDetails = enrichBillingDetailsFromContext(c, billingDetails)
-	other = appendBillingDetails(ctx, other, billingDetails)
+	other = appendBillingDetails(c, other, billingDetails)
 	other = util.AppendRetryHistoryOther(c, other, duration)
 
 	dbmodel.RecordConsumeLogWithOtherAndRequestID(ctx, userId, channelId, promptTokens, completionTokens, modelName,
@@ -423,12 +425,16 @@ func doNativeOpenaiResponseStream(c *gin.Context, resp *http.Response, meta *uti
 	var pending []pendingEvent
 	pendingBytes := 0
 	meta.DeferPingUntilResponse = true
+	markOutput := firstOutputMarker(c)
 	helper.StreamScannerHandler(c, resp, meta, func(data string) bool {
 		var streamResponse openai.OpenaiResponseStreamResponse
 		err := json.Unmarshal([]byte(data), &streamResponse)
 		if err != nil {
 			openaiErr = openai.ErrorWrapper(err, "unmarshal_response_failed", http.StatusInternalServerError)
 			return false
+		}
+		if streamResponse.Delta != "" {
+			markOutput()
 		}
 		if streamResponse.Response != nil && streamResponse.Response.ID != "" {
 			streamResponseID = streamResponse.Response.ID

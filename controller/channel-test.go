@@ -201,7 +201,7 @@ func recordChannelTestConsumeLog(channel *model.Channel, modelName string, promp
 	if modelPrice != -1 {
 		// 固定价格计费（按次）
 		quota = int64(modelPrice * config.QuotaPerUnit * groupRatio)
-		logContent = fmt.Sprintf("Model fixed price $%.2f, group ratio %.2f", modelPrice, groupRatio)
+		logContent = common.FixedPriceLog(modelPrice)
 	} else {
 		// token 倍率计费
 		if cachedTokens > 0 {
@@ -222,7 +222,7 @@ func recordChannelTestConsumeLog(channel *model.Channel, modelName string, promp
 		if promptTokens+completionTokens == 0 {
 			quota = 0
 		}
-		logContent = fmt.Sprintf("Model ratio %.2f, group ratio %.2f, completion ratio %.2f", modelRatio, groupRatio, completionRatio)
+		logContent = common.TokenPriceLog(modelRatio, completionRatio)
 	}
 
 	title := fmt.Sprintf("Channel test: %s", channel.Name)

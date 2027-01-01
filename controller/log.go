@@ -145,100 +145,55 @@ func stripRetryHistorySegment(s string) string {
 }
 
 func GetAllLogs(c *gin.Context) {
-	page, _ := strconv.Atoi(c.Query("page"))
-	if page < 0 {
-		page = 0
-	}
-	pagesize, _ := strconv.Atoi(c.Query("pagesize"))
-	currentPage := page
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	username := c.Query("username")
-	tokenName := c.Query("token_name")
-	modelName := c.Query("model_name")
-	xRequestId := c.Query("x_request_id")
-	xResponseId := c.Query("x_response_id")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	if middleware.UsingPersonalAccessToken(c) {
-		logType = model.LogTypeConsume
-		if pagesize <= 0 {
-			pagesize = 10
-		}
-		if page < 1 {
-			page, currentPage = 1, 1
-		}
-	}
-	logs, total, err := model.GetCurrentAllLogsAndCount(logType, startTimestamp, endTimestamp, modelName, username, tokenName, xRequestId, xResponseId, page, pagesize, channel)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	model.FillLogSources(logs)
-	if middleware.UsingPersonalAccessToken(c) {
-		redactUsageLogs(logs)
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"list":        logs,
-			"currentPage": currentPage,
-			"pageSize":    pagesize,
-			"total":       total,
-		},
-	})
-	return
+	getLogPage(c, false)
 }
 
 func GetUserLogs(c *gin.Context) {
-	pageStr := c.Query("page")
-	pageSizeStr := c.Query("pagesize")
+	getLogPage(c, true)
+}
 
-	page, err := strconv.Atoi(pageStr)
-	if err != nil || page < 1 {
-		page = 1
+func getLogPage(c *gin.Context, self bool) {
+	page, _ := strconv.Atoi(c.Query("page"))
+	size, _ := strconv.Atoi(c.Query("pagesize"))
+	view := c.Query("view")
+	personalToken := middleware.UsingPersonalAccessToken(c)
+	if self || personalToken || view == "page" || view == "count" {
+		page = max(1, page)
+		if size <= 0 {
+			size = 10
+		}
+	} else {
+		page = max(0, page)
 	}
-
-	pagesize, err := strconv.Atoi(pageSizeStr)
-	if err != nil || pagesize <= 0 {
-		pagesize = 10
+	filter := model.LogListFilter{
+		ModelName: c.Query("model_name"), TokenName: c.Query("token_name"),
+		RequestID: c.Query("x_request_id"), ResponseID: c.Query("x_response_id"),
 	}
-	currentPage := page
-
-	userId := c.GetInt("id")
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	tokenName := c.Query("token_name")
-	modelName := c.Query("model_name")
-	xRequestId := c.Query("x_request_id")
-	xResponseId := c.Query("x_response_id")
-	logs, total, err := model.GetCurrentUserLogsAndCount(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, xRequestId, xResponseId, page, pagesize)
+	filter.LogType, _ = strconv.Atoi(c.Query("type"))
+	filter.Start, _ = strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	filter.End, _ = strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	if self {
+		userID := c.GetInt("id")
+		filter.UserID = &userID
+	} else {
+		filter.Username = c.Query("username")
+		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
+		if personalToken {
+			filter.LogType = model.LogTypeConsume
+		}
+	}
+	result, err := model.QueryLogPage(c.Request.Context(), filter, page, size, view)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	stripAdminInfoFromLogs(logs)
-	// 来源名让用户可以核对请求实际走的是哪个来源（例如 API key 的来源路由是否生效）。
-	model.FillLogSources(logs)
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"list":        logs,
-			"currentPage": currentPage,
-			"pageSize":    pagesize,
-			"total":       total,
-		},
-	})
-	return
+	if self {
+		stripAdminInfoFromLogs(result.List)
+	} else if personalToken {
+		redactUsageLogs(result.List)
+	}
+	model.FillLogSources(result.List)
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": result})
 }
 
 // 上游错误、请求元数据和原始日志内容可能含有敏感信息。

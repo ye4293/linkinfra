@@ -8,6 +8,12 @@
 
 ## 2027-01-02
 
+### fix / perf 消费日志英文单价、响应时间与分页加载
+
+- 分支 `main`，类型 fix、perf。消费日志按请求当时的费率记录英文单价，实际扣费沿用原结算。详情按基本信息、计费与用量分栏，展示实测时间，旧记录只展示可确认的字段。管理员和个人列表先读当前页，必要时异步取总数，切换筛选取消旧请求。
+- 后端涉及 `common/log_price.go`、`controller/{channel-test,log}.go`、`model/{log,log_page_test}.go`、`relay/controller/{audio-duration,audio,billing_tag_details_test,claude,gemini,helper,image,log_request,log_request_test,opeai_response,systemone,systemone_billing,text}.go`、`relay/util/common.go`、`router/log_source_test.go`、`AGENT.md`、`docs/CHANGELOG.md` 和[实现计划](plans/2027-01-02-log-prices-and-timing.md)。
+- 前端涉及 `app/lib/api-handler.ts`、`components/ui/table/data-table.tsx`、`lib/{log-details,log-page}.ts`、`sections/log/{duration-billing,usage-summary}.tsx`、`sections/log/tables/{columns,index,log-details}.tsx`、`scripts/test-log-details.cjs`，删除已无引用的 `sections/log/tables/log-table.tsx`。
+
 ### v0.1.70 选渠与重试错误详情
 
 - 分支 `main`，类型 release。前后端同步标记为 `v0.1.70`，更新 `VERSION`、`docs/CHANGELOG.md` 和 `AGENT.md`。无需数据库迁移。

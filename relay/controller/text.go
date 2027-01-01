@@ -26,6 +26,7 @@ func RelayTextHelper(c *gin.Context) *model.ErrorWithStatusCode {
 
 	// 记录请求开始时间用于首字延迟计算（应该在最开始记录）
 	c.Set("request_start_time", startTime)
+	c.Set("first_word_latency", 0.0)
 
 	meta := util.GetRelayMeta(c)
 	// get & validate textRequest
@@ -110,7 +111,11 @@ func RelayTextHelper(c *gin.Context) *model.ErrorWithStatusCode {
 	}
 	requestStartTime := time.Now()
 	// do request
-	c.Set("metrics_upstream_started", true)
+	maxOutput := textRequest.MaxCompletionTokens
+	if maxOutput <= 0 {
+		maxOutput = textRequest.MaxTokens
+	}
+	logRequest{MaxOutput: maxOutput, Effort: textRequest.ReasoningEffort}.dispatch(c, startTime)
 	resp, err := adaptor.DoRequest(c, meta, requestBody)
 	logger.Infof(ctx, "model_name: %s, hand_request_time: %.3f seconds", textRequest.Model, math.Round(time.Since(requestStartTime).Seconds()*1000)/1000)
 
@@ -145,24 +150,13 @@ func RelayTextHelper(c *gin.Context) *model.ErrorWithStatusCode {
 	rowDuration := time.Since(startTime).Seconds() // 计算总耗时
 	duration := math.Round(rowDuration*1000) / 1000
 
-	// 获取首字延迟（如果是流式响应）
+	// 没有实际观测到首字时留空，整个响应的传输时长不能当成首字延迟。
 	var firstWordLatency float64
 	if meta.IsStream {
-		// 首先尝试从 context 获取（OpenAI、Gemini 等渠道会设置这个值）
-		if latency, exists := c.Get("first_word_latency"); exists {
-			if latencyFloat, ok := latency.(float64); ok {
-				firstWordLatency = math.Round(latencyFloat*1000) / 1000 // 保留3位小数
-				logger.Debugf(ctx, "First word latency from context: %.3f seconds", firstWordLatency)
-			}
-		} else {
-			// 对于其他渠道，使用响应开始到现在的时间作为近似值
-			// 这不是真正的首字延迟，但可以作为响应延迟的指标
-			firstWordLatency = math.Round(time.Since(responseStartTime).Seconds()*1000) / 1000
-			logger.Debugf(ctx, "First word latency fallback: %.3f seconds", firstWordLatency)
-		}
+		firstWordLatency = c.GetFloat64("first_word_latency")
+		recordFirstToken(c, firstWordLatency)
+		firstWordLatency = math.Round(firstWordLatency*1000) / 1000
 	}
-
-	//logger.Infof(ctx, "total_request_time: %.3f seconds", duration)
 
 	referer := c.Request.Header.Get("HTTP-Referer")
 

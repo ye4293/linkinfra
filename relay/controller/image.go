@@ -1067,6 +1067,7 @@ func RelayImageHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 		return bizErr
 	}
 	quota := estimatedQuota // 保持 quota 变量供 defer 块兼容使用
+	logContent := common.LogUSD(modelPrice*imageCostRatio) + " / image"
 
 	// 设置通用请求头
 	token := c.Request.Header.Get("Authorization")
@@ -1214,10 +1215,11 @@ func RelayImageHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 				outputQuota := outputTokens * modelRatio * imageOutputRatio
 				calculatedQuota := int64((inputQuota + outputQuota) / 1000000 * 2 * groupRatio * config.QuotaPerUnit)
 				quota = calculatedQuota
+				logContent = "Text input " + common.LogUSD(modelRatio*2) + " / 1M tokens, image input " + common.LogUSD(modelRatio*imageInputRatio*2) + " / 1M tokens, image output " + common.LogUSD(modelRatio*imageOutputRatio*2) + " / 1M tokens"
 
 				// 记录详细日志便于调试
-				logger.Infof(ctx, "%s token usage: text=%d, image_in=%d (ratio=%.2f), output=%d (imageOutputRatio=%.2f), modelRatio=%.4f, old quota=%d, new quota=%d",
-					meta.ActualModelName, int(textTokens), int(imageTokens), imageInputRatio, int(outputTokens), imageOutputRatio, modelRatio, oldQuota, quota)
+				logger.Infof(ctx, "%s token usage: text=%d, image_in=%d, output=%d, %s, old quota=%d, new quota=%d",
+					meta.ActualModelName, int(textTokens), int(imageTokens), int(outputTokens), logContent, oldQuota, quota)
 
 				// 更新 defer 函数中的 token 变量，以便正确记录到日志表中
 				// promptTokens 记录的是等效的输入 tokens（文本 + 图片按比例换算）
@@ -1351,16 +1353,6 @@ func RelayImageHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 		duration := math.Round(rowDuration*1000) / 1000
 		tokenName := c.GetString("token_name")
 		xRequestID := c.GetString("X-Request-ID")
-
-		// 对于 Gemini 模型，包含 token 使用信息
-		var logContent string
-		if strings.HasPrefix(meta.ActualModelName, "gemini") || strings.HasPrefix(meta.OriginModelName, "gemini") {
-			modelPriceFloat := float64(quota) / 500000
-			logContent = fmt.Sprintf("Gemini JSON Request - Model: %s, Price: $%.4f, Tokens: prompt=%d, completion=%d, total=%d",
-				meta.OriginModelName, modelPriceFloat, promptTokens, completionTokens, promptTokens+completionTokens)
-		} else {
-			logContent = fmt.Sprintf("Model price $%.2f, group ratio %.2f", modelPrice, groupRatio)
-		}
 
 		// 记录消费日志
 		logModelName := meta.BillingModelName()
@@ -4363,10 +4355,6 @@ func handleGeminiResponse(c *gin.Context, ctx context.Context, resp *http.Respon
 	// 使用c.Data()让Gin自动处理Content-Length
 	c.Data(http.StatusOK, "application/json", finalResponseBody)
 
-	// 计算请求耗时
-	rowDuration := time.Since(startTime).Seconds()
-	duration := math.Round(rowDuration*1000) / 1000
-
 	// 使用精确计费机制
 	groupRatio := meta.CombinedGroupRatio(meta.OriginModelName)
 	promptTokens := geminiResponse.UsageMetadata.PromptTokenCount
@@ -4382,13 +4370,7 @@ func handleGeminiResponse(c *gin.Context, ctx context.Context, resp *http.Respon
 
 	actualQuota := calculateGeminiImageQuota(meta.OriginModelName, groupRatio, &formUsageDetails, promptTokens, completionTokens, thinkingTokens)
 
-	// 计算详细的成本信息
-	inputCost := float64(promptTokens) / 1000000.0 * 0.3
-	outputCost := float64(completionTokens) / 1000000.0 * 30.0
-	totalCost := inputCost + outputCost
-
-	logContent := fmt.Sprintf("Gemini Form Request - Model: %s, input cost: $%.6f (%d tokens), output cost: $%.6f (%d tokens), total cost: $%.6f, group ratio: %.2f, quota: %d, duration: %.3fs",
-		meta.OriginModelName, inputCost, promptTokens, outputCost, completionTokens, totalCost, groupRatio, actualQuota, duration)
+	logContent := "Image generation cost " + common.LogUSD(float64(actualQuota)/config.QuotaPerUnit)
 	consumeImageQuota(&imageConsumeParams{
 		ctx: ctx, c: c, meta: meta,
 		actualQuota: actualQuota, preConsumedQuota: preConsumedQuota,
@@ -4470,15 +4452,7 @@ func handleGeminiTokenConsumption(c *gin.Context, ctx context.Context, meta *uti
 
 	actualQuota := calculateGeminiImageQuota(meta.OriginModelName, groupRatio, usageDetails, promptTokens, completionTokens, thinkingTokens)
 
-	// 计算详细的成本信息
-	inputCost := float64(promptTokens) / 1000000.0 * 0.3
-	outputCost := float64(completionTokens) / 1000000.0 * 30.0
-	totalCost := inputCost + outputCost
-
-	logContent := fmt.Sprintf("Gemini JSON Request - Model: %s, input cost: $%.6f (%d tokens), output cost: $%.6f (%d tokens), total cost: $%.6f, group ratio: %.2f, quota: %d",
-		meta.OriginModelName, inputCost, promptTokens, outputCost, completionTokens, totalCost, groupRatio, actualQuota)
-
-	// 使用统一计费函数（自动计算 delta = actualQuota - preConsumedQuota）
+	logContent := "Image generation cost " + common.LogUSD(float64(actualQuota)/config.QuotaPerUnit)
 	consumeImageQuota(&imageConsumeParams{
 		ctx: ctx, c: c, meta: meta,
 		actualQuota: actualQuota, preConsumedQuota: preConsumedQuota,

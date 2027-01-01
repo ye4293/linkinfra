@@ -170,7 +170,7 @@ func RelaySystemOneHelper(c *gin.Context) *model.ErrorWithStatusCode {
 			logger.Error(ctx, "systemone quota cache refresh failed: "+err.Error())
 		}
 	}()
-	c.Set("metrics_upstream_started", true)
+	logRequest{}.dispatch(c, start)
 	resp, err := channel.DoRequest(c, req, meta)
 	if err != nil {
 		if resp != nil && resp.Body != nil {

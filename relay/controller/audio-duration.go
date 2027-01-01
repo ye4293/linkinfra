@@ -286,7 +286,7 @@ func relayDurationTranscription(c *gin.Context, relayMode int, modelName string,
 	model.UpdateUserUsedQuotaAndRequestCount(userID, quota)
 	model.UpdateChannelUsedQuota(channelID, quota)
 	model.RecordConsumeLogWithOtherAndRequestID(ctx, userID, channelID, 0, 0, modelName, c.GetString("token_name"), quota,
-		"audio duration billing", time.Since(start).Seconds(), c.GetHeader("X-Title"), c.GetHeader("HTTP-Referer"),
+		common.LogUSD(price)+" / minute", time.Since(start).Seconds(), c.GetHeader("X-Title"), c.GetHeader("HTTP-Referer"),
 		strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"), 0, string(other), c.GetString("X-Request-ID"), 0, "")
 	return nil
 }

@@ -98,3 +98,36 @@ func TestUserLogsShowSource(t *testing.T) {
 	require.Equal(t, "vertex-eu", changed["from-config"])
 	require.Equal(t, "anthropic", changed["recorded"])
 }
+
+func TestLogPageAndCountVisibility(t *testing.T) {
+	env := newRoutingEnv(t)
+	logs := []model.Log{
+		{UserId: env.user.Id, Type: model.LogTypeConsume, CreatedAt: 100, ChannelId: 3},
+		{UserId: env.other.Id, Type: model.LogTypeConsume, CreatedAt: 101, ChannelId: 3},
+		{UserId: env.user.Id, Type: model.LogTypeConsume, CreatedAt: 102, ChannelId: 3, Other: `adminInfo:[3];billingDetails:{"billing_tag":"internal","request":{"gateway_ms":11}}`},
+	}
+	require.NoError(t, env.db.Create(&logs).Error)
+	fetch := func(path, token, view string) model.LogPage {
+		t.Helper()
+		status, body := env.call("GET", path+"?page=1&pagesize=1&start_timestamp=100&end_timestamp=102&view="+view, "Bearer "+token, nil)
+		require.Equal(t, http.StatusOK, status)
+		var response struct {
+			Success bool          `json:"success"`
+			Data    model.LogPage `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(body), &response))
+		require.True(t, response.Success)
+		return response.Data
+	}
+	page := fetch("/api/log/self", env.user.AccessToken, "page")
+	require.True(t, page.HasMore)
+	require.Nil(t, page.Total)
+	require.Len(t, page.List, 1)
+	require.Equal(t, "vertex", page.List[0].Source)
+	require.Equal(t, `billingDetails:{"request":{"gateway_ms":11}}`, page.List[0].Other)
+	count := fetch("/api/log/self", env.user.AccessToken, "count")
+	require.Empty(t, count.List)
+	require.EqualValues(t, 2, *count.Total)
+	require.EqualValues(t, 3, *fetch("/api/log/", env.admin.AccessToken, "count").Total)
+	require.Contains(t, fetch("/api/log/", env.admin.AccessToken, "page").List[0].Other, "adminInfo")
+}

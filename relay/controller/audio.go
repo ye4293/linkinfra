@@ -26,6 +26,15 @@ import (
 	"github.com/songquanpeng/one-api/relay/util"
 )
 
+// 语音合成的输出单价单独配置，转录的音频输入单价相对于文字输入。
+func speechPriceLog(input, output float64) string {
+	return "Text input " + common.LogUSD(input*2) + " / 1M tokens, audio output " + common.LogUSD(output*2) + " / 1M tokens"
+}
+
+func transcriptionPriceLog(input, audio, completion float64) string {
+	return "Text input " + common.LogUSD(input*2) + " / 1M tokens, audio input " + common.LogUSD(input*audio*2) + " / 1M tokens, text output " + common.LogUSD(input*completion*2) + " / 1M tokens"
+}
+
 func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatusCode {
 	ctx := c.Request.Context()
 	audioModel := "whisper-1"
@@ -125,6 +134,7 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 	ratio := modelRatio * groupRatio
 	var quota int64
 	var preConsumedQuota int64
+	var logContent string
 
 	switch relayMode {
 	case constant.RelayModeAudioSpeech:
@@ -151,13 +161,14 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 		c.Set("total_output_tokens", estimatedAudioOutputTokens) // 总输出token
 
 		// 为流式处理保存预先计算的配额和token信息
+		logContent = speechPriceLog(modelRatio, completionRatio)
+		c.Set("tts_price_log", logContent)
 		c.Set("tts_pre_calculated_quota", quota)
 		c.Set("tts_input_tokens", inputTokens)
 		c.Set("tts_output_tokens", estimatedAudioOutputTokens)
 
-		logger.Info(ctx, fmt.Sprintf("TTS token calculation - Input text: '%s'", ttsRequest.Input))
+		logger.Infof(ctx, "TTS pricing for %s: %s", audioModel, logContent)
 		logger.Info(ctx, fmt.Sprintf("  Text Input tokens: %d, Estimated Audio Output tokens: %d", inputTokens, estimatedAudioOutputTokens))
-		logger.Info(ctx, fmt.Sprintf("  Model: %s, ModelRatio: %.3f, CompletionRatio: %.3f, GroupRatio: %.3f", audioModel, modelRatio, completionRatio, groupRatio))
 		logger.Info(ctx, fmt.Sprintf("  Input Quota: %d, Output Quota: %d, Total Quota: %d", inputQuota, outputQuota, quota))
 	default:
 		preConsumedQuota = int64(float64(config.PreConsumedQuota) * ratio)
@@ -342,7 +353,7 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 		isTTSStream, _ := c.Get("tts_is_stream")
 		if isTTSStream == true {
 			logger.Info(ctx, "Processing TTS stream response")
-			return handleTTSStreamResponse(c, resp, audioModel, modelRatio, groupRatio, ratio, startTime)
+			return handleTTSStreamResponse(c, resp, audioModel, modelRatio, ratio, startTime)
 		}
 		// 非流式TTS继续原有处理逻辑
 	}
@@ -353,7 +364,7 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 		isStream, _ := c.Get("is_stream")
 		if isStream == true {
 			logger.Info(ctx, "Processing audio transcription stream response")
-			return handleAudioStreamResponse(c, resp, audioModel, modelRatio, groupRatio, ratio, startTime)
+			return handleAudioStreamResponse(c, resp, audioModel, modelRatio, ratio, startTime)
 		}
 
 		// 非流式响应处理
@@ -407,8 +418,7 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 			completionRatio := common.GetCompletionRatio(audioModel)
 			audioInputRatio := common.GetAudioInputRatio(audioModel)
 
-			// 添加详细的倍率调试日志
-			logger.Info(ctx, fmt.Sprintf("Audio model ratios debug - Model: %s, ModelRatio: %.3f, CompletionRatio: %.3f, AudioInputRatio: %.3f, GroupRatio: %.3f", audioModel, modelRatio, completionRatio, audioInputRatio, groupRatio))
+			logContent = transcriptionPriceLog(modelRatio, audioInputRatio, completionRatio)
 
 			// 计算等价的输入token数量（文字输入 + 音频输入*音频倍率）
 			inputTokensEquivalent := float64(textInputTokens) + float64(audioInputTokens)*audioInputRatio
@@ -433,6 +443,7 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 			totalInputTokens = audioInputTokens
 			totalOutputTokens = textOutputTokens
 			quota = totalInputTokens + totalOutputTokens
+			logContent = "Estimated cost " + common.LogUSD(float64(quota)/config.QuotaPerUnit)
 
 			logger.Info(ctx, fmt.Sprintf("Audio transcription fallback - TextInput: %d, AudioInput: %d, TextOutput: %d, AudioOutput: %d, Total: %d", textInputTokens, audioInputTokens, textOutputTokens, audioOutputTokens, quota))
 		}
@@ -465,25 +476,18 @@ func RelayAudioHelper(c *gin.Context, relayMode int) *relaymodel.ErrorWithStatus
 		duration := math.Round(time.Since(startTime).Seconds()*1000) / 1000
 
 		// 从context获取详细的token信息
-		textInputTokens, _ := c.Get("text_input_tokens")
-		textOutputTokens, _ := c.Get("text_output_tokens")
-		audioInputTokens, _ := c.Get("audio_input_tokens")
-		audioOutputTokens, _ := c.Get("audio_output_tokens")
-		totalInputTokens, _ := c.Get("total_input_tokens")
-		totalOutputTokens, _ := c.Get("total_output_tokens")
+		textInputTokens := c.GetInt64("text_input_tokens")
+		textOutputTokens := c.GetInt64("text_output_tokens")
+		audioInputTokens := c.GetInt64("audio_input_tokens")
+		audioOutputTokens := c.GetInt64("audio_output_tokens")
+		totalInputTokens := c.GetInt64("total_input_tokens")
+		totalOutputTokens := c.GetInt64("total_output_tokens")
 
-		if totalInputTokens != nil && totalOutputTokens != nil {
-			// 使用详细token信息的函数
-			go util.PostConsumeQuotaWithDetailedTokens(ctx, tokenId, quotaDelta, quota, userId, channelId,
-				modelRatio, groupRatio, audioModel, tokenName, duration, title, referer,
-				totalInputTokens.(int64), totalOutputTokens.(int64),
-				textInputTokens.(int64), textOutputTokens.(int64),
-				audioInputTokens.(int64), audioOutputTokens.(int64))
-		} else {
-			// 回退到原始函数
-			go util.PostConsumeQuota(ctx, tokenId, quotaDelta, quota, userId, channelId,
-				modelRatio, groupRatio, audioModel, tokenName, duration, title, referer)
-		}
+		go util.PostConsumeQuotaWithDetailedTokens(ctx, tokenId, quotaDelta, quota, userId, channelId,
+			logContent, audioModel, tokenName, duration, title, referer,
+			totalInputTokens, totalOutputTokens,
+			textInputTokens, textOutputTokens,
+			audioInputTokens, audioOutputTokens)
 	}(ctx)
 
 	// 写入响应
@@ -551,7 +555,7 @@ func getTextFromSRT(body []byte) (string, error) {
 }
 
 // handleAudioStreamResponse 处理音频转录的流式响应
-func handleAudioStreamResponse(c *gin.Context, resp *http.Response, audioModel string, modelRatio float64, groupRatio float64, ratio float64, startTime time.Time) *relaymodel.ErrorWithStatusCode {
+func handleAudioStreamResponse(c *gin.Context, resp *http.Response, audioModel string, modelRatio float64, ratio float64, startTime time.Time) *relaymodel.ErrorWithStatusCode {
 	ctx := c.Request.Context()
 
 	// 获取上下文信息
@@ -763,13 +767,9 @@ func handleAudioStreamResponse(c *gin.Context, resp *http.Response, audioModel s
 		quotaFloat := (inputTokensEquivalent + outputTokens*completionRatio) * ratio
 		quota = int64(math.Ceil(quotaFloat))
 
-		logger.Info(ctx, fmt.Sprintf("Audio stream quota calculation details - Model: %s", audioModel))
-		logger.Info(ctx, fmt.Sprintf("  ModelRatio: %.3f, GroupRatio: %.3f, FinalRatio: %.3f", modelRatio, groupRatio, ratio))
-		logger.Info(ctx, fmt.Sprintf("  CompletionRatio: %.3f, AudioInputRatio: %.3f", completionRatio, audioInputRatio))
-		logger.Info(ctx, fmt.Sprintf("  TextInput: %d, AudioInput: %d, TextOutput: %d, AudioOutput: %d", textInputTokens, audioInputTokens, textOutputTokens, audioOutputTokens))
-		logger.Info(ctx, fmt.Sprintf("  InputEquivalent: %.3f (textInput:%d + audioInput:%d*%.3f)", inputTokensEquivalent, textInputTokens, audioInputTokens, audioInputRatio))
-		logger.Info(ctx, fmt.Sprintf("  OutputEquivalent: %.3f (textOutput:%d*%.3f)", outputTokens*completionRatio, textOutputTokens, completionRatio))
-		logger.Info(ctx, fmt.Sprintf("  QuotaCalculation: (%.3f + %.3f) * %.3f = %.3f → %d", inputTokensEquivalent, outputTokens*completionRatio, ratio, quotaFloat, quota))
+		logContent := transcriptionPriceLog(modelRatio, audioInputRatio, completionRatio)
+		logger.Infof(ctx, "Audio stream usage for %s: text_in=%d, audio_in=%d, text_out=%d, %s, quota=%d",
+			audioModel, textInputTokens, audioInputTokens, textOutputTokens, logContent, quota)
 
 		// 记录详细的token信息到other字段
 		otherInfo := fmt.Sprintf(`audioUsageDetails:{"text_input":%d,"text_output":%d,"audio_input":%d,"audio_output":%d}`,
@@ -787,7 +787,7 @@ func handleAudioStreamResponse(c *gin.Context, resp *http.Response, audioModel s
 
 			otherInfo = util.AppendRetryHistoryOther(cCopy, otherInfo, duration)
 			model.RecordConsumeLogWithOtherAndRequestID(ctx, userId, channelId, int(textInputTokens+audioInputTokens), int(textOutputTokens),
-				audioModel, tokenName, quota, fmt.Sprintf("model ratio %.2f, group ratio %.2f", modelRatio, groupRatio),
+				audioModel, tokenName, quota, logContent,
 				duration, title, referer, true, 0.0, otherInfo, xRequestID, 0, "")
 			model.UpdateUserUsedQuotaAndRequestCount(userId, quota)
 			model.UpdateChannelUsedQuota(channelId, quota)
@@ -831,7 +831,7 @@ func getTextFromJSON(body []byte) (string, error) {
 }
 
 // handleTTSStreamResponse 处理TTS流式响应
-func handleTTSStreamResponse(c *gin.Context, resp *http.Response, audioModel string, modelRatio float64, groupRatio float64, ratio float64, startTime time.Time) *relaymodel.ErrorWithStatusCode {
+func handleTTSStreamResponse(c *gin.Context, resp *http.Response, audioModel string, modelRatio float64, ratio float64, startTime time.Time) *relaymodel.ErrorWithStatusCode {
 	ctx := c.Request.Context()
 
 	// 获取上下文信息
@@ -862,7 +862,7 @@ func handleTTSStreamResponse(c *gin.Context, resp *http.Response, audioModel str
 	// 如果是Azure，直接使用预估配额，不解析usage
 	if isAzure {
 		logger.Info(ctx, "Azure TTS stream detected - using pre-calculated quota, no usage parsing needed")
-		return handleAzureTTSStream(c, resp, audioModel, modelRatio, groupRatio, ratio, startTime)
+		return handleAzureTTSStream(c, resp, audioModel, startTime)
 	}
 
 	// 设置流式响应头
@@ -1005,7 +1005,6 @@ func handleTTSStreamResponse(c *gin.Context, resp *http.Response, audioModel str
 
 		logger.Info(ctx, fmt.Sprintf("TTS stream final calculation - Model: %s", audioModel))
 		logger.Info(ctx, fmt.Sprintf("  Real usage - Input: %d, Output: %d", textInputTokens, audioOutputTokens))
-		logger.Info(ctx, fmt.Sprintf("  ModelRatio: %.3f, CompletionRatio: %.3f, GroupRatio: %.3f", modelRatio, completionRatio, groupRatio))
 		logger.Info(ctx, fmt.Sprintf("  Input Quota: %d, Output Quota: %d, Total Quota: %d", inputQuota, outputQuota, quota))
 
 		// 记录详细的token信息到other字段
@@ -1022,7 +1021,7 @@ func handleTTSStreamResponse(c *gin.Context, resp *http.Response, audioModel str
 
 			otherInfo = util.AppendRetryHistoryOther(cCopy, otherInfo, duration)
 			model.RecordConsumeLogWithOtherAndRequestID(ctx, userId, channelId, int(textInputTokens), int(audioOutputTokens),
-				audioModel, tokenName, quota, fmt.Sprintf("model ratio %.2f, group ratio %.2f", modelRatio, groupRatio),
+				audioModel, tokenName, quota, speechPriceLog(modelRatio, completionRatio),
 				duration, title, referer, true, 0.0, otherInfo, xRequestID, 0, "")
 			model.UpdateUserUsedQuotaAndRequestCount(userId, quota)
 			model.UpdateChannelUsedQuota(channelId, quota)
@@ -1055,7 +1054,7 @@ func handleTTSStreamResponse(c *gin.Context, resp *http.Response, audioModel str
 
 						otherInfo = util.AppendRetryHistoryOther(cCopy, otherInfo, duration)
 						model.RecordConsumeLogWithOtherAndRequestID(ctx, userId, channelId, int(textInputTokens), int(audioOutputTokens),
-							audioModel, tokenName, quota, fmt.Sprintf("model ratio %.2f, group ratio %.2f", modelRatio, groupRatio),
+							audioModel, tokenName, quota, cCopy.GetString("tts_price_log"),
 							duration, title, referer, true, 0.0, otherInfo, xRequestID, 0, "")
 						model.UpdateUserUsedQuotaAndRequestCount(userId, quota)
 						model.UpdateChannelUsedQuota(channelId, quota)
@@ -1074,7 +1073,7 @@ func handleTTSStreamResponse(c *gin.Context, resp *http.Response, audioModel str
 }
 
 // handleAzureTTSStream 处理Azure TTS流式响应 - 直接转发音频数据，使用预估配额
-func handleAzureTTSStream(c *gin.Context, resp *http.Response, audioModel string, modelRatio float64, groupRatio float64, ratio float64, startTime time.Time) *relaymodel.ErrorWithStatusCode {
+func handleAzureTTSStream(c *gin.Context, resp *http.Response, audioModel string, startTime time.Time) *relaymodel.ErrorWithStatusCode {
 	ctx := c.Request.Context()
 
 	// 获取上下文信息
@@ -1153,7 +1152,7 @@ func handleAzureTTSStream(c *gin.Context, resp *http.Response, audioModel string
 
 					otherInfo = util.AppendRetryHistoryOther(cCopy, otherInfo, duration)
 					model.RecordConsumeLogWithOtherAndRequestID(ctx, userId, channelId, int(textInputTokens), int(audioOutputTokens),
-						audioModel, tokenName, quota, fmt.Sprintf("model ratio %.2f, group ratio %.2f", modelRatio, groupRatio),
+						audioModel, tokenName, quota, cCopy.GetString("tts_price_log"),
 						duration, title, referer, true, 0.0, otherInfo, xRequestID, 0, "")
 					model.UpdateUserUsedQuotaAndRequestCount(userId, quota)
 					model.UpdateChannelUsedQuota(channelId, quota)

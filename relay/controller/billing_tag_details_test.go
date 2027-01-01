@@ -72,7 +72,23 @@ func TestTextConsumeLogRecordsMatchedBillingTag(t *testing.T) {
 	// 未命中时按原价计费，明细省略标签折扣。
 	miss := consume("billing-tag-text-miss", "", 1.0)
 	require.Equal(t, 1000, miss.Quota)
+	require.Equal(t, hit.Content, miss.Content)
+	require.Contains(t, hit.Content, "Input $2 / 1M tokens, output $")
 	require.NotContains(t, miss.Other, "billing_tag")
+
+	oldCompletion, hadCompletion := common.CompletionRatio[modelName]
+	oldPrice, hadPrice := common.ModelPrice[modelName]
+	t.Cleanup(func() {
+		restoreRatio(common.CompletionRatio, modelName, oldCompletion, hadCompletion)
+		restoreRatio(common.ModelPrice, modelName, oldPrice, hadPrice)
+	})
+	common.CompletionRatio[modelName] = 6
+	price := consume("billing-price", "", 1)
+	require.Equal(t, "Input $2 / 1M tokens, output $12 / 1M tokens", price.Content)
+	common.ModelPrice[modelName] = 0.002
+	fixed := consume("billing-fixed", "vertex-claude", .85)
+	require.Equal(t, "$0.002 / request", fixed.Content)
+	require.Equal(t, 850, fixed.Quota)
 }
 
 func TestEnrichBillingDetailsRecordsMatchedBillingTag(t *testing.T) {

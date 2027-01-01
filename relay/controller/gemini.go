@@ -369,7 +369,7 @@ func RelayGeminiNative(c *gin.Context) *model.ErrorWithStatusCode {
 	//先写死透传
 
 	adaptor.Init(meta)
-	c.Set("metrics_upstream_started", true)
+	geminiLogRequest(originRequestBody).dispatch(c, startTime)
 	resp, err := adaptor.DoRequest(c, meta, bytes.NewBuffer(originRequestBody))
 	if err != nil {
 		return openai.ErrorWrapper(err, "failed_to_send_request", http.StatusBadGateway)
@@ -416,12 +416,12 @@ func RelayGeminiNative(c *gin.Context) *model.ErrorWithStatusCode {
 	}
 
 	ctx = dbmodel.WithRankingUsage(ctx, meta.BillingModelName(), meta.Config.Provider, int64(promptTokens)+int64(completionTokens))
-	go recordGeminiConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, cachedTokens, actualQuota, c.Request.RequestURI, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost.charge)
+	go recordGeminiConsumption(ctx, userId, channelId, tokenId, modelName, tokenName, promptTokens, completionTokens, totalTokens, cachedTokens, actualQuota, duration, meta.IsStream, c.Copy(), usageMetadata, firstWordLatency, groupRatio, cost.charge)
 	return nil
 }
 
 // recordGeminiConsumption 记录 Gemini 消费日志
-func recordGeminiConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, requestPath string, duration float64, isStream bool, c *gin.Context, usageMetadata *gemini.UsageMetadata, firstWordLatency float64, groupRatio float64, charge textCharge) {
+func recordGeminiConsumption(ctx context.Context, userId, channelId, tokenId int, modelName, tokenName string, promptTokens, completionTokens, totalTokens, cachedTokens int, quota int64, duration float64, isStream bool, c *gin.Context, usageMetadata *gemini.UsageMetadata, firstWordLatency float64, groupRatio float64, charge textCharge) {
 	err := dbmodel.PostConsumeTokenQuota(tokenId, quota)
 	if err != nil {
 		logger.Error(ctx,
@@ -438,7 +438,7 @@ func recordGeminiConsumption(ctx context.Context, userId, channelId, tokenId int
 	dbmodel.UpdateChannelUsedQuota(channelId, quota)
 
 	// 记录日志
-	logContent := fmt.Sprintf("Gemini API %s", requestPath)
+	logContent := common.TokenPriceLog(charge.input, charge.output)
 	referer := c.Request.Header.Get("HTTP-Referer")
 	title := c.Request.Header.Get("X-Title")
 
@@ -459,7 +459,7 @@ func recordGeminiConsumption(ctx context.Context, userId, channelId, tokenId int
 	}
 	charge.logFields(billingDetails)
 	billingDetails = enrichBillingDetailsFromContext(c, billingDetails)
-	other = appendBillingDetails(ctx, other, billingDetails)
+	other = appendBillingDetails(c, other, billingDetails)
 	other = util.AppendRetryHistoryOther(c, other, duration)
 
 	dbmodel.RecordConsumeLogWithOtherAndRequestID(ctx, userId, channelId, promptTokens, completionTokens, modelName,
@@ -814,6 +814,7 @@ func doNativeGeminiStreamResponse(c *gin.Context, resp *http.Response, meta *uti
 	var SendResponseCount int
 	responseText := strings.Builder{}
 
+	markOutput := firstOutputMarker(c)
 	helper.StreamScannerHandler(c, resp, meta, func(data string) bool {
 		var geminiResponse gemini.ChatResponse
 		//var data1 := `{"candidates": [{"content": {"role": "model","parts": [{"text": "**AI learns from data to find patterns and make predictions.**"}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 8,"candidatesTokenCount": 12,"totalTokenCount": 1191,"trafficType": "ON_DEMAND","promptTokensDetails": [{"modality": "TEXT","tokenCount": 8}],"candidatesTokensDetails": [{"modality": "TEXT","tokenCount": 12}],"thoughtsTokenCount": 1171},"modelVersion": "gemini-2.5-pro","createTime": "2025-12-11T20:48:01.865079Z","responseId": "AS47abfmNISn998PvLHjwAs"}`
@@ -828,6 +829,9 @@ func doNativeGeminiStreamResponse(c *gin.Context, resp *http.Response, meta *uti
 		// 统计图片数量
 		for _, candidate := range geminiResponse.Candidates {
 			for _, part := range candidate.Content.Parts {
+				if part.Text != "" || part.FunctionCall != nil || part.InlineData != nil {
+					markOutput()
+				}
 				if part.InlineData != nil && part.InlineData.MimeType != "" {
 					imageCount++
 				}

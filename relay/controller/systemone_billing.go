@@ -81,18 +81,21 @@ func recordSystemOneConsumption(ctx context.Context, c *gin.Context, meta *util.
 		details["is_multi_key"] = true
 		details["key_index"] = *meta.KeyIndex
 	}
+	var content string
 	if tariff.fixed == -1 {
+		content = common.TokenPriceLog(tariff.input, tariff.output)
 		details["billing_type"] = "token"
 		details["model_ratio"] = tariff.input
 		details["completion_ratio"] = tariff.output
 	} else {
+		content = common.FixedPriceLog(tariff.fixed)
 		details["billing_type"] = "fixed_price"
 		details["model_price"] = tariff.fixed
 	}
 	other := appendModelMappingInfo(getChannelHistoryInfo(c), meta.OriginModelName, meta.ActualModelName)
-	other = appendBillingDetails(ctx, other, details)
+	other = appendBillingDetails(c, other, details)
 	other = util.AppendRetryHistoryOther(c, other, duration)
 	dbmodel.RecordConsumeLogWithOtherAndRequestID(ctx, meta.UserId, meta.ChannelId, usage.PromptTokens, usage.CompletionTokens, meta.BillingModelName(), meta.TokenName, quota,
-		"System One usage billing", duration, c.GetHeader("X-Title"), c.GetHeader("HTTP-Referer"), false, 0, other, c.GetString("X-Request-ID"), 0, "")
+		content, duration, c.GetHeader("X-Title"), c.GetHeader("HTTP-Referer"), false, 0, other, c.GetString("X-Request-ID"), 0, "")
 	updateMultiKeyUsage(ctx, meta, true)
 }
