@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -303,7 +304,7 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 	var modelName string
 	if specifiedModel != "" {
 		// 如果指定了模型，检查渠道是否支持该模型
-		if strings.Contains(channel.Models, specifiedModel) {
+		if slices.Contains(channel.GetModels(), specifiedModel) {
 			modelName = specifiedModel
 		} else {
 			return &channelTestFailure{0, "model_not_supported", "The specified model is not supported by this channel"}, nil, specifiedModel, keyIndex
@@ -370,6 +371,11 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 		}
 	}
 	usage, respErr := adaptor.DoResponse(c, resp, meta)
+	if !auto_enable && status == http.StatusOK && w.Body.Len() > testResponsePreviewSize {
+		if failure := channelTestResponseFailure(status, w.Body.Bytes()); failure != nil {
+			return failure, nil, modelName, keyIndex
+		}
+	}
 	if respErr != nil || usage == nil {
 		failure := &channelTestFailure{status, "bad_response_body", "The upstream response is missing token usage"}
 		if respErr != nil {

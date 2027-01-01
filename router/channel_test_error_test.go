@@ -35,6 +35,8 @@ func TestManualChannelTestErrors(t *testing.T) {
 		{"string", "gpt-5-codex", 200, `{"error":"Service quota exhausted"}`, "bad_response_body", "Service quota exhausted"},
 		{"failed", "gpt-5-codex", 200, `{"status":"failed","error":{"code":429,"message":"并发超限"}}`, "429", "并发超限"},
 		{"no model", "missing-model", 0, "", "model_not_supported", "not supported"},
+		{"partial model", "gpt-4", 0, "", "model_not_supported", "not supported"},
+		{"large error", "gpt-4o", 200, `{"padding":"` + strings.Repeat("a", 128<<10) + `","error":{"code":"no_quota","message":"No quota left"}}`, "no_quota", "No quota left"},
 		{"no upstream", "gpt-4o", 0, "", "outbound_blocked", "address"},
 		{"success", "gpt-4o", 200, `{"error":null,"usage":{"prompt_tokens":1,"completion_tokens":2}}`, "", ""},
 	} {

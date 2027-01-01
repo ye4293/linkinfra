@@ -28,10 +28,15 @@ type channelTestFailure struct {
 
 func (f *channelTestFailure) Error() string { return f.reason }
 
+const testResponsePreviewSize = 64 << 10
+
 // 手动测试在适配器转换前检查原始错误，避免 HTTP 200 的错误对象被当作成功。
-// 只预读有限的内容，正常响应按原样交还适配器，仍由它关闭响应体。
+// 正常响应交还适配器，超过预读长度时再检查它写入的完整测试结果。
 func inspectChannelTestResponse(resp *http.Response) *channelTestFailure {
-	const limit = 64 << 10
+	limit := int64(testResponsePreviewSize)
+	if resp.StatusCode != http.StatusOK {
+		limit = 4 << 20
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		resp.Body.Close()

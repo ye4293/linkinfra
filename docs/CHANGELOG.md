@@ -8,6 +8,11 @@
 
 ## 2027-01-02
 
+### v0.1.69 渠道测试失败详情
+
+- 分支 `main`，类型 release。更新 `VERSION` 与 `docs/CHANGELOG.md`，前后端同步标记为 `v0.1.69`。建议先更新后端镜像，再验证控制台的错误详情。
+- 发布审查修复了部分模型名被误识别为已配置模型的问题，并在响应超过预读长度时检查完整测试结果。System One 保留实际的 HTTP 状态。涉及 `controller/channel-test.go`、`controller/channel-test-systemone.go`、`controller/channel_test_failure.go` 和 `router/channel_test_error_test.go`。
+
 ### fix(channel) 手动测试显示上游失败详情
 
 - 分支 `main`，类型修复。涉及后端 `controller/channel-test.go`、`controller/channel-test-systemone.go`、`controller/channel_test_failure.go`、`controller/channel_test_failure_test.go`、`router/channel_test_error_test.go`，前端 `lib/channel-test.ts`、`sections/channel/tables/{cell-action,models-modal,test-failure}.tsx` 和 `scripts/test-channel-errors.cjs`。

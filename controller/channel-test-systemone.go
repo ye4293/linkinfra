@@ -46,26 +46,30 @@ func testChannelViaSystemOne(ch *model.Channel, meta *util.RelayMeta, modelName 
 	if err != nil {
 		return fmt.Errorf("TypeSafe channel test request failed: %w", err), nil
 	}
-	if !recordLog {
-		if failure := inspectChannelTestResponse(resp); failure != nil {
-			return failure, &relaymodel.Error{Code: failure.code, Message: failure.reason}
-		}
-	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if recordLog && resp.StatusCode != http.StatusOK {
 		apiErr := relaycontroller.SystemOneError(resp)
 		return fmt.Errorf("TypeSafe channel test returned HTTP %d: %s", resp.StatusCode, apiErr.Error.Message), &apiErr.Error
 	}
-	responseBody, err := io.ReadAll(resp.Body)
+	var reader io.Reader = resp.Body
+	if resp.StatusCode != http.StatusOK {
+		reader = io.LimitReader(reader, 4<<20)
+	}
+	responseBody, err := io.ReadAll(reader)
 	if err != nil {
-		return err, nil
+		return &channelTestFailure{resp.StatusCode, "read_response_body_failed", "Could not read the upstream response"}, nil
+	}
+	if !recordLog {
+		if failure := channelTestResponseFailure(resp.StatusCode, responseBody); failure != nil {
+			return failure, &relaymodel.Error{Code: failure.code, Message: failure.reason}
+		}
 	}
 	usage, err := relaycontroller.ParseSystemOneUsage(responseBody)
 	if err != nil {
-		return err, nil
+		return &channelTestFailure{resp.StatusCode, "bad_response_body", err.Error()}, nil
 	}
 	if err := relaycontroller.ValidateSystemOneAnswers(body, responseBody); err != nil {
-		return err, nil
+		return &channelTestFailure{resp.StatusCode, "bad_response_body", err.Error()}, nil
 	}
 	if recordLog {
 		recordChannelTestConsumeLog(ch, modelName, usage.PromptTokens, usage.CompletionTokens, 0, time.Since(start).Seconds())
