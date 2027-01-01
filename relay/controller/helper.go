@@ -295,7 +295,7 @@ func postConsumeQuota(ctx context.Context, c *gin.Context, usage *relaymodel.Usa
 			}
 			quota = charge.quota(promptTokens, completionTokens, groupRatio, true)
 		}
-		logContent = common.TokenPriceLog(charge.input, charge.output)
+		logContent = charge.priceLog()
 	}
 
 	quotaDelta := quota - preConsumedQuota

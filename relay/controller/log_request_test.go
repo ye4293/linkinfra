@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/relay/channel/anthropic"
+	"github.com/songquanpeng/one-api/relay/channel/gemini"
 	"github.com/songquanpeng/one-api/relay/util"
 	"github.com/stretchr/testify/require"
 )
@@ -46,6 +47,20 @@ func TestClaudeFirstTokenSkipsStreamMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGeminiLogPricesFollowChargedModalities(t *testing.T) {
+	u := &gemini.UsageMetadata{
+		PromptTokenCount: 2000, CachedContentTokenCount: 1000,
+		PromptTokensDetails: []gemini.TokenDetails{{Modality: "AUDIO", TokenCount: 1000}},
+		CacheTokensDetails:  []gemini.TokenDetails{{Modality: "AUDIO", TokenCount: 1000}},
+	}
+	quota, cost := CalculateGeminiQuotaByRatio(u, "gemini-3-flash-preview", .5)
+	require.EqualValues(t, 150, quota)
+	require.Equal(t, "Text input $0.5 / 1M tokens, Cached audio $0.1 / 1M tokens", cost.charge.priceLog())
+	fields := map[string]any{}
+	cost.charge.logFields(fields)
+	require.Equal(t, []logTokenRate{{"Text input", 1000, .5}, {"Cached audio", 1000, .1}}, fields["token_rates"])
 }
 
 func TestLogModelPrices(t *testing.T) {

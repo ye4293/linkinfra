@@ -438,7 +438,7 @@ func recordGeminiConsumption(ctx context.Context, userId, channelId, tokenId int
 	dbmodel.UpdateChannelUsedQuota(channelId, quota)
 
 	// 记录日志
-	logContent := common.TokenPriceLog(charge.input, charge.output)
+	logContent := charge.priceLog()
 	referer := c.Request.Header.Get("HTTP-Referer")
 	title := c.Request.Header.Get("X-Title")
 
@@ -626,10 +626,30 @@ func CalculateGeminiQuotaByRatio(usageMetadata *gemini.UsageMetadata, modelName 
 	ci += min(cost.InputImageTokens-ci, cost.CachedTokens-ci-ca-ct)
 	ca = cost.CachedTokens - ci - ct
 	weighted := func(n, cached int) float64 { return float64(n-cached) + float64(cached)*p.read }
-	input := weighted(cost.InputTextTokens, ct) + weighted(cost.InputImageTokens, ci)*common.GetImageInputRatio(modelName) + weighted(cost.InputAudioTokens, ca)*common.GetAudioInputRatio(modelName)
+	imageIn, audioIn := common.GetImageInputRatio(modelName), common.GetAudioInputRatio(modelName)
+	imageOut, audioOut := common.GetImageOutputRatio(modelName), common.GetAudioOutputRatio(modelName)
+	input := weighted(cost.InputTextTokens, ct) + weighted(cost.InputImageTokens, ci)*imageIn + weighted(cost.InputAudioTokens, ca)*audioIn
 	output := (float64(cost.OutputTextTokens)+float64(cost.ThinkingTokens))*p.output +
-		(float64(cost.OutputImageTokens)*common.GetImageOutputRatio(modelName)+float64(cost.OutputAudioTokens)*common.GetAudioOutputRatio(modelName))*p.tier.Output/p.tier.Input
+		(float64(cost.OutputImageTokens)*imageOut+float64(cost.OutputAudioTokens)*audioOut)*p.tier.Output/p.tier.Input
 	quota := boundedQuota((input + output) * p.input * groupRatio * (config.QuotaPerUnit / 500000))
+	if cost.InputImageTokens > 0 || cost.InputAudioTokens > 0 || cost.OutputImageTokens > 0 || cost.OutputAudioTokens > 0 {
+		// 复用本次结算的缓存分配和阶梯，避免异步写日志时再次查询价格。
+		add := func(item string, n int, factor float64) {
+			if n > 0 {
+				cost.charge.rates = append(cost.charge.rates, logTokenRate{Item: item, Tokens: n, USDPerMillion: 2 * p.input * factor})
+			}
+		}
+		add("Text input", cost.InputTextTokens-ct, 1)
+		add("Image input", cost.InputImageTokens-ci, imageIn)
+		add("Audio input", cost.InputAudioTokens-ca, audioIn)
+		add("Cached text", ct, p.read)
+		add("Cached image", ci, imageIn*p.read)
+		add("Cached audio", ca, audioIn*p.read)
+		add("Text output", cost.OutputTextTokens, p.output)
+		add("Reasoning", cost.ThinkingTokens, p.output)
+		add("Image output", cost.OutputImageTokens, imageOut*p.tier.Output/p.tier.Input)
+		add("Audio output", cost.OutputAudioTokens, audioOut*p.tier.Output/p.tier.Input)
+	}
 	return quota, cost
 }
 

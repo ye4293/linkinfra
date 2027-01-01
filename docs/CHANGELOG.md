@@ -8,6 +8,11 @@
 
 ## 2027-01-02
 
+### v0.1.71 消费日志单价、响应时间和分页性能
+
+- 分支 `main`，类型 release、fix。更新 `VERSION`、`docs/CHANGELOG.md`、`AGENT.md` 和[实现计划](plans/2027-01-02-log-prices-and-timing.md)，前后端统一标记为 `v0.1.71`。无需数据库迁移。
+- 发布审查修复了混合模态的单价显示。Gemini 原生和 Chat 使用结算时的文本、音频、图片及缓存分项单价，详情与 CSV 采用同一份记录，保留扣费公式。涉及后端 `relay/controller/{context_pricing,gemini,helper,log_request_test}.go`，前端 `lib/log-details.ts`、`sections/log/tables/{columns,log-details}.tsx` 和 `scripts/test-log-details.cjs`。
+
 ### fix / perf 消费日志英文单价、响应时间与分页加载
 
 - 分支 `main`，类型 fix、perf。消费日志按请求当时的费率记录英文单价，实际扣费沿用原结算。详情按基本信息、计费与用量分栏，展示实测时间，旧记录只展示可确认的字段。管理员和个人列表先读当前页，必要时异步取总数，切换筛选取消旧请求。

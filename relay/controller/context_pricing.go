@@ -2,6 +2,7 @@ package controller
 
 import (
 	"math"
+	"strings"
 
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
@@ -13,6 +14,25 @@ type textCharge struct {
 	kimi                                  bool
 	input, output, read, write, longWrite float64
 	cached, written, long                 int
+	rates                                 []logTokenRate
+}
+
+// 同一请求的不同模态可能采用不同单价。仅记录实际使用项，单价单位为美元/百万 token。
+type logTokenRate struct {
+	Item          string  `json:"item"`
+	Tokens        int     `json:"tokens"`
+	USDPerMillion float64 `json:"usd_per_million"`
+}
+
+func (p textCharge) priceLog() string {
+	if len(p.rates) == 0 {
+		return common.TokenPriceLog(p.input, p.output)
+	}
+	parts := make([]string, 0, len(p.rates))
+	for _, r := range p.rates {
+		parts = append(parts, r.Item+" "+common.LogUSD(r.USDPerMillion)+" / 1M tokens")
+	}
+	return strings.Join(parts, ", ")
 }
 
 func priceText(name string, base float64, tokens, read, write int, split *model.CacheWriteDetails) textCharge {
@@ -72,6 +92,9 @@ func (p textCharge) quota(input, output int, discount float64, roundUp bool) int
 }
 
 func (p textCharge) logFields(fields map[string]any) {
+	if len(p.rates) > 0 {
+		fields["token_rates"] = p.rates
+	}
 	fields["model_ratio"] = p.input
 	fields["completion_ratio"] = p.output
 	if p.tier.After > 0 {
