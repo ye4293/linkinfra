@@ -44,7 +44,12 @@ func testChannelViaSystemOne(ch *model.Channel, meta *util.RelayMeta, modelName 
 	start := time.Now()
 	resp, err := outbound.Do(&client, req, meta.Config.Proxy)
 	if err != nil {
-		return fmt.Errorf("TypeSafe channel test request failed"), nil
+		return fmt.Errorf("TypeSafe channel test request failed: %w", err), nil
+	}
+	if !recordLog {
+		if failure := inspectChannelTestResponse(resp); failure != nil {
+			return failure, &relaymodel.Error{Code: failure.code, Message: failure.reason}
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

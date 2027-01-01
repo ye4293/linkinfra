@@ -6,6 +6,14 @@
 
 ---
 
+## 2027-01-02
+
+### fix(channel) 手动测试显示上游失败详情
+
+- 分支 `main`，类型修复。涉及后端 `controller/channel-test.go`、`controller/channel-test-systemone.go`、`controller/channel_test_failure.go`、`controller/channel_test_failure_test.go`、`router/channel_test_error_test.go`，前端 `lib/channel-test.ts`、`sections/channel/tables/{cell-action,models-modal,test-failure}.tsx` 和 `scripts/test-channel-errors.cjs`。
+- 手动测试返回脱敏后的原因、错误码和可用的上游 HTTP 状态，识别 HTTP 200 中的错误对象。渠道列表直接显示可复制的详情，模型弹窗按行保留结果并汇总批量测试，重试时清除旧错误。
+- 沿用现有接口和自动启停规则，无需数据库迁移。详见[实现计划](plans/2027-01-02-channel-test-errors.md)。
+
 ## 2026-12-24
 
 ### v0.1.68 渠道管理页面优化

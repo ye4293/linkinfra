@@ -111,7 +111,7 @@ func isCodexModel(modelName string) bool {
 // testChannelViaResponses 通过 /v1/responses 端点测试渠道
 // 用于 Codex 等 responses-only 模型，不经过 chat-completions adaptor
 // 成功时根据返回的 usage 换算 quota 并写入 log 表（仅记录，不扣用户配额）
-func testChannelViaResponses(channel *model.Channel, modelName, testKey string) (error, *relaymodel.Error) {
+func testChannelViaResponses(channel *model.Channel, modelName, testKey string, automatic bool) (error, *relaymodel.Error) {
 	baseURL := channel.GetBaseURL()
 	if baseURL == "" {
 		baseURL = "https://api.openai.com"
@@ -142,9 +142,17 @@ func testChannelViaResponses(channel *model.Channel, modelName, testKey string) 
 		return err, nil
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	duration := time.Since(tik).Seconds()
 
+	if !automatic {
+		if readErr != nil {
+			return &channelTestFailure{resp.StatusCode, "read_response_body_failed", "Could not read the upstream response"}, nil
+		}
+		if failure := channelTestResponseFailure(resp.StatusCode, body); failure != nil {
+			return failure, nil
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		// 尝试解析 OpenAI 标准错误体
 		var errResp struct {
@@ -153,12 +161,15 @@ func testChannelViaResponses(channel *model.Channel, modelName, testKey string) 
 		if jsonErr := json.Unmarshal(body, &errResp); jsonErr == nil && errResp.Error.Message != "" {
 			return fmt.Errorf("status code %d: %s", resp.StatusCode, errResp.Error.Message), &errResp.Error
 		}
-		return fmt.Errorf("status code %d: %s", resp.StatusCode, string(body)), nil
+		return fmt.Errorf("status code %d", resp.StatusCode), nil
 	}
 
 	// 解析响应体以提取 usage
 	var parsed openai.OpenaiResaponseResponse
 	if jsonErr := json.Unmarshal(body, &parsed); jsonErr != nil {
+		if !automatic {
+			return &channelTestFailure{resp.StatusCode, "bad_response_body", "Invalid JSON response from /v1/responses"}, nil
+		}
 		logger.SysError(fmt.Sprintf("failed to parse /v1/responses body for channel #%d: %v", channel.Id, jsonErr))
 	}
 	if parsed.Usage != nil {
@@ -264,7 +275,7 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 	if channel.MultiKeyInfo.IsMultiKey {
 		actualKey, selectedIndex, err := channel.GetNextAvailableKey()
 		if err != nil {
-			return fmt.Errorf("no available key for testing: %v", err), nil, "", -1
+			return &channelTestFailure{0, "no_available_key", "No available key for testing: " + err.Error()}, nil, specifiedModel, -1
 		}
 		testKey = actualKey
 		keyIndex = selectedIndex
@@ -295,7 +306,7 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 		if strings.Contains(channel.Models, specifiedModel) {
 			modelName = specifiedModel
 		} else {
-			return fmt.Errorf("specified model '%s' is not supported by this channel", specifiedModel), nil, specifiedModel, keyIndex
+			return &channelTestFailure{0, "model_not_supported", "The specified model is not supported by this channel"}, nil, specifiedModel, keyIndex
 		}
 	} else {
 		// 没有指定模型：优先使用渠道配置的 test_model，否则从 adaptor/channel.Models 推断
@@ -303,7 +314,7 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 			modelName = channel.TestModel
 		} else {
 			if channel.Models == "" {
-				return fmt.Errorf("channel %s has no models", channel.Name), nil, "", keyIndex
+				return &channelTestFailure{0, "model_not_configured", "No models configured for this channel"}, nil, "", keyIndex
 			} else {
 				modelNames := strings.Split(channel.Models, ",")
 				if len(modelNames) > 0 {
@@ -323,7 +334,7 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 	}
 	// Codex 系列模型仅支持 /v1/responses 端点，单独发送测试请求
 	if isCodexModel(modelName) {
-		err, openaiErr = testChannelViaResponses(channel, modelName, testKey)
+		err, openaiErr = testChannelViaResponses(channel, modelName, testKey, auto_enable)
 		return err, openaiErr, modelName, keyIndex
 	}
 	request := buildTestRequest()
@@ -345,19 +356,33 @@ func testChannel(channel *model.Channel, specifiedModel string, auto_enable bool
 	if err != nil {
 		return err, nil, modelName, keyIndex
 	}
-	// 处理 resp 为 nil 的情况（如 AWS SDK 直接处理请求，不返回 HTTP 响应）
-	if resp != nil {
-		if resp.StatusCode != http.StatusOK {
+	// AWS SDK 不返回 HTTP 响应，讯飞 WebSocket 仅返回没有 Body 的占位响应。
+	status := 0
+	if resp != nil && resp.Body != nil {
+		status = resp.StatusCode
+		if !auto_enable {
+			if failure := inspectChannelTestResponse(resp); failure != nil {
+				return failure, nil, modelName, keyIndex
+			}
+		} else if status != http.StatusOK {
 			err := util.RelayErrorHandler(resp)
 			return fmt.Errorf("status code %d: %s", resp.StatusCode, err.Error.Message), &err.Error, modelName, keyIndex
 		}
 	}
 	usage, respErr := adaptor.DoResponse(c, resp, meta)
-	if respErr != nil {
-		return fmt.Errorf("%s", respErr.Error.Message), &respErr.Error, modelName, keyIndex
-	}
-	if usage == nil {
-		return errors.New("usage is nil"), nil, modelName, keyIndex
+	if respErr != nil || usage == nil {
+		failure := &channelTestFailure{status, "bad_response_body", "The upstream response is missing token usage"}
+		if respErr != nil {
+			openaiErr = &respErr.Error
+			failure.reason = openaiErr.Message
+			if openaiErr.Code != nil {
+				failure.code = fmt.Sprint(openaiErr.Code)
+			}
+			if failure.code == "unmarshal_response_body_failed" {
+				failure.reason = "Invalid JSON response from the upstream"
+			}
+		}
+		return failure, openaiErr, modelName, keyIndex
 	}
 
 	// 将本次测试消耗写入 log 表（仅记录，不扣配额、不累计用量）
@@ -425,7 +450,12 @@ func TestChannel(c *gin.Context) {
 
 	if err != nil {
 		testResult["success"] = false
-		testResult["message"] = "Upstream channel test failed."
+		failure := channelTestErrorDetails(channel, err)
+		testResult["message"] = failure.reason
+		testResult["error_code"] = failure.code
+		if failure.status != 0 {
+			testResult["status_code"] = failure.status
+		}
 		logger.Info(c.Request.Context(), fmt.Sprintf("Channel #%d test failed", channel.Id))
 	} else {
 		testResult["success"] = true
